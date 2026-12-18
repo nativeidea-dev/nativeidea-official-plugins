@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["plugins/*"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: plugins/nativevim/go.sum
+      - name: Vet & Test NativeVim
+        working-directory: plugins/nativevim
+        run: |
+          CGO_ENABLED=0 go vet ./...
+          CGO_ENABLED=0 go test -count=1 ./...
+
+  build-matrix:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos_arm64
+            os: macos-14
+            goos: darwin
+            goarch: arm64
+            out: lib/libnativevim.dylib
+          - target: macos_x64
+            os: macos-15-intel
+            goos: darwin
+            goarch: amd64
+            out: lib/libnativevim.dylib
+          - target: linux_x64
+            os: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            out: lib/libnativevim.so
+          - target: linux_arm64
+            os: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+            out: lib/libnativevim.so
+          - target: windows_x64
+            os: windows-latest
+            goos: windows
+            goarch: amd64
+            out: lib/nativevim.dll
+          - target: windows_arm64
+            os: windows-11-arm
+            goos: windows
+            goarch: arm64
+            out: lib/nativevim.dll
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: plugins/nativevim/go.sum
+      - name: Build NativeVim (${{ matrix.target }})
+        working-directory: plugins/nativevim
+        shell: bash
+        env:
+          CGO_ENABLED: "1"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          mkdir -p lib
+          go build -buildmode=c-shared -tags=nativeext_plugin -o "${{ matrix.out }}" .
+          ls -la "${{ matrix.out }}"

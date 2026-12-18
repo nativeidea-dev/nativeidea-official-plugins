@@ -1,0 +1,75 @@
+schema_version: 1
+id: nativeidea.vim
+name: "NativeVim"
+publisher: nativeidea
+version: "1.0.0"
+min_ide_version: "0.1.0"
+description: "Official IdeaVim-style modal editing plugin powered by NativeIDEA's nativeext v1 ABI."
+category: "editor"
+homepage: "https://github.com/nativeidea-dev/nativeidea-official-plugins/tree/main/plugins/nativevim"
+repository: "https://github.com/nativeidea-dev/nativeidea-official-plugins"
+permissions:
+  - host_service
+  - log
+activation_events:
+  - onStartup
+  - onCommand:nativeidea.vim.toggle
+contributes:
+  actions:
+    - id: nativeidea.vim.toggle
+      title: "Toggle NativeVim"
+      menu: Tools
+      description: "Enable or disable NativeVim modal editing"
+      keywords:
+        - vim
+        - ideavim
+        - nativevim
+        - modal
+  status_bar:
+    - id: nativeidea.vim.mode
+      text: "NORMAL"
+      tooltip: "NativeVim mode (click to toggle)"
+      action_id: nativeidea.vim.toggle
+  settings_schema:
+    - id: vim
+      title: "Editor › Vim (NativeVim)"
+      description: "Configure NativeVim modal editing behavior, caret shape, search, and clipboard."
+      fields:
+        - key: enabled
+          type: bool
+          label: "Enable NativeVim"
+          description: "Intercept editor keys with Vim modal editing."
+          default: true
+        - key: caret_style
+          type: select
+          label: "Normal Mode Caret Shape"
+          description: "Caret presentation used in Normal and Visual modes."
+          default: block
+          options:
+            - block
+            - underline
+            - beam
+        - key: clipboard
+          type: select
+          label: "System Clipboard Integration"
+          description: "Mirror unnamed yanks and deletes to the system clipboard."
+          default: default
+          options:
+            - default
+            - unnamed
+            - unnamedplus
+        - key: ignorecase
+          type: bool
+          label: "Ignore Case in Search"
+          description: "Case-insensitive / and ? search unless overridden with \\C."
+          default: false
+        - key: smartcase
+          type: bool
+          label: "Smart Case in Search"
+          description: "Search case-sensitively when the pattern contains uppercase letters."
+          default: false
+        - key: incsearch
+          type: bool
+          label: "Incremental Search Highlights"
+          description: "Highlight matches live while typing in / and ? prompts."
+          default: true

@@ -1,0 +1,13 @@
+# Compiled plugin shared libraries & archives
+*.dylib
+*.so
+*.dll
+*.h.gen
+*.niplugin
+plugins/*/lib/
+/dist/
+
+# OS and IDE files
+.DS_Store
+.idea/
+.nativeidea/

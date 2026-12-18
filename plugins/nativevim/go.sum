@@ -1,0 +1,4 @@
+github.com/dlclark/regexp2/v2 v2.14.0 h1:aNc0ATkJdvROJjOLZmGUZMQQVgP9sMvdnlRdMICP2Ug=
+github.com/dlclark/regexp2/v2 v2.14.0/go.mod h1:avUrQvPaLz2DrFNHJF0taWAFFX2C1GMSSoeiqFjcBmU=
+github.com/nativeidea-dev/nativeidea-plugin-sdk v0.1.0 h1:iml8rOe4xbiu2Fhk67ol5W//ISTgDeCrju2Kzwtd5eM=
+github.com/nativeidea-dev/nativeidea-plugin-sdk v0.1.0/go.mod h1:keMWYeTocx0mk772LFsCTqTvFP/L1WQnNML1oPM6e0M=
