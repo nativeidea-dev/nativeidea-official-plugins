@@ -7,10 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       plugin:
-        description: "Plugin directory under plugins/ (e.g. nativevim)"
+        description: "Plugin directory under plugins/ (e.g. nativevim or mybatisx)"
         required: true
         default: "nativevim"
-        type: string
+        type: choice
+        options:
+          - nativevim
+          - mybatisx
       version:
         description: "Release semver version without leading v (e.g. 0.1.0)"
         required: true
@@ -23,7 +26,9 @@ permissions:
 env:
   OFFICIAL_PUBLIC_KEY: "Kov9uDxzwjU+kR2Bt5HGTYNRphFP3t7RRSq3VbUeC0A="
   OFFICIAL_KEY_ID: "nativeidea-official-2026"
-  SDK_CLI_VERSION: "v0.1.0"
+  SDK_CLI_VERSION: "v0.2.0"
+  GONOPROXY: "github.com/nativeidea-dev/*"
+  GONOSUMDB: "github.com/nativeidea-dev/*"
 
 jobs:
   prepare:
@@ -255,8 +260,12 @@ jobs:
 
             cp "${PLUGIN_DIR}/nativeidea-plugin.yaml" "${STAGE}/nativeidea-plugin.yaml"
             cp "${PLUGIN_DIR}/nativeext.yaml" "${STAGE}/nativeext.yaml"
+            if [ -f "${PLUGIN_DIR}/NOTICE" ]; then
+              cp "${PLUGIN_DIR}/NOTICE" "${STAGE}/NOTICE"
+            fi
             if [ -d "${PLUGIN_DIR}/assets" ]; then
-              cp -R "${PLUGIN_DIR}/assets" "${STAGE}/assets"
+              mkdir -p "${STAGE}/assets"
+              find "${PLUGIN_DIR}/assets" -maxdepth 1 -type f \( -name '*.png' -o -name '*.svg' \) -exec cp {} "${STAGE}/assets/" \;
             fi
             cp "$BIN_SRC" "${STAGE}/${OUT_PATH}"
 

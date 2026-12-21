@@ -1,0 +1,16 @@
+MybatisX Plugin for NativeIDEA
+Copyright 2026 NativeIDEA Contributors
+
+This plugin includes icon artwork adapted from the Baomidou MybatisX project
+(https://github.com/baomidou/MybatisX), licensed under the Apache License,
+Version 2.0 (the "License").
+
+Specifically, the classic MyBatis/MybatisX bird logo and gutter icons under
+assets/ (icon.svg, icon.png, mapper_bird.svg, statement_bird.svg) are derived
+from the Apache-2.0 icon assets in https://github.com/baomidou/MybatisX
+(src/main/resources/META-INF/pluginIcon.svg, src/main/resources/images/mapper_method.svg,
+and src/main/resources/images/statement.svg), normalized for strict inline SVG
+sanitization and high-resolution transparent PNG rendering.
+
+You may obtain a copy of the Apache License, Version 2.0 at:
+    http://www.apache.org/licenses/LICENSE-2.0

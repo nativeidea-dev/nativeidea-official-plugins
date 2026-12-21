@@ -1,0 +1,111 @@
+schema_version: 1
+id: nativeidea.mybatisx
+name: "MybatisX"
+publisher: nativeidea
+version: "0.1.0"
+min_ide_version: "0.2.0"
+icon: "assets/icon.png"
+description: "Official MyBatis & MyBatis-Plus productivity plugin for NativeIDEA: bidirectional Mapper/XML navigation, completion, inspections, quick fixes, and rename augmentation."
+category: "frameworks"
+homepage: "https://github.com/nativeidea-dev/nativeidea-official-plugins/tree/main/plugins/mybatisx"
+repository: "https://github.com/nativeidea-dev/nativeidea-official-plugins"
+permissions:
+  - host_service
+  - log
+activation_events:
+  - onLanguage:java
+  - onLanguage:xml
+  - onLanguage:kotlin
+  - onWorkspaceContains:pom.xml
+  - onWorkspaceContains:build.gradle
+  - onWorkspaceContains:build.gradle.kts
+  - onCommand:nativeidea.mybatisx.jumpBetweenMapperAndXml
+  - onCommand:nativeidea.mybatisx.generateStatement
+  - onCommand:nativeidea.mybatisx.reindex
+contributes:
+  actions:
+    - id: nativeidea.mybatisx.jumpBetweenMapperAndXml
+      title: "Jump Between Mapper and XML"
+      menu: Navigate
+      shortcut: "ctrl+alt+m"
+      requires_project: true
+      editor_only: true
+      description: "Jump between Java/Kotlin Mapper interfaces/methods and their XML statements"
+      keywords:
+        - mybatis
+        - mybatisx
+        - mapper
+        - xml
+        - jump
+    - id: nativeidea.mybatisx.generateStatement
+      title: "MybatisX: Generate XML Statement"
+      menu: Code
+      requires_project: true
+      editor_only: true
+      description: "Generate a matching XML statement or Mapper XML file for the current Java/Kotlin Mapper"
+      keywords:
+        - mybatis
+        - mybatisx
+        - generate
+        - statement
+        - xml
+    - id: nativeidea.mybatisx.reindex
+      title: "MybatisX: Reindex Mappers"
+      menu: Tools
+      requires_project: true
+      description: "Rebuild the in-memory MyBatis & MyBatis-Plus Mapper/XML index"
+      keywords:
+        - mybatis
+        - mybatisx
+        - reindex
+  settings_schema:
+    - id: mybatisx
+      title: "Tools › MybatisX"
+      description: "Configure MyBatis and MyBatis-Plus navigation, gutter icons, statement prefix rules, and diagnostics."
+      fields:
+        - key: icon_style
+          type: select
+          label: "Gutter Icon Style"
+          description: "Choose between classic MyBatisX bird icons and minimal arrow badges."
+          default: bird
+          options:
+            - bird
+            - classic
+        - key: select_prefixes
+          type: string
+          label: "Select Method Prefixes"
+          description: "Semicolon-separated method name prefixes inferred as <select> statements."
+          default: "select;get;find;list;query;count;exists"
+        - key: insert_prefixes
+          type: string
+          label: "Insert Method Prefixes"
+          description: "Semicolon-separated method name prefixes inferred as <insert> statements."
+          default: "insert;add;save;create;batchInsert"
+        - key: update_prefixes
+          type: string
+          label: "Update Method Prefixes"
+          description: "Semicolon-separated method name prefixes inferred as <update> statements."
+          default: "update;modify;edit;set"
+        - key: delete_prefixes
+          type: string
+          label: "Delete Method Prefixes"
+          description: "Semicolon-separated method name prefixes inferred as <delete> statements."
+          default: "delete;remove;del;drop"
+        - key: default_xml_dir
+          type: string
+          label: "Default Mapper XML Directory"
+          description: "Default project-relative directory used when creating a new *Mapper.xml file."
+          default: "src/main/resources/mapper"
+        - key: enable_diagnostics
+          type: bool
+          label: "Enable Mapper/XML Diagnostics"
+          description: "Report missing XML statements, broken XML references, and invalid OGNL test expressions."
+          default: true
+        - key: locale
+          type: select
+          label: "Message Language"
+          description: "Language used for plugin diagnostics, tooltips, and quick-fix titles."
+          default: en
+          options:
+            - en
+            - zh-Hans

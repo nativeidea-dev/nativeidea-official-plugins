@@ -7,6 +7,7 @@ Official first-party plugins for [NativeIDEA](https://github.com/nativeidea-dev/
 | Plugin | ID | Description |
 | --- | --- | --- |
 | [NativeVim](plugins/nativevim) | `nativeidea.vim` | Official IdeaVim-style modal editing engine (Normal/Insert/Visual/Visual-Line/Visual-Block/Replace, text objects, registers, macros, `.ideavimrc`, Ex commands, and incremental search) |
+| [MybatisX](plugins/mybatisx) | `nativeidea.mybatisx` | Official MyBatis & MyBatis-Plus productivity plugin (bidirectional Java/Kotlin Mapper <-> XML navigation, gutter icons, XML/`#{}`/OGNL completion, diagnostics, quick fixes, and rename augmentation) |
 
 ## Repository Structure
 

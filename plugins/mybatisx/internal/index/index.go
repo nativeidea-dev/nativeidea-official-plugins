@@ -1,0 +1,659 @@
+package index
+
+import (
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/nativeidea-dev/nativeidea-plugin-sdk/pkg/pluginapi"
+
+	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/model"
+	cfgparser "github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/parser/config"
+	javaparser "github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/parser/java"
+	xmlparser "github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/parser/xml"
+)
+
+// BuiltinTypeAliases covers standard MyBatis built-in type aliases (case-insensitive keys).
+var BuiltinTypeAliases = map[string]string{
+	"_byte":      "byte",
+	"_long":      "long",
+	"_short":     "short",
+	"_int":       "int",
+	"_integer":   "int",
+	"_double":    "double",
+	"_float":     "float",
+	"_boolean":   "boolean",
+	"string":     "java.lang.String",
+	"byte":       "java.lang.Byte",
+	"long":       "java.lang.Long",
+	"short":      "java.lang.Short",
+	"int":        "java.lang.Integer",
+	"integer":    "java.lang.Integer",
+	"double":     "java.lang.Double",
+	"float":      "java.lang.Float",
+	"boolean":    "java.lang.Boolean",
+	"date":       "java.util.Date",
+	"decimal":    "java.math.BigDecimal",
+	"bigdecimal": "java.math.BigDecimal",
+	"biginteger": "java.math.BigInteger",
+	"object":     "java.lang.Object",
+	"map":        "java.util.Map",
+	"hashmap":    "java.util.HashMap",
+	"list":       "java.util.List",
+	"arraylist":  "java.util.ArrayList",
+	"collection": "java.util.Collection",
+	"iterator":   "java.util.Iterator",
+}
+
+// Store is a concurrency-safe in-memory bidirectional index of Java/Kotlin types,
+// MyBatis/MyBatis-Plus Mappers, Mapper XML files, TypeAliases, and Spring/MyBatis configs.
+type Store struct {
+	mu sync.RWMutex
+
+	projectRoot string
+	trusted     bool
+
+	javaFiles   map[string]*model.JavaFile
+	xmlMappers  map[string]*model.XMLMapper
+	configFiles map[string]model.ProjectConfig
+
+	// Derived maps rebuilt on mutation.
+	projectCfg     model.ProjectConfig
+	typesByFQN     map[string]*model.JavaType
+	typesBySimple  map[string][]*model.JavaType
+	mappersByFQN   map[string]*model.JavaType
+	xmlByNamespace map[string][]*model.XMLMapper
+	aliases        map[string]string // lowercase alias -> FQN
+}
+
+// NewStore creates an empty initialized Store.
+func NewStore() *Store {
+	s := &Store{
+		javaFiles:   make(map[string]*model.JavaFile),
+		xmlMappers:  make(map[string]*model.XMLMapper),
+		configFiles: make(map[string]model.ProjectConfig),
+	}
+	s.rebuildLocked()
+	return s
+}
+
+// Reset clears the index and sets project root and trust state.
+func (s *Store) Reset(projectRoot string, trusted bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.projectRoot = projectRoot
+	s.trusted = trusted
+	s.javaFiles = make(map[string]*model.JavaFile)
+	s.xmlMappers = make(map[string]*model.XMLMapper)
+	s.configFiles = make(map[string]model.ProjectConfig)
+	s.rebuildLocked()
+}
+
+// SetTrusted updates the workspace trust flag.
+func (s *Store) SetTrusted(trusted bool) {
+	s.mu.Lock()
+	s.trusted = trusted
+	s.mu.Unlock()
+}
+
+// Trusted reports whether the active project is trusted.
+func (s *Store) Trusted() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.trusted
+}
+
+// ProjectRoot returns the indexed project root path.
+func (s *Store) ProjectRoot() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.projectRoot
+}
+
+// ColdStart discovers and indexes Java, Kotlin, XML, and Spring/MyBatis config files
+// via nativeidea.workspace.v1 findFiles + readFile.
+func (s *Store) ColdStart(client *pluginapi.Client) error {
+	if client == nil {
+		return nil
+	}
+	resp, err := client.FindWorkspaceFiles(pluginapi.WorkspaceFindFilesRequest{
+		IncludeGlobs: []string{
+			"**/*.java",
+			"**/*.kt",
+			"**/*.xml",
+			"**/application*.yml",
+			"**/application*.yaml",
+			"**/application*.properties",
+		},
+		ExcludeGlobs: []string{
+			"**/target/**",
+			"**/build/**",
+			"**/.git/**",
+			"**/node_modules/**",
+			"**/.idea/**",
+		},
+		MaxResults: 20000,
+	})
+	if err != nil {
+		return err
+	}
+
+	javaFiles := make(map[string]*model.JavaFile)
+	xmlMappers := make(map[string]*model.XMLMapper)
+	configFiles := make(map[string]model.ProjectConfig)
+
+	for _, rel := range resp.Files {
+		norm := NormalizePath(rel)
+		if !isRelevantFile(norm) {
+			continue
+		}
+		fileResp, err := client.ReadWorkspaceFile(pluginapi.WorkspaceReadFileRequest{
+			Path:         norm,
+			PreferBuffer: true,
+			MaxBytes:     2 << 20,
+		})
+		if err != nil {
+			continue
+		}
+		indexIntoMaps(norm, fileResp.Text, javaFiles, xmlMappers, configFiles)
+	}
+
+	s.mu.Lock()
+	s.javaFiles = javaFiles
+	s.xmlMappers = xmlMappers
+	s.configFiles = configFiles
+	s.rebuildLocked()
+	s.mu.Unlock()
+	return nil
+}
+
+// UpdateFile incrementally re-parses a single changed or opened file and updates derived maps.
+func (s *Store) UpdateFile(relPath, text string) {
+	norm := NormalizePath(relPath)
+	if norm == "" || !isRelevantFile(norm) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	delete(s.javaFiles, norm)
+	delete(s.xmlMappers, norm)
+	delete(s.configFiles, norm)
+	indexIntoMaps(norm, text, s.javaFiles, s.xmlMappers, s.configFiles)
+	s.rebuildLocked()
+}
+
+// RemoveFile removes a deleted file from the index.
+func (s *Store) RemoveFile(relPath string) {
+	norm := NormalizePath(relPath)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.javaFiles, norm)
+	delete(s.xmlMappers, norm)
+	delete(s.configFiles, norm)
+	s.rebuildLocked()
+}
+
+func indexIntoMaps(
+	norm, text string,
+	javaFiles map[string]*model.JavaFile,
+	xmlMappers map[string]*model.XMLMapper,
+	configFiles map[string]model.ProjectConfig,
+) {
+	lower := strings.ToLower(norm)
+	base := path.Base(lower)
+	switch {
+	case strings.HasSuffix(lower, ".java"), strings.HasSuffix(lower, ".kt"):
+		javaFiles[norm] = javaparser.Parse(norm, text)
+	case strings.HasSuffix(lower, ".xml"):
+		xm := xmlparser.Parse(norm, text)
+		if xm.IsMapper {
+			xmlMappers[norm] = xm
+		}
+		if cfg, ok := cfgparser.ParseMyBatisConfigXML(text); ok {
+			configFiles[norm] = cfg
+		}
+	case (strings.HasSuffix(lower, ".yml") || strings.HasSuffix(lower, ".yaml")) && strings.HasPrefix(base, "application"):
+		configFiles[norm] = cfgparser.ParseApplicationYAML(text)
+	case strings.HasSuffix(lower, ".properties") && strings.HasPrefix(base, "application"):
+		configFiles[norm] = cfgparser.ParseApplicationProperties(text)
+	}
+}
+
+func isRelevantFile(norm string) bool {
+	lower := strings.ToLower(norm)
+	base := path.Base(lower)
+	if strings.HasSuffix(lower, ".java") || strings.HasSuffix(lower, ".kt") || strings.HasSuffix(lower, ".xml") {
+		if base == "pom.xml" || base == "logback.xml" || base == "logback-spring.xml" {
+			return false
+		}
+		return true
+	}
+	if strings.HasPrefix(base, "application") &&
+		(strings.HasSuffix(lower, ".yml") || strings.HasSuffix(lower, ".yaml") || strings.HasSuffix(lower, ".properties")) {
+		return true
+	}
+	return false
+}
+
+func (s *Store) rebuildLocked() {
+	s.projectCfg = model.NewProjectConfig()
+	s.typesByFQN = make(map[string]*model.JavaType)
+	s.typesBySimple = make(map[string][]*model.JavaType)
+	s.mappersByFQN = make(map[string]*model.JavaType)
+	s.xmlByNamespace = make(map[string][]*model.XMLMapper)
+	s.aliases = make(map[string]string, len(BuiltinTypeAliases)+32)
+
+	for k, v := range BuiltinTypeAliases {
+		s.aliases[k] = v
+	}
+
+	// Merge config files deterministically by sorted path.
+	cfgPaths := make([]string, 0, len(s.configFiles))
+	for p := range s.configFiles {
+		cfgPaths = append(cfgPaths, p)
+	}
+	slices.Sort(cfgPaths)
+	for _, p := range cfgPaths {
+		cfgparser.Merge(&s.projectCfg, s.configFiles[p])
+	}
+	for k, v := range s.projectCfg.ExplicitAliases {
+		s.aliases[strings.ToLower(k)] = v
+	}
+
+	// Index XML mappers by namespace (sorted by file path for deterministic ordering).
+	xmlPaths := make([]string, 0, len(s.xmlMappers))
+	for p := range s.xmlMappers {
+		xmlPaths = append(xmlPaths, p)
+	}
+	slices.Sort(xmlPaths)
+	for _, p := range xmlPaths {
+		xm := s.xmlMappers[p]
+		if xm != nil && xm.IsMapper && xm.Namespace != "" {
+			s.xmlByNamespace[xm.Namespace] = append(s.xmlByNamespace[xm.Namespace], xm)
+		}
+	}
+
+	// Index Java/Kotlin types.
+	javaPaths := make([]string, 0, len(s.javaFiles))
+	for p := range s.javaFiles {
+		javaPaths = append(javaPaths, p)
+	}
+	slices.Sort(javaPaths)
+	for _, p := range javaPaths {
+		jf := s.javaFiles[p]
+		if jf == nil {
+			continue
+		}
+		for _, jt := range jf.Types {
+			s.typesByFQN[jt.FQN] = jt
+			s.typesBySimple[jt.Name] = append(s.typesBySimple[jt.Name], jt)
+
+			// Identify Mappers: @Mapper, extends BaseMapper<T>, or referenced by an XML namespace.
+			if jt.Kind == "interface" {
+				if jt.HasMapperAnno || jt.ExtendsBaseMP || len(s.xmlByNamespace[jt.FQN]) > 0 {
+					s.mappersByFQN[jt.FQN] = jt
+				}
+			}
+
+			// Register @Alias annotations.
+			if jt.Alias != "" {
+				s.aliases[strings.ToLower(jt.Alias)] = jt.FQN
+			}
+
+			// Register type-aliases-package matches.
+			for _, pkgPattern := range s.projectCfg.TypeAliasesPackages {
+				if matchesPackagePattern(jt.Package, pkgPattern) {
+					aliasKey := strings.ToLower(jt.Name)
+					if _, exists := s.aliases[aliasKey]; !exists {
+						s.aliases[aliasKey] = jt.FQN
+					}
+				}
+			}
+		}
+	}
+}
+
+// Stats returns counts of indexed Mappers and Mapper XML files.
+func (s *Store) Stats() (mappers, xmls int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.mappersByFQN), len(s.xmlMappers)
+}
+
+// ProjectConfig returns a copy of the merged MyBatis/Spring configuration.
+func (s *Store) ProjectConfig() model.ProjectConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.projectCfg
+}
+
+// JavaFile returns the parsed Java/Kotlin file at relPath, if indexed.
+func (s *Store) JavaFile(relPath string) *model.JavaFile {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.javaFiles[NormalizePath(relPath)]
+}
+
+// XMLMapper returns the parsed Mapper XML at relPath, if indexed.
+func (s *Store) XMLMapper(relPath string) *model.XMLMapper {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.xmlMappers[NormalizePath(relPath)]
+}
+
+// MapperByFQN looks up a Mapper interface by its fully qualified name.
+func (s *Store) MapperByFQN(fqn string) *model.JavaType {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if m, ok := s.mappersByFQN[fqn]; ok {
+		return m
+	}
+	if jt, ok := s.typesByFQN[fqn]; ok && jt.Kind == "interface" {
+		return jt
+	}
+	return nil
+}
+
+// TypeByFQN looks up any parsed Java/Kotlin type by FQN.
+func (s *Store) TypeByFQN(fqn string) *model.JavaType {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.typesByFQN[fqn]
+}
+
+// ResolveMapperForType resolves a field type (FQN or simple name) to a known Mapper interface.
+func (s *Store) ResolveMapperForType(fqn, simple string) *model.JavaType {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if m, ok := s.mappersByFQN[fqn]; ok {
+		return m
+	}
+	if list := s.typesBySimple[simple]; len(list) > 0 {
+		for _, jt := range list {
+			if _, ok := s.mappersByFQN[jt.FQN]; ok {
+				return jt
+			}
+		}
+	}
+	return nil
+}
+
+// IsMapper reports whether fqn is recognized as a MyBatis/MyBatis-Plus Mapper interface.
+func (s *Store) IsMapper(fqn string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.mappersByFQN[fqn]
+	return ok
+}
+
+// AllMappers returns all indexed Mapper interfaces sorted by FQN.
+func (s *Store) AllMappers() []*model.JavaType {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*model.JavaType, 0, len(s.mappersByFQN))
+	for _, m := range s.mappersByFQN {
+		out = append(out, m)
+	}
+	slices.SortFunc(out, func(a, b *model.JavaType) int {
+		return strings.Compare(a.FQN, b.FQN)
+	})
+	return out
+}
+
+// XMLsForNamespace returns all Mapper XML files matching namespace.
+func (s *Store) XMLsForNamespace(namespace string) []*model.XMLMapper {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	src := s.xmlByNamespace[namespace]
+	out := make([]*model.XMLMapper, len(src))
+	copy(out, src)
+	return out
+}
+
+// StatementsForMethod returns all XML statements matching (namespace, methodName).
+type StatementMatch struct {
+	XML  *model.XMLMapper
+	Stmt *model.XMLStatement
+}
+
+func (s *Store) StatementsForMethod(namespace, methodName string) []StatementMatch {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var matches []StatementMatch
+	for _, xm := range s.xmlByNamespace[namespace] {
+		for _, st := range xm.Statements {
+			if st.ID == methodName {
+				matches = append(matches, StatementMatch{XML: xm, Stmt: st})
+			}
+		}
+	}
+	return matches
+}
+
+// MethodForStatement resolves the Java/Kotlin Mapper type and method for an XML statement ID.
+func (s *Store) MethodForStatement(namespace, stmtID string) (*model.JavaType, *model.JavaMethod) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	jt := s.typesByFQN[namespace]
+	if jt == nil {
+		return nil, nil
+	}
+	for i := range jt.Methods {
+		if jt.Methods[i].Name == stmtID {
+			return jt, &jt.Methods[i]
+		}
+	}
+	return jt, nil
+}
+
+// ResolveTypeOrAlias resolves a MyBatis type name or TypeAlias (e.g. "User", "user", "com.example.User")
+// to a parsed JavaType (if it exists in the workspace) and its canonical FQN (including built-ins).
+func (s *Store) ResolveTypeOrAlias(name string) (*model.JavaType, string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.resolveTypeOrAliasLocked(name)
+}
+
+func (s *Store) resolveTypeOrAliasLocked(name string) (*model.JavaType, string, bool) {
+	n := strings.TrimSpace(name)
+	if n == "" {
+		return nil, "", false
+	}
+	if jt, ok := s.typesByFQN[n]; ok {
+		return jt, jt.FQN, true
+	}
+	if fqn, ok := s.aliases[strings.ToLower(n)]; ok {
+		return s.typesByFQN[fqn], fqn, true
+	}
+	// Accept standard java.* / javax.* / jakarta.* FQN references even without JDK sources indexed.
+	if strings.HasPrefix(n, "java.") || strings.HasPrefix(n, "javax.") || strings.HasPrefix(n, "jakarta.") {
+		return nil, n, true
+	}
+	// Fallback: unique simple name match if workspace has it.
+	if list := s.typesBySimple[n]; len(list) == 1 {
+		return list[0], list[0].FQN, true
+	}
+	return nil, "", false
+}
+
+// ResolveParamType resolves a JavaParam's type to a parsed JavaType in the workspace, if any.
+func (s *Store) ResolveParamType(p model.JavaParam, owner *model.JavaType) *model.JavaType {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if p.TypeFQN != "" {
+		if jt, ok := s.typesByFQN[p.TypeFQN]; ok {
+			return jt
+		}
+	}
+	if owner != nil {
+		for _, pkg := range owner.WildcardImports {
+			if jt, ok := s.typesByFQN[pkg+"."+p.TypeSimple]; ok {
+				return jt
+			}
+		}
+		if owner.Package != "" {
+			if jt, ok := s.typesByFQN[owner.Package+"."+p.TypeSimple]; ok {
+				return jt
+			}
+		}
+	}
+	if list := s.typesBySimple[p.TypeSimple]; len(list) == 1 {
+		return list[0]
+	}
+	return nil
+}
+
+// ResolveFieldPath walks a dotted property path (e.g. ["address", "city"]) starting from rootType.
+func (s *Store) ResolveFieldPath(rootType *model.JavaType, props []string) (*model.JavaType, *model.JavaField) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cur := rootType
+	var lastField *model.JavaField
+	for _, prop := range props {
+		if cur == nil {
+			return nil, nil
+		}
+		var found *model.JavaField
+		for i := range cur.Fields {
+			if cur.Fields[i].Name == prop {
+				found = &cur.Fields[i]
+				break
+			}
+		}
+		if found == nil {
+			return nil, nil
+		}
+		lastField = found
+		if next, ok := s.typesByFQN[found.TypeFQN]; ok {
+			cur = next
+		} else if list := s.typesBySimple[found.TypeSimple]; len(list) == 1 {
+			cur = list[0]
+		} else {
+			cur = nil
+		}
+	}
+	return cur, lastField
+}
+
+// AllTypeAliases returns sorted (alias -> fqn) entries for completion.
+func (s *Store) AllTypeAliases() []AliasEntry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]AliasEntry, 0, len(s.aliases)+len(s.typesByFQN))
+	seen := make(map[string]bool)
+	for alias, fqn := range s.aliases {
+		out = append(out, AliasEntry{Label: alias, FQN: fqn, IsAlias: true})
+		seen[alias] = true
+	}
+	for fqn := range s.typesByFQN {
+		if !seen[fqn] {
+			out = append(out, AliasEntry{Label: fqn, FQN: fqn})
+		}
+	}
+	slices.SortFunc(out, func(a, b AliasEntry) int {
+		return strings.Compare(a.Label, b.Label)
+	})
+	return out
+}
+
+// AliasEntry represents one TypeAlias or FQN candidate.
+type AliasEntry struct {
+	Label   string
+	FQN     string
+	IsAlias bool
+}
+
+// DefaultXMLPathForMapper computes the project-relative path where a new *Mapper.xml should be created,
+// honoring multi-module prefixes (e.g. module-a/src/main/java/... -> module-a/src/main/resources/...)
+// and Spring Boot mapper-locations when configured.
+func (s *Store) DefaultXMLPathForMapper(mapper *model.JavaType, defaultXMLDir string) string {
+	s.mu.RLock()
+	cfg := s.projectCfg
+	s.mu.RUnlock()
+
+	if mapper == nil {
+		return ""
+	}
+	dir := strings.TrimSpace(defaultXMLDir)
+	if dir == "" {
+		dir = "src/main/resources/mapper"
+	}
+
+	// Derive directory from configured mapper-locations (e.g. "classpath*:mapper/**/*.xml" -> "src/main/resources/mapper").
+	if len(cfg.MapperLocations) > 0 {
+		loc := cfg.MapperLocations[0]
+		loc = strings.TrimPrefix(loc, "classpath*:")
+		loc = strings.TrimPrefix(loc, "classpath:")
+		loc = strings.TrimPrefix(loc, "/")
+		if wild := strings.IndexAny(loc, "*?"); wild >= 0 {
+			loc = strings.TrimSuffix(loc[:wild], "/")
+		} else {
+			loc = path.Dir(loc)
+		}
+		if loc != "" && loc != "." {
+			dir = "src/main/resources/" + strings.TrimPrefix(loc, "/")
+		}
+	}
+
+	// Preserve Maven/Gradle sub-module prefix if the Mapper lives under <module>/src/main/...
+	normFile := NormalizePath(mapper.FilePath)
+	modulePrefix := ""
+	if idx := strings.Index(normFile, "/src/main/"); idx > 0 {
+		modulePrefix = normFile[:idx]
+	}
+
+	fileName := mapper.Name + ".xml"
+	if modulePrefix != "" && !strings.HasPrefix(dir, modulePrefix+"/") {
+		return path.Join(modulePrefix, dir, fileName)
+	}
+	return path.Join(dir, fileName)
+}
+
+// NormalizePath converts OS separators to forward slashes and cleans leading "./".
+func NormalizePath(p string) string {
+	p = filepath.ToSlash(strings.TrimSpace(p))
+	p = strings.TrimPrefix(p, "./")
+	return p
+}
+
+func matchesPackagePattern(pkg, pattern string) bool {
+	pkg = strings.TrimSpace(pkg)
+	pattern = strings.TrimSpace(pattern)
+	if pkg == "" || pattern == "" {
+		return false
+	}
+	if pkg == pattern || strings.HasPrefix(pkg, pattern+".") {
+		return true
+	}
+	// Handle Spring wildcard package patterns like "com.example.*.entity" or "com.example.**.domain"
+	if strings.ContainsRune(pattern, '*') {
+		patParts := strings.Split(pattern, ".")
+		pkgParts := strings.Split(pkg, ".")
+		return matchPkgParts(patParts, pkgParts)
+	}
+	return false
+}
+
+func matchPkgParts(pat, pkg []string) bool {
+	if len(pat) == 0 {
+		return true
+	}
+	if pat[0] == "**" {
+		for i := 0; i <= len(pkg); i++ {
+			if matchPkgParts(pat[1:], pkg[i:]) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(pkg) == 0 {
+		return false
+	}
+	if pat[0] == "*" || pat[0] == pkg[0] {
+		return matchPkgParts(pat[1:], pkg[1:])
+	}
+	return false
+}
