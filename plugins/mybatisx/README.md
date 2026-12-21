@@ -1,15 +1,24 @@
 # MybatisX for NativeIDEA
 
-Official MyBatis & MyBatis-Plus productivity plugin for NativeIDEA (`nativeidea.mybatisx`), powered by a 100% pure-Go parser & incremental index over `nativeidea-plugin-sdk` v0.2.0.
+Official MyBatis & MyBatis-Plus productivity plugin for NativeIDEA (`nativeidea.mybatisx`), powered by a 100% pure-Go parser, incremental index, and native NSGo workbench services over `nativeidea-plugin-sdk` v0.3.0.
 
-## Features (Phase 1)
+## Features
 
+### Phase 1
 - **Bidirectional Gutter Navigation & Actions**: Java/Kotlin Mapper interfaces & methods <-> XML `<mapper>` / `<select|insert|update|delete>`, Service `@Autowired`/`@Resource` -> Mapper, multi-target XML chooser, and `Jump Between Mapper and XML` (`Ctrl+Alt+M`).
 - **Bidirectional Go to Definition**: Navigate between Mapper interfaces/methods and XML, plus XML `namespace`, `id`, `resultMap`, `<include refid>`, `resultType`/`parameterType`/`ofType` (including built-in, `@Alias`, `mybatis-config.xml`, and Spring Boot `type-aliases-package` aliases), `#{param.prop}`, and `<if test>` references back to Java/Kotlin.
 - **Smart XML & Placeholder Completion**: XML tags/attributes, TypeAlias completion, `#{...}` / `${...}` parameters & nested entity properties plus `jdbcType`/`mode`/`typeHandler`, and `<if test>` / `<foreach collection>` variable suggestions.
 - **MyBatis & MyBatis-Plus Diagnostics**: Missing XML statement detection with automatic exemptions for MyBatis-Plus 2/3 `BaseMapper` inherited methods, annotation SQL (`@Select`/`@Insert`/`@Update`/`@Delete`), `@*Provider`, and `default`/`static`/`private` methods; broken XML `namespace`/`id`/`resultMap`/`refid`/`typeAlias` validation; and OGNL `<if|when test>` invalid `===` / assignment `=` checks.
 - **Quick Fixes & Intentions**: Generate XML Statement (configurable method prefix rules), create `*Mapper.xml`, and add `@Param` annotations.
 - **Rename Augmentation**: Renaming a Mapper interface or method augments the host rename plan with matching XML `namespace` and statement `id` edits.
+
+### Phase 2 (v0.2.0)
+- **SmartJPA Method Completion & One-Click SQL Generation**: Chained method name completion (`selectBy`, `findBy`, `getBy`, `queryBy`, `countBy`, `existsBy`, `deleteBy`, `removeBy`, `update...By`, `insertBatch`, `insertSelective`, `And`/`Or`, `In`/`NotIn`/`Between`/`Like`/`NotLike`/`StartingWith`/`EndingWith`/`Containing`/`IsNull`/`IsNotNull`/`GreaterThan`/`LessThan`/`GreaterThanEqual`/`LessThanEqual`/`True`/`False`, `OrderBy...Asc/Desc`) and one-click signature + XML or annotation SQL generation (with JDK 17 text block & MySQL/PostgreSQL/Oracle dialect support).
+- **MyBatis SQL Log Real-time Tool Window**: Subscribes to Run/Test console output (`tasks.v1.subscribeRunOutput`), pairs interleaved multi-thread `Preparing:` / `Parameters:` / `Total:` / `Updates:` logs into executable SQL with safe escaping and truncation protection, plus clipboard/manual paste restoration, keyword filter, history clear, and one-click copy.
+- **Offline Code Generator**: Pure-Go DDL SQL parser (MySQL / PostgreSQL / Oracle / H2) and Java/Kotlin Entity extractor feeding a unified `TableMeta`/`ColumnMeta` model, with native modal wizard and 4 built-in templates (`mybatis-plus3`, `mybatis-plus2`, `default-all`, `mybatis-plus3-kotlin`) supporting Lombok, Swagger2/OpenAPI3, and Restricted Mode / relative path safety checks.
+- **MyBatis Dynamic Tag-Preserving SQL Formatter**: Formats Mapper XML and Java/Kotlin annotation SQL (`<script>`, text blocks, string arrays) while preserving all MyBatis dynamic tags (`<if>`, `<where>`, `<set>`, `<choose>`, `<when>`, `<otherwise>`, `<foreach>`, `<trim>`, `<bind>`, `<include>`), `<![CDATA[...]]>`, and `#{...}`/`${...}` placeholders, honoring project-root `.sqlformat` / `.sqlformat.yml` / `.sqlformat.json`.
+- **XML / Placeholder / Mapper Hover**: Markdown hover tooltips for XML `namespace`, `resultMap`, `<include refid>`, `resultType` (with TypeAlias FQN resolution), `#{param.prop}` (Java type & `@TableField` column), and Mapper interface/method XML summaries.
+- **Project View & Editor Tab Bird Icons**: Idempotent `projectview.v1.setFileIconOverrides` applying sanitized red/blue bird or classic icons to recognized Mapper interfaces and Mapper XML files.
 
 ## Build & Test
 

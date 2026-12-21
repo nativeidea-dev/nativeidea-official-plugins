@@ -7,6 +7,7 @@ import (
 
 	"github.com/nativeidea-dev/nativeidea-plugin-sdk/pkg/pluginapi"
 
+	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/smartjpa"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/i18n"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/index"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/model"
@@ -173,6 +174,9 @@ func Handle(store *index.Store, req pluginapi.CodeActionProviderRequest, setting
 			}
 		}
 	}
+
+	// Append SmartJPA method signature & SQL generation actions when applicable.
+	actions = append(actions, smartjpa.CodeActions(store, jf, req, settings)...)
 
 	return pluginapi.CodeActionProviderResponse{Actions: actions}
 }

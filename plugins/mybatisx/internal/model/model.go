@@ -2,6 +2,7 @@ package model
 
 import (
 	"strings"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -166,28 +167,97 @@ func UTF16Len(s string) int {
 
 // Settings holds user-configurable MybatisX preferences.
 type Settings struct {
-	IconStyle         string
-	SelectPrefixes    []string
-	InsertPrefixes    []string
-	UpdatePrefixes    []string
-	DeletePrefixes    []string
-	DefaultXMLDir     string
-	EnableDiagnostics bool
-	Locale            string
+	IconStyle          string
+	SelectPrefixes     []string
+	InsertPrefixes     []string
+	UpdatePrefixes     []string
+	DeletePrefixes     []string
+	DefaultXMLDir      string
+	EnableDiagnostics  bool
+	Locale             string
+	SQLDialect         string
+	SmartJPAMode       string
+	JDK17TextBlock     bool
+	EnableSQLLog       bool
+	EnableSQLFormatter bool
+	EnableFileIcons    bool
 }
 
 // DefaultSettings returns default MybatisX settings matching nativeidea-plugin.yaml.
 func DefaultSettings() Settings {
 	return Settings{
-		IconStyle:         "bird",
-		SelectPrefixes:    []string{"select", "get", "find", "list", "query", "count", "exists"},
-		InsertPrefixes:    []string{"insert", "add", "save", "create", "batchInsert"},
-		UpdatePrefixes:    []string{"update", "modify", "edit", "set"},
-		DeletePrefixes:    []string{"delete", "remove", "del", "drop"},
-		DefaultXMLDir:     "src/main/resources/mapper",
-		EnableDiagnostics: true,
-		Locale:            "en",
+		IconStyle:          "bird",
+		SelectPrefixes:     []string{"select", "get", "find", "list", "query", "count", "exists"},
+		InsertPrefixes:     []string{"insert", "add", "save", "create", "batchInsert"},
+		UpdatePrefixes:     []string{"update", "modify", "edit", "set"},
+		DeletePrefixes:     []string{"delete", "remove", "del", "drop"},
+		DefaultXMLDir:      "src/main/resources/mapper",
+		EnableDiagnostics:  true,
+		Locale:             "en",
+		SQLDialect:         "mysql",
+		SmartJPAMode:       "xml",
+		JDK17TextBlock:     false,
+		EnableSQLLog:       true,
+		EnableSQLFormatter: true,
+		EnableFileIcons:    true,
 	}
+}
+
+// CamelToSnake converts a CamelCase or lowerCamelCase identifier into snake_case
+// (e.g. "userName" -> "user_name", "userID" -> "user_id", "HTTPCode" -> "http_code").
+func CamelToSnake(name string) string {
+	s := strings.TrimSpace(name)
+	if s == "" {
+		return ""
+	}
+	runes := []rune(s)
+	var b strings.Builder
+	b.Grow(len(s) + 4)
+	for i, r := range runes {
+		if unicode.IsUpper(r) {
+			if i > 0 {
+				prev := runes[i-1]
+				nextIsLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+				if prev != '_' && (unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextIsLower)) {
+					b.WriteByte('_')
+				}
+			}
+			b.WriteRune(unicode.ToLower(r))
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// SnakeToCamel converts a snake_case or kebab-case identifier to CamelCase or lowerCamelCase.
+func SnakeToCamel(name string, upperFirst bool) string {
+	s := strings.TrimSpace(name)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	capNext := upperFirst
+	firstWritten := false
+	for _, r := range s {
+		if r == '_' || r == '-' || r == ' ' {
+			if firstWritten {
+				capNext = true
+			}
+			continue
+		}
+		if capNext {
+			b.WriteRune(unicode.ToUpper(r))
+			capNext = false
+		} else if !firstWritten && !upperFirst {
+			b.WriteRune(unicode.ToLower(r))
+		} else {
+			b.WriteRune(unicode.ToLower(r))
+		}
+		firstWritten = true
+	}
+	return b.String()
 }
 
 // ParsePrefixList splits a semicolon- or comma-separated prefix rule string.
@@ -444,9 +514,13 @@ type XMLResultMap struct {
 
 // XMLSqlFragment describes a <sql id="..."> reusable fragment.
 type XMLSqlFragment struct {
-	ID       string
-	IDRange  Range
-	TagRange Range
+	ID          string
+	IDRange     Range
+	TagRange    Range
+	StartOffset int
+	InnerStart  int
+	InnerEnd    int
+	EndOffset   int
 }
 
 // XMLStatement describes a <select|insert|update|delete> statement inside <mapper>.
@@ -456,6 +530,8 @@ type XMLStatement struct {
 	IDRange            Range
 	TagRange           Range
 	StartOffset        int
+	InnerStart         int
+	InnerEnd           int
 	EndOffset          int
 	ResultType         string
 	ResultTypeRange    Range

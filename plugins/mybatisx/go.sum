@@ -1,5 +1,5 @@
-github.com/nativeidea-dev/nativeidea-plugin-sdk v0.2.0 h1:Q3DwQ12Mi52m1rXz9LkhdCn7uD4eZyZ9Wph6ccZFul0=
-github.com/nativeidea-dev/nativeidea-plugin-sdk v0.2.0/go.mod h1:keMWYeTocx0mk772LFsCTqTvFP/L1WQnNML1oPM6e0M=
+github.com/nativeidea-dev/nativeidea-plugin-sdk v0.3.0 h1:2L1ymiu1iMahB73rp1AFA6rj+Qxky9dlYU8vclHo0HY=
+github.com/nativeidea-dev/nativeidea-plugin-sdk v0.3.0/go.mod h1:keMWYeTocx0mk772LFsCTqTvFP/L1WQnNML1oPM6e0M=
 github.com/odvcencio/gotreesitter v0.59.0 h1:dV+ToYtz58Kn6jnVko71TvwQeWPVIL9qnup2zA9axbU=
 github.com/odvcencio/gotreesitter v0.59.0/go.mod h1:hBVkghd0paaYAVwd2087vfwdeU984bQbMo9LvpE0moo=
 go.yaml.in/yaml/v3 v3.0.6 h1:zcDfvjXEqTQmpjniUBLc91xYJMB2c4QOFxEF/LCEckM=
