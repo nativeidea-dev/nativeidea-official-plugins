@@ -12,7 +12,7 @@ import (
 const (
 	nativeVimPluginID      = "nativeidea.vim"
 	nativeVimPluginName    = "NativeVim"
-	nativeVimPluginVersion = "1.0.0"
+	nativeVimPluginVersion = "0.1.0"
 	nativeVimToggleAction  = "nativeidea.vim.toggle"
 	nativeVimStatusID      = "nativeidea.vim.mode"
 	nativeVimInterceptorID = "nativeidea.vim.keys"

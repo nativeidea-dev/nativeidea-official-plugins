@@ -1,0 +1,324 @@
+name: Release Official Plugin
+
+on:
+  push:
+    tags:
+      - "plugins/*/v*"
+  workflow_dispatch:
+    inputs:
+      plugin:
+        description: "Plugin directory under plugins/ (e.g. nativevim)"
+        required: true
+        default: "nativevim"
+        type: string
+      version:
+        description: "Release semver version without leading v (e.g. 0.1.0)"
+        required: true
+        default: "0.1.0"
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  OFFICIAL_PUBLIC_KEY: "Kov9uDxzwjU+kR2Bt5HGTYNRphFP3t7RRSq3VbUeC0A="
+  OFFICIAL_KEY_ID: "nativeidea-official-2026"
+  SDK_CLI_VERSION: "v0.1.0"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      plugin: ${{ steps.meta.outputs.plugin }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      plugin_id: ${{ steps.meta.outputs.plugin_id }}
+      plugin_name: ${{ steps.meta.outputs.plugin_name }}
+      min_ide_version: ${{ steps.meta.outputs.min_ide_version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve and validate release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [[ ! "$TAG" =~ ^plugins/([a-z0-9_-]+)/v([0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?)$ ]]; then
+              echo "Tag '$TAG' does not match plugins/<name>/v<semver>" >&2
+              exit 1
+            fi
+            PLUGIN="${BASH_REMATCH[1]}"
+            VERSION="${BASH_REMATCH[2]}"
+          else
+            PLUGIN="${{ inputs.plugin }}"
+            VERSION="${{ inputs.version }}"
+            VERSION="${VERSION#v}"
+            TAG="plugins/${PLUGIN}/v${VERSION}"
+          fi
+
+          PLUGIN_DIR="plugins/${PLUGIN}"
+          if [ ! -f "${PLUGIN_DIR}/nativeidea-plugin.yaml" ] || [ ! -f "${PLUGIN_DIR}/nativeext.yaml" ]; then
+            echo "Missing manifests in ${PLUGIN_DIR}" >&2
+            exit 1
+          fi
+
+          yaml_field() {
+            awk -v key="$1" '$0 ~ "^" key ":" { sub("^" key ":[ \t]*", ""); gsub(/^"|"$|\r$/, ""); print; exit }' "$2"
+          }
+
+          PLUGIN_ID="$(yaml_field id "${PLUGIN_DIR}/nativeidea-plugin.yaml")"
+          PLUGIN_NAME="$(yaml_field name "${PLUGIN_DIR}/nativeidea-plugin.yaml")"
+          PLUGIN_VER="$(yaml_field version "${PLUGIN_DIR}/nativeidea-plugin.yaml")"
+          MIN_IDE_VER="$(yaml_field min_ide_version "${PLUGIN_DIR}/nativeidea-plugin.yaml")"
+          EXT_ID="$(yaml_field id "${PLUGIN_DIR}/nativeext.yaml")"
+          EXT_VER="$(yaml_field version "${PLUGIN_DIR}/nativeext.yaml")"
+
+          if [ "$PLUGIN_ID" != "$EXT_ID" ]; then
+            echo "ID mismatch: nativeidea-plugin.yaml ($PLUGIN_ID) != nativeext.yaml ($EXT_ID)" >&2
+            exit 1
+          fi
+          if [ "$PLUGIN_VER" != "$VERSION" ] || [ "$EXT_VER" != "$VERSION" ]; then
+            echo "Version mismatch: tag=$VERSION, plugin=$PLUGIN_VER, nativeext=$EXT_VER" >&2
+            exit 1
+          fi
+
+          echo "plugin=${PLUGIN}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "plugin_id=${PLUGIN_ID}" >> "$GITHUB_OUTPUT"
+          echo "plugin_name=${PLUGIN_NAME}" >> "$GITHUB_OUTPUT"
+          echo "min_ide_version=${MIN_IDE_VER}" >> "$GITHUB_OUTPUT"
+          echo "Prepared release: ${PLUGIN_NAME} (${PLUGIN_ID}) v${VERSION} [${TAG}]"
+
+  test:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache-dependency-path: plugins/${{ needs.prepare.outputs.plugin }}/go.sum
+      - name: Vet & Test Plugin
+        working-directory: plugins/${{ needs.prepare.outputs.plugin }}
+        run: |
+          CGO_ENABLED=0 go vet ./...
+          CGO_ENABLED=0 go test -count=1 ./...
+
+  build:
+    needs: [prepare, test]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos_arm64
+            os: macos-15
+            goos: darwin
+            goarch: arm64
+          - target: macos_x64
+            os: macos-15-intel
+            goos: darwin
+            goarch: amd64
+          - target: linux_x64
+            os: ubuntu-latest
+            goos: linux
+            goarch: amd64
+          - target: linux_arm64
+            os: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+          - target: windows_x64
+            os: windows-latest
+            goos: windows
+            goarch: amd64
+          - target: windows_arm64
+            os: windows-11-arm
+            goos: windows
+            goarch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache-dependency-path: plugins/${{ needs.prepare.outputs.plugin }}/go.sum
+      - name: Setup llvm-mingw for Windows ARM64
+        if: matrix.target == 'windows_arm64'
+        shell: pwsh
+        run: |
+          $ver = "20261215"
+          $zip = "llvm-mingw-$ver-ucrt-aarch64.zip"
+          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$ver/$zip"
+          $dest = Join-Path $env:RUNNER_TEMP "llvm-mingw"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          curl.exe -fsSL -o (Join-Path $env:RUNNER_TEMP $zip) $url
+          tar.exe -xf (Join-Path $env:RUNNER_TEMP $zip) -C $dest
+          $binDir = Join-Path $dest "llvm-mingw-$ver-ucrt-aarch64\bin"
+          if (-not (Test-Path (Join-Path $binDir "aarch64-w64-mingw32-gcc.exe"))) {
+            throw "Expected aarch64-w64-mingw32-gcc.exe in $binDir"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $binDir
+          Add-Content -Path $env:GITHUB_ENV -Value "CC=aarch64-w64-mingw32-gcc"
+          Add-Content -Path $env:GITHUB_ENV -Value "CXX=aarch64-w64-mingw32-g++"
+      - name: Build native binary (${{ matrix.target }})
+        id: build
+        working-directory: plugins/${{ needs.prepare.outputs.plugin }}
+        shell: bash
+        env:
+          CGO_ENABLED: "1"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          OUT_PATH="$(awk -v tgt="${TARGET}" '
+            $0 ~ "^  " tgt ":" { in_tgt=1; next }
+            in_tgt && /^  [^ ]/ { in_tgt=0 }
+            in_tgt && /^    path:/ { sub(/^    path:[ \t]*/, ""); gsub(/^"|"$|\r$/, ""); print; exit }
+          ' nativeext.yaml)"
+          if [ -z "$OUT_PATH" ]; then
+            echo "Could not resolve binary path for target ${TARGET} in nativeext.yaml" >&2
+            exit 1
+          fi
+          mkdir -p "$(dirname "$OUT_PATH")"
+          go build -buildmode=c-shared -tags=nativeext_plugin -o "$OUT_PATH" .
+          ls -la "$OUT_PATH"
+
+          STAGE_BIN="${RUNNER_TEMP}/bin-upload/${TARGET}"
+          mkdir -p "${STAGE_BIN}/$(dirname "$OUT_PATH")"
+          cp "$OUT_PATH" "${STAGE_BIN}/${OUT_PATH}"
+          echo "upload_dir=${STAGE_BIN}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.target }}
+          path: ${{ steps.build.outputs.upload_dir }}
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+      - name: Download built target binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: artifacts
+      - name: Install nativeidea-plugin CLI
+        run: |
+          go install "github.com/nativeidea-dev/nativeidea-plugin-sdk/cmd/nativeidea-plugin@${SDK_CLI_VERSION}"
+          which nativeidea-plugin
+      - name: Stage, sign, verify, and pack .niplugin archives
+        env:
+          PLUGIN: ${{ needs.prepare.outputs.plugin }}
+          PLUGIN_ID: ${{ needs.prepare.outputs.plugin_id }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SIGNING_KEY: ${{ secrets.NATIVEIDEA_OFFICIAL_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SIGNING_KEY:-}" ]; then
+            echo "NATIVEIDEA_OFFICIAL_SIGNING_KEY secret is not configured" >&2
+            exit 1
+          fi
+
+          KEY_FILE="${RUNNER_TEMP}/official-signing.key"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          umask 077
+          printf '%s\n' "$SIGNING_KEY" > "$KEY_FILE"
+          umask 022
+
+          PLUGIN_DIR="plugins/${PLUGIN}"
+          mkdir -p dist
+
+          TARGETS=(macos_arm64 macos_x64 linux_x64 linux_arm64 windows_x64 windows_arm64)
+          for TARGET in "${TARGETS[@]}"; do
+            OUT_PATH="$(awk -v tgt="${TARGET}" '
+              $0 ~ "^  " tgt ":" { in_tgt=1; next }
+              in_tgt && /^  [^ ]/ { in_tgt=0 }
+              in_tgt && /^    path:/ { sub(/^    path:[ \t]*/, ""); gsub(/^"|"$|\r$/, ""); print; exit }
+            ' "${PLUGIN_DIR}/nativeext.yaml")"
+
+            BIN_SRC="artifacts/bin-${TARGET}/${OUT_PATH}"
+            if [ ! -f "$BIN_SRC" ]; then
+              echo "Missing built binary for ${TARGET}: ${BIN_SRC}" >&2
+              exit 1
+            fi
+
+            STAGE="${RUNNER_TEMP}/stage/${TARGET}"
+            rm -rf "$STAGE"
+            mkdir -p "${STAGE}/$(dirname "$OUT_PATH")"
+
+            cp "${PLUGIN_DIR}/nativeidea-plugin.yaml" "${STAGE}/nativeidea-plugin.yaml"
+            cp "${PLUGIN_DIR}/nativeext.yaml" "${STAGE}/nativeext.yaml"
+            if [ -d "${PLUGIN_DIR}/assets" ]; then
+              cp -R "${PLUGIN_DIR}/assets" "${STAGE}/assets"
+            fi
+            cp "$BIN_SRC" "${STAGE}/${OUT_PATH}"
+
+            nativeidea-plugin sign \
+              -dir "$STAGE" \
+              -id "$PLUGIN_ID" \
+              -version "$VERSION" \
+              -target "$TARGET" \
+              -key-id "$OFFICIAL_KEY_ID" \
+              -priv "$KEY_FILE"
+
+            nativeidea-plugin verify \
+              -dir "$STAGE" \
+              -pub "$OFFICIAL_PUBLIC_KEY"
+
+            ARCHIVE="dist/${PLUGIN_ID}-${VERSION}-${TARGET}.niplugin"
+            nativeidea-plugin pack -dir "$STAGE" -out "$ARCHIVE"
+          done
+
+          rm -f "$KEY_FILE"
+
+          (
+            cd dist
+            sha256sum *.niplugin > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+          ls -la dist/
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PLUGIN_ID: ${{ needs.prepare.outputs.plugin_id }}
+          PLUGIN_NAME: ${{ needs.prepare.outputs.plugin_name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          MIN_IDE_VERSION: ${{ needs.prepare.outputs.min_ide_version }}
+        run: |
+          set -euo pipefail
+          TITLE="${PLUGIN_NAME} v${VERSION}"
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          {
+            echo "## ${PLUGIN_NAME} v${VERSION}"
+            echo ""
+            echo "- Plugin ID: \`${PLUGIN_ID}\`"
+            echo "- Version: \`${VERSION}\`"
+            if [ -n "${MIN_IDE_VERSION}" ]; then
+              echo "- Minimum NativeIDEA Version: \`${MIN_IDE_VERSION}\`"
+            fi
+            echo "- Signing Key ID: \`${OFFICIAL_KEY_ID}\`"
+            echo "- Official Ed25519 Public Key: \`${OFFICIAL_PUBLIC_KEY}\`"
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo ""
+            echo '```text'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } > "$NOTES_FILE"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.niplugin dist/SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" dist/*.niplugin dist/SHA256SUMS.txt \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE"
+          fi

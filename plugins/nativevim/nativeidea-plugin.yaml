@@ -2,8 +2,9 @@ schema_version: 1
 id: nativeidea.vim
 name: "NativeVim"
 publisher: nativeidea
-version: "1.0.0"
+version: "0.1.0"
 min_ide_version: "0.1.0"
+icon: "assets/icon.png"
 description: "Official IdeaVim-style modal editing plugin powered by NativeIDEA's nativeext v1 ABI."
 category: "editor"
 homepage: "https://github.com/nativeidea-dev/nativeidea-official-plugins/tree/main/plugins/nativevim"

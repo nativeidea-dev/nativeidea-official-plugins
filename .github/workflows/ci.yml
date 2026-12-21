@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version: "1.25"
           cache-dependency-path: plugins/nativevim/go.sum
       - name: Vet & Test NativeVim
         working-directory: plugins/nativevim
@@ -28,7 +28,7 @@ jobs:
       matrix:
         include:
           - target: macos_arm64
-            os: macos-14
+            os: macos-15
             goos: darwin
             goarch: arm64
             out: lib/libnativevim.dylib
@@ -62,8 +62,26 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version: "1.25"
           cache-dependency-path: plugins/nativevim/go.sum
+      - name: Setup llvm-mingw for Windows ARM64
+        if: matrix.target == 'windows_arm64'
+        shell: pwsh
+        run: |
+          $ver = "20261215"
+          $zip = "llvm-mingw-$ver-ucrt-aarch64.zip"
+          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$ver/$zip"
+          $dest = Join-Path $env:RUNNER_TEMP "llvm-mingw"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          curl.exe -fsSL -o (Join-Path $env:RUNNER_TEMP $zip) $url
+          tar.exe -xf (Join-Path $env:RUNNER_TEMP $zip) -C $dest
+          $binDir = Join-Path $dest "llvm-mingw-$ver-ucrt-aarch64\bin"
+          if (-not (Test-Path (Join-Path $binDir "aarch64-w64-mingw32-gcc.exe"))) {
+            throw "Expected aarch64-w64-mingw32-gcc.exe in $binDir"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $binDir
+          Add-Content -Path $env:GITHUB_ENV -Value "CC=aarch64-w64-mingw32-gcc"
+          Add-Content -Path $env:GITHUB_ENV -Value "CXX=aarch64-w64-mingw32-g++"
       - name: Build NativeVim (${{ matrix.target }})
         working-directory: plugins/nativevim
         shell: bash
