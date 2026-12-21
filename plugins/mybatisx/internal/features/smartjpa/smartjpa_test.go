@@ -338,3 +338,116 @@ public interface UserMapper extends BaseMapper<User> {
 		t.Fatalf("unexpected annotation edits: %s", joined)
 	}
 }
+
+func TestSmartJPAP1IServiceContextFilterDedupAndImports(t *testing.T) {
+	store := buildUserStore(t)
+	settings := model.DefaultSettings()
+
+	// 1. IService<User> must NOT trigger Mapper XML / @Select CodeActions.
+	svcSrc := `package com.example.service;
+import com.baomidou.mybatisplus.extension.service.IService;
+import com.example.entity.User;
+public interface UserService extends IService<User> {
+    selectByUserName
+}
+`
+	jfSvc := javaparser.Parse("src/main/java/com/example/service/UserService.java", svcSrc)
+	svcActions := CodeActions(store, jfSvc, pluginapi.CodeActionProviderRequest{
+		Phase:      pluginapi.CodeActionPhaseProvide,
+		Path:       "src/main/java/com/example/service/UserService.java",
+		LanguageID: "java",
+		Range: pluginapi.EditorRange{
+			Start: pluginapi.EditorPosition{Line: 4, Column: 6},
+			End:   pluginapi.EditorPosition{Line: 4, Column: 6},
+		},
+		Text: svcSrc,
+	}, settings)
+	if len(svcActions) != 0 {
+		t.Fatalf("IService must not receive Mapper SmartJPA CodeActions, got %+v", svcActions)
+	}
+
+	// 2. Completion must skip comments, annotations, parameter lists, and method bodies;
+	// when return type is already typed, InsertText must not duplicate return type.
+	ctxSrc := `package com.example.mapper;
+import com.baomidou.mybatisplus.core.mapper.BaseMapper;
+import com.example.entity.User;
+import org.apache.ibatis.annotations.Mapper;
+@Mapper
+public interface UserMapper extends BaseMapper<User> {
+    // selectBy
+    @Select("selectBy")
+    default int helper(String selectBy) {
+        selectBy
+    }
+    List<User> selectByUserName
+}
+`
+	// Inside comment -> 0 items
+	if r := Complete(store, pluginapi.CompletionProviderRequest{Path: "src/main/java/com/example/mapper/UserMapper.java", LanguageID: "java", Line: 6, Column: 15, Text: ctxSrc}, settings); len(r.Items) != 0 {
+		t.Fatalf("expected 0 completions inside comment, got %d", len(r.Items))
+	}
+	// Inside parameter list -> 0 items
+	if r := Complete(store, pluginapi.CompletionProviderRequest{Path: "src/main/java/com/example/mapper/UserMapper.java", LanguageID: "java", Line: 8, Column: 38, Text: ctxSrc}, settings); len(r.Items) != 0 {
+		t.Fatalf("expected 0 completions inside param list, got %d", len(r.Items))
+	}
+	// Inside default method body -> 0 items
+	if r := Complete(store, pluginapi.CompletionProviderRequest{Path: "src/main/java/com/example/mapper/UserMapper.java", LanguageID: "java", Line: 9, Column: 16, Text: ctxSrc}, settings); len(r.Items) != 0 {
+		t.Fatalf("expected 0 completions inside method body, got %d", len(r.Items))
+	}
+	// After existing return type "List<User> " -> InsertText should NOT duplicate "List<User> "
+	rDecl := Complete(store, pluginapi.CompletionProviderRequest{
+		Path:       "src/main/java/com/example/mapper/UserMapper.java",
+		LanguageID: "java",
+		Line:       11,
+		Column:     len("    List<User> selectByUserName"),
+		Text:       ctxSrc,
+	}, settings)
+	if len(rDecl.Items) == 0 || strings.HasPrefix(rDecl.Items[0].InsertText, "List<User>") {
+		t.Fatalf("expected non-duplicated InsertText after existing return type, got %+v", rDecl.Items)
+	}
+
+	// 3. buildMissingImports includes LocalDateTime when query uses createdAt, and deduplicates existing XML statements.
+	dateStub := `package com.example.mapper;
+import com.baomidou.mybatisplus.core.mapper.BaseMapper;
+import com.example.entity.User;
+import org.apache.ibatis.annotations.Mapper;
+@Mapper
+public interface UserMapper extends BaseMapper<User> {
+    selectByCreatedAtGreaterThan
+}
+`
+	jfDate := javaparser.Parse("src/main/java/com/example/mapper/UserMapper.java", dateStub)
+	dateActs := CodeActions(store, jfDate, pluginapi.CodeActionProviderRequest{
+		Phase: pluginapi.CodeActionPhaseProvide,
+		Path:  "src/main/java/com/example/mapper/UserMapper.java",
+		Range: pluginapi.EditorRange{Start: pluginapi.EditorPosition{Line: 6, Column: 6}, End: pluginapi.EditorPosition{Line: 6, Column: 6}},
+		Text:  dateStub,
+	}, settings)
+	if len(dateActs) == 0 || dateActs[0].Edit == nil {
+		t.Fatalf("expected SmartJPA action for createdAt")
+	}
+	javaEdits := ""
+	for _, e := range dateActs[0].Edit.Edits["src/main/java/com/example/mapper/UserMapper.java"] {
+		javaEdits += e.NewText
+	}
+	if !strings.Contains(javaEdits, "import java.time.LocalDateTime;") {
+		t.Fatalf("expected LocalDateTime import in SmartJPA edit:\n%s", javaEdits)
+	}
+
+	// Deduplication: if XML already has selectByCreatedAtGreaterThan, XML edit must be skipped.
+	store.UpdateFile("src/main/resources/mapper/UserMapper.xml", `<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="com.example.mapper.UserMapper">
+    <select id="selectByCreatedAtGreaterThan" resultType="com.example.entity.User">SELECT * FROM t_user</select>
+</mapper>
+`)
+	dedupActs := CodeActions(store, jfDate, pluginapi.CodeActionProviderRequest{
+		Phase: pluginapi.CodeActionPhaseProvide,
+		Path:  "src/main/java/com/example/mapper/UserMapper.java",
+		Range: pluginapi.EditorRange{Start: pluginapi.EditorPosition{Line: 6, Column: 6}, End: pluginapi.EditorPosition{Line: 6, Column: 6}},
+		Text:  dateStub,
+	}, settings)
+	if len(dedupActs) > 0 && dedupActs[0].Edit != nil && len(dedupActs[0].Edit.Edits["src/main/resources/mapper/UserMapper.xml"]) > 0 {
+		t.Fatalf("expected duplicate XML statement to be skipped, got %+v", dedupActs[0].Edit.Edits)
+	}
+}
+

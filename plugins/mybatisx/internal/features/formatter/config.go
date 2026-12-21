@@ -11,6 +11,8 @@ import (
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/model"
 )
 
+const maxIndentWidth = 16
+
 // Config controls SQL formatting style.
 type Config struct {
 	KeywordCase string // "upper", "lower", "preserve"
@@ -21,10 +23,7 @@ type Config struct {
 
 // DefaultConfig creates a Config initialized from plugin settings and editor request options.
 func DefaultConfig(settings model.Settings, tabSize int, insertSpaces bool) Config {
-	indent := tabSize
-	if indent <= 0 {
-		indent = 4
-	}
+	indent := clampIndentWidth(tabSize)
 	dialect := strings.TrimSpace(settings.SQLDialect)
 	if dialect == "" {
 		dialect = "mysql"
@@ -35,6 +34,16 @@ func DefaultConfig(settings model.Settings, tabSize int, insertSpaces bool) Conf
 		UseTabs:     !insertSpaces && tabSize > 0,
 		Dialect:     dialect,
 	}
+}
+
+func clampIndentWidth(w int) int {
+	if w <= 0 {
+		return 4
+	}
+	if w > maxIndentWidth {
+		return maxIndentWidth
+	}
+	return w
 }
 
 type rawConfigFile struct {
@@ -146,11 +155,7 @@ func (c Config) indentUnit() string {
 	if c.UseTabs {
 		return "\t"
 	}
-	w := c.IndentWidth
-	if w <= 0 {
-		w = 4
-	}
-	return strings.Repeat(" ", w)
+	return strings.Repeat(" ", clampIndentWidth(c.IndentWidth))
 }
 
 func firstStr(a, b string) string {

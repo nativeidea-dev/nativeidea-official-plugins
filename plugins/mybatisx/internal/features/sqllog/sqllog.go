@@ -28,6 +28,9 @@ const (
 	defaultMaxParams      = 1000
 	defaultMaxParamRunes  = 2048
 	defaultMaxLineBufSize = 256 * 1024
+	maxPendingMapEntries  = 256
+	maxLastKeyEntries     = 512
+	maxLineBufferEntries  = 64
 )
 
 // ParamToken represents one parsed MyBatis log parameter value and its declared Java type.
@@ -100,15 +103,13 @@ func (m *Manager) FeedOutput(ev pluginapi.RunOutputEvent) bool {
 
 	bufKey := ev.SessionID + "|" + ev.Stream
 	combined := m.lineBuffers[bufKey] + ev.Text
-	if len(combined) > defaultMaxLineBufSize {
-		combined = combined[len(combined)-defaultMaxLineBufSize:]
-	}
 
 	ts := time.Now()
 	if ev.TimestampMS > 0 {
 		ts = time.UnixMilli(ev.TimestampMS)
 	}
 
+	// Drain all complete '\n'-delimited lines first so oversized chunks never drop tail lines.
 	changed := false
 	for {
 		nl := strings.IndexByte(combined, '\n')
@@ -117,13 +118,28 @@ func (m *Manager) FeedOutput(ev pluginapi.RunOutputEvent) bool {
 		}
 		line := strings.TrimRight(combined[:nl], "\r")
 		combined = combined[nl+1:]
+		if len(line) > defaultMaxLineBufSize {
+			line = line[:defaultMaxLineBufSize]
+		}
 		if m.processLineLocked(ev.SessionID, ev.ConfigName, line, ts) {
 			changed = true
 		}
 	}
-	// If the remaining fragment already contains a complete Parameters/Total/Updates line
-	// without trailing newline? Keep buffered until newline to avoid splitting mid-parameter.
-	m.lineBuffers[bufKey] = combined
+
+	if combined == "" {
+		delete(m.lineBuffers, bufKey)
+	} else {
+		if len(combined) > defaultMaxLineBufSize {
+			combined = combined[len(combined)-defaultMaxLineBufSize:]
+		}
+		if _, exists := m.lineBuffers[bufKey]; !exists && len(m.lineBuffers) >= maxLineBufferEntries {
+			for k := range m.lineBuffers {
+				delete(m.lineBuffers, k)
+				break
+			}
+		}
+		m.lineBuffers[bufKey] = combined
+	}
 	return changed
 }
 
@@ -178,6 +194,20 @@ func (m *Manager) processLineLocked(sessionID, configName, line string, ts time.
 
 	switch kind {
 	case "preparing":
+		if _, exists := m.pending[key]; !exists && len(m.pending) >= maxPendingMapEntries {
+			// Evict oldest pending entry to prevent unbounded growth in long sessions.
+			oldestKey := ""
+			var oldestTS time.Time
+			for pk, pv := range m.pending {
+				if oldestKey == "" || pv.ts.Before(oldestTS) {
+					oldestKey = pk
+					oldestTS = pv.ts
+				}
+			}
+			if oldestKey != "" {
+				delete(m.pending, oldestKey)
+			}
+		}
 		m.pending[key] = &pendingSQL{
 			sessionID:  sessionID,
 			configName: configName,
@@ -255,6 +285,26 @@ func (m *Manager) commitPendingLocked(key string, p *pendingSQL, paramsLine stri
 	m.entries = append(m.entries, entry)
 	if len(m.entries) > m.maxEntries {
 		m.entries = m.entries[len(m.entries)-m.maxEntries:]
+	}
+	if len(m.lastEntryKey) >= maxLastKeyEntries {
+		// Evict stale keys pointing to entries no longer in the ring buffer (or oldest keys).
+		validIDs := make(map[string]bool, len(m.entries))
+		for _, e := range m.entries {
+			validIDs[e.ID] = true
+		}
+		for k, eid := range m.lastEntryKey {
+			if !validIDs[eid] {
+				delete(m.lastEntryKey, k)
+			}
+		}
+		if len(m.lastEntryKey) >= maxLastKeyEntries {
+			for k := range m.lastEntryKey {
+				delete(m.lastEntryKey, k)
+				if len(m.lastEntryKey) < maxLastKeyEntries/2 {
+					break
+				}
+			}
+		}
 	}
 	m.lastEntryKey[key] = id
 	m.lastEntryKey[p.sessionID+"|"+p.thread] = id
@@ -428,10 +478,7 @@ func (m *Manager) BuildToolWindowRoot(locale string) pluginapi.ViewNode {
 			} else if e.UpdateCount != nil {
 				badge = fmt.Sprintf("Updates: %d", *e.UpdateCount)
 			}
-			sub := collapseWhitespace(e.RestoredSQL)
-			if len(sub) > 160 {
-				sub = sub[:157] + "..."
-			}
+			sub := truncateRunes(collapseWhitespace(e.RestoredSQL), 160)
 			if e.Thread != "" && e.Thread != "default" {
 				sub = "[" + e.Thread + "] " + sub
 			}
@@ -463,8 +510,42 @@ func (m *Manager) BuildToolWindowRoot(locale string) pluginapi.ViewNode {
 var (
 	reThreadBracket = regexp.MustCompile(`\[([^\[\]]+)\]`)
 	reNumericLit    = regexp.MustCompile(`^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$`)
-	reTypeIdent     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_$.]*$`)
+	reTypeIdent     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_$.]*(?:\[\])*$`)
 )
+
+func isPlausibleParamType(t string) bool {
+	if !reTypeIdent.MatchString(t) {
+		return false
+	}
+	base := strings.TrimSuffix(t, "[]")
+	for strings.HasSuffix(base, "[]") {
+		base = strings.TrimSuffix(base, "[]")
+	}
+	// Primitive / primitive-array types (e.g. byte[], int[], long, boolean)
+	switch base {
+	case "byte", "short", "int", "long", "float", "double", "boolean", "char", "null":
+		return true
+	}
+	// Qualified Java type name (e.g. java.sql.Timestamp)
+	if dot := strings.LastIndexByte(base, '.'); dot >= 0 && dot+1 < len(base) {
+		c := base[dot+1]
+		return c >= 'A' && c <= 'Z'
+	}
+	// Simple Java/MyBatis class name must begin with an uppercase ASCII letter (e.g. String, Long, LocalDateTime, ByteArrayInputStream).
+	// This avoids falsely splitting String values containing lowercase parentheticals like "hello (world), foo(String)".
+	return len(base) > 0 && base[0] >= 'A' && base[0] <= 'Z'
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-3]) + "..."
+}
 
 func parseLogLine(line string) (kind, payload, thread, logger string, ok bool) {
 	markers := []struct {
@@ -594,7 +675,7 @@ func parseParametersWithLimit(raw string, maxParams int) ([]ParamToken, bool) {
 			}
 			openAbs := i + open
 			candType := strings.TrimSpace(s[openAbs+1 : j])
-			if candType != "" && reTypeIdent.MatchString(candType) {
+			if candType != "" && isPlausibleParamType(candType) {
 				typeStart = openAbs
 				typeEnd = j
 				tokEnd = nextIdx
@@ -799,6 +880,37 @@ func formatRestoredSQL(sql string) string {
 			inSingle = true
 			out.WriteByte(ch)
 			i++
+			continue
+		}
+		// Preserve SQL -- line comments (keep trailing newline so following SQL is not commented out!).
+		if ch == '-' && i+1 < n && s[i+1] == '-' {
+			for i < n && s[i] != '\n' {
+				out.WriteByte(s[i])
+				i++
+			}
+			if i < n && s[i] == '\n' {
+				out.WriteByte('\n')
+				i++
+			}
+			continue
+		}
+		// Preserve SQL /* ... */ block comments verbatim.
+		if ch == '/' && i+1 < n && s[i+1] == '*' {
+			out.WriteString("/*")
+			i += 2
+			for i+1 < n && !(s[i] == '*' && s[i+1] == '/') {
+				out.WriteByte(s[i])
+				i++
+			}
+			if i+1 < n {
+				out.WriteString("*/")
+				i += 2
+			} else {
+				for i < n {
+					out.WriteByte(s[i])
+					i++
+				}
+			}
 			continue
 		}
 		if ch == '(' {

@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/nativeidea-dev/nativeidea-plugin-sdk/pkg/pluginapi"
 
@@ -45,8 +46,9 @@ func formatMapperXML(normPath string, req pluginapi.FormattingProviderRequest, c
 	}
 
 	var edits []pluginapi.LanguageTextEdit
-	formatSpan := func(innerStart, innerEnd, tagStart int) {
-		if innerStart <= 0 || innerEnd <= innerStart || innerEnd > len(req.Text) {
+	formatSpan := func(innerStart, innerEnd, endOffset, tagStart int) {
+		// Strictly skip unclosed tags (where parser left EndOffset <= InnerEnd).
+		if innerStart <= 0 || innerEnd <= innerStart || endOffset <= innerEnd || innerEnd > len(req.Text) {
 			return
 		}
 		if req.Range != nil && (innerEnd < reqStartOff || innerStart > reqEndOff) {
@@ -74,10 +76,10 @@ func formatMapperXML(normPath string, req pluginapi.FormattingProviderRequest, c
 	}
 
 	for _, st := range xm.Statements {
-		formatSpan(st.InnerStart, st.InnerEnd, st.StartOffset)
+		formatSpan(st.InnerStart, st.InnerEnd, st.EndOffset, st.StartOffset)
 	}
 	for _, frag := range xm.SQLFragments {
-		formatSpan(frag.InnerStart, frag.InnerEnd, frag.StartOffset)
+		formatSpan(frag.InnerStart, frag.InnerEnd, frag.EndOffset, frag.StartOffset)
 	}
 
 	return pluginapi.FormattingProviderResponse{
@@ -92,6 +94,7 @@ var sqlAnnotationNames = []string{"@Select", "@Update", "@Delete", "@Insert"}
 
 func formatAnnotationSQL(req pluginapi.FormattingProviderRequest, cfg Config) pluginapi.FormattingProviderResponse {
 	text := req.Text
+	isKotlin := strings.HasSuffix(strings.ToLower(index.NormalizePath(req.Path)), ".kt") || req.LanguageID == "kotlin"
 	li := model.NewLineIndex(text)
 	reqStartOff, reqEndOff := 0, len(text)
 	if req.Range != nil {
@@ -104,6 +107,65 @@ func formatAnnotationSQL(req pluginapi.FormattingProviderRequest, cfg Config) pl
 	n := len(text)
 	i := 0
 	for i < n {
+		// Skip Java/Kotlin line comments, block comments, and string literals so we never
+		// misinterpret @Select(...) mentioned inside comments or string constants.
+		if text[i] == '/' && i+1 < n && text[i+1] == '/' {
+			for i < n && text[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if text[i] == '/' && i+1 < n && text[i+1] == '*' {
+			i += 2
+			for i+1 < n && !(text[i] == '*' && text[i+1] == '/') {
+				i++
+			}
+			if i+1 < n {
+				i += 2
+			} else {
+				i = n
+			}
+			continue
+		}
+		if strings.HasPrefix(text[i:], `"""`) {
+			i += 3
+			endRel := strings.Index(text[i:], `"""`)
+			if endRel < 0 {
+				break
+			}
+			i += endRel + 3
+			continue
+		}
+		if text[i] == '"' {
+			i++
+			for i < n {
+				if text[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if text[i] == '"' {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if text[i] == '\'' {
+			i++
+			for i < n {
+				if text[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if text[i] == '\'' {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
 		if text[i] != '@' {
 			i++
 			continue
@@ -147,7 +209,7 @@ func formatAnnotationSQL(req pluginapi.FormattingProviderRequest, cfg Config) pl
 		annoIndent := lineIndentAt(text, i)
 		innerIndent := annoIndent + cfg.indentUnit()
 
-		if replacement, ok := formatAnnotationArg(trimmedArg, cfg, annoIndent, innerIndent); ok && replacement != rawArg {
+		if replacement, ok := formatAnnotationArg(trimmedArg, cfg, annoIndent, innerIndent, isKotlin); ok && replacement != rawArg {
 			rng := li.RangeFromOffsets(argStart, argEnd)
 			edits = append(edits, pluginapi.LanguageTextEdit{
 				StartLine:   rng.Start.Line,
@@ -169,10 +231,15 @@ func formatAnnotationSQL(req pluginapi.FormattingProviderRequest, cfg Config) pl
 	}
 }
 
-func formatAnnotationArg(trimmed string, cfg Config, annoIndent, innerIndent string) (string, bool) {
-	// 1. Triple-quoted text block: """..."""
-	if strings.HasPrefix(trimmed, `"""`) && strings.HasSuffix(trimmed, `"""`) && len(trimmed) >= 6 {
+func formatAnnotationArg(trimmed string, cfg Config, annoIndent, innerIndent string, isKotlin bool) (string, bool) {
+	// 1. Triple-quoted text block: """...""" (must be a single balanced triple-quoted block)
+	if strings.HasPrefix(trimmed, `"""`) && strings.HasSuffix(trimmed, `"""`) && len(trimmed) >= 6 &&
+		!strings.Contains(trimmed[3:len(trimmed)-3], `"""`) {
 		body := trimmed[3 : len(trimmed)-3]
+		// Strip Java 17 text-block opening line trailing horizontal whitespace + newline.
+		body = strings.TrimLeft(body, " \t")
+		body = strings.TrimPrefix(body, "\r\n")
+		body = strings.TrimPrefix(body, "\n")
 		formatted := FormatMyBatisSQL(body, cfg, innerIndent)
 		return "\"\"\"\n" + formatted + "\n" + innerIndent + "\"\"\"", true
 	}
@@ -191,6 +258,26 @@ func formatAnnotationArg(trimmed string, cfg Config, annoIndent, innerIndent str
 		if !strings.Contains(unquoted, "<script") && !strings.ContainsRune(unquoted, '\n') {
 			return strconv.Quote(collapseSingleLineSQL(formatted)), true
 		}
+		// Kotlin does not support Java {"...", "..."} annotation array syntax.
+		if isKotlin {
+			if !strings.Contains(formatted, `"""`) && !strings.ContainsRune(formatted, '$') {
+				indented := FormatMyBatisSQL(unquoted, cfg, innerIndent)
+				return "\"\"\"\n" + indented + "\n" + innerIndent + "\"\"\"", true
+			}
+			lines := strings.Split(formatted, "\n")
+			var b strings.Builder
+			for idx, ln := range lines {
+				if idx > 0 {
+					b.WriteString(" +\n" + innerIndent)
+				}
+				suffix := ""
+				if idx < len(lines)-1 {
+					suffix = "\n"
+				}
+				b.WriteString(quoteKotlinString(ln + suffix))
+			}
+			return b.String(), true
+		}
 		lines := strings.Split(formatted, "\n")
 		var b strings.Builder
 		b.WriteString("{\n")
@@ -208,7 +295,7 @@ func formatAnnotationArg(trimmed string, cfg Config, annoIndent, innerIndent str
 	}
 
 	// 3. Java string array: {"...", "..."}
-	if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
+	if !isKotlin && strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
 		parts, ok := parseJavaStringArray(trimmed[1 : len(trimmed)-1])
 		if !ok || len(parts) == 0 {
 			return "", false
@@ -232,6 +319,31 @@ func formatAnnotationArg(trimmed string, cfg Config, annoIndent, innerIndent str
 	}
 
 	return "", false
+}
+
+func quoteKotlinString(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '$':
+			b.WriteString(`\$`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 // --- Tag-Preserving MyBatis SQL Formatter Core ---
@@ -435,6 +547,28 @@ func tokenizeMyBatisBody(src string) []mbToken {
 	}
 
 	for i < n {
+		// Skip SQL line comments (-- ...) so apostrophes (e.g. "-- don't") do not swallow tags/placeholders.
+		if src[i] == '-' && i+1 < n && src[i+1] == '-' {
+			for i < n && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+
+		// Skip SQL block comments (/* ... */) so apostrophes or '<' inside comments do not swallow tags.
+		if src[i] == '/' && i+1 < n && src[i+1] == '*' {
+			i += 2
+			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
+				i++
+			}
+			if i+1 < n {
+				i += 2
+			} else {
+				i = n
+			}
+			continue
+		}
+
 		// Preserve #{...} and ${...} as atomic tokens (even inside SQL strings/expressions).
 		if (src[i] == '#' || src[i] == '$') && i+1 < n && src[i+1] == '{' {
 			flushSQL(i)
@@ -642,8 +776,13 @@ func tokenizeSQLRun(s string) []sqlToken {
 			out = append(out, sqlToken{kind: sqlTokString, raw: s[start:i]})
 			continue
 		}
-		// XML entities (&lt;, &gt;, &amp;, &quot;, &apos;), plus optional trailing '=' (e.g. &lt;=, &gt;=)
+		// XML entities (&lt;, &gt;, &amp;, &quot;, &apos;), plus compound &lt;&gt;, &lt;=, &gt;=
 		if ch == '&' {
+			if strings.HasPrefix(s[i:], "&lt;&gt;") {
+				out = append(out, sqlToken{kind: sqlTokEntity, raw: "&lt;&gt;"})
+				i += len("&lt;&gt;")
+				continue
+			}
 			if semi := strings.IndexByte(s[i:], ';'); semi > 1 && semi <= 8 {
 				end := i + semi + 1
 				if end < n && s[end] == '=' {
@@ -654,10 +793,16 @@ func tokenizeSQLRun(s string) []sqlToken {
 				continue
 			}
 		}
-		// Multi-char operators: !=, <>, <=, >=, ||, ::
+		// 3-char operators: ->>
+		if i+2 < n && s[i:i+3] == "->>" {
+			out = append(out, sqlToken{kind: sqlTokOperator, raw: "->>"})
+			i += 3
+			continue
+		}
+		// 2-char operators: !=, <>, <=, >=, ||, ::, ->, :=
 		if i+1 < n {
 			two := s[i : i+2]
-			if two == "!=" || two == "<>" || two == "<=" || two == ">=" || two == "||" || two == "::" {
+			if two == "!=" || two == "<>" || two == "<=" || two == ">=" || two == "||" || two == "::" || two == "->" || two == ":=" {
 				out = append(out, sqlToken{kind: sqlTokOperator, raw: two})
 				i += 2
 				continue
@@ -675,27 +820,59 @@ func tokenizeSQLRun(s string) []sqlToken {
 			i++
 			continue
 		}
-		// Numbers
+		// Numbers (decimal, hex 0xFF, scientific 1e5 / 1.5e-3)
 		if ch >= '0' && ch <= '9' {
 			start := i
-			for i < n && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.') {
-				i++
+			if ch == '0' && i+1 < n && (s[i+1] == 'x' || s[i+1] == 'X') {
+				i += 2
+				for i < n && isHexDigit(s[i]) {
+					i++
+				}
+			} else {
+				for i < n && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.') {
+					i++
+				}
+				if i < n && (s[i] == 'e' || s[i] == 'E') {
+					expPos := i + 1
+					if expPos < n && (s[expPos] == '+' || s[expPos] == '-') {
+						expPos++
+					}
+					if expPos < n && s[expPos] >= '0' && s[expPos] <= '9' {
+						i = expPos
+						for i < n && s[i] >= '0' && s[i] <= '9' {
+							i++
+						}
+					}
+				}
 			}
 			out = append(out, sqlToken{kind: sqlTokNumber, raw: s[start:i]})
 			continue
 		}
-		// Words / identifiers / keywords
-		if unicode.IsLetter(rune(ch)) || ch == '_' || ch >= 0x80 {
+		// Words / identifiers / keywords (full UTF-8 rune-aware decoding so non-ASCII never loops)
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if sz <= 0 {
+			sz = 1
+		}
+		if unicode.IsLetter(r) || r == '_' {
 			start := i
-			for i < n && (unicode.IsLetter(rune(s[i])) || unicode.IsDigit(rune(s[i])) || s[i] == '_' || s[i] == '$') {
-				i++
+			i += sz
+			for i < n {
+				nr, nsz := utf8.DecodeRuneInString(s[i:])
+				if nsz <= 0 {
+					break
+				}
+				if unicode.IsLetter(nr) || unicode.IsDigit(nr) || nr == '_' || nr == '$' {
+					i += nsz
+				} else {
+					break
+				}
 			}
 			w := s[start:i]
 			out = append(out, sqlToken{kind: sqlTokWord, raw: w, upper: strings.ToUpper(w)})
 			continue
 		}
-		out = append(out, sqlToken{kind: sqlTokOperator, raw: string(ch)})
-		i++
+		out = append(out, sqlToken{kind: sqlTokOperator, raw: s[i : i+sz]})
+		i += sz
 	}
 	return out
 }
@@ -781,6 +958,17 @@ func needsSpaceBetween(prev, next byte) bool {
 	return true
 }
 
+var spaceBeforeOpenParenKeywords = map[string]bool{
+	"IN": true, "NOT": true, "WHERE": true, "AND": true, "OR": true,
+	"VALUES": true, "SET": true, "ON": true, "USING": true, "HAVING": true,
+	"SELECT": true, "FROM": true, "JOIN": true, "WHEN": true, "THEN": true,
+	"ELSE": true, "CASE": true, "AS": true, "ANY": true, "ALL": true,
+	"SOME": true, "OVER": true, "FILTER": true, "WITH": true, "INTO": true,
+	"UNION": true, "INTERSECT": true, "EXCEPT": true, "CHECK": true,
+	"DEFAULT": true, "PRIMARY": true, "UNIQUE": true, "REFERENCES": true,
+	"BETWEEN": true, "LIKE": true, "ILIKE": true, "DISTINCT": true,
+}
+
 func shouldSpaceBeforeOpenParen(prev string) bool {
 	trimmed := strings.TrimRight(prev, " \t")
 	if trimmed == "" {
@@ -790,18 +978,27 @@ func shouldSpaceBeforeOpenParen(prev string) bool {
 	if last == '(' || last == '.' {
 		return false
 	}
-	// Functions like CONCAT(...), COUNT(...), COALESCE(...) don't want a space before '('.
-	// Clauses like IN (...), VALUES (...), WHERE (...) do want a space before '('.
-	i := len(trimmed) - 1
-	for i >= 0 && (unicode.IsLetter(rune(trimmed[i])) || unicode.IsDigit(rune(trimmed[i])) || trimmed[i] == '_') {
-		i--
-	}
-	word := strings.ToUpper(trimmed[i+1:])
-	switch word {
-	case "COUNT", "SUM", "AVG", "MIN", "MAX", "CONCAT", "COALESCE", "IFNULL", "NVL", "LOWER", "UPPER", "TRIM", "SUBSTR", "SUBSTRING", "CAST", "CONVERT", "EXISTS":
-		return false
+	// If preceded by an identifier/function name, only insert a space for SQL clauses/keywords,
+	// preserving arbitrary function calls like my_func(...), DATE_FORMAT(...), JSON_EXTRACT(...).
+	r, _ := utf8.DecodeLastRuneInString(trimmed)
+	if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '$' {
+		i := len(trimmed)
+		for i > 0 {
+			pr, sz := utf8.DecodeLastRuneInString(trimmed[:i])
+			if unicode.IsLetter(pr) || unicode.IsDigit(pr) || pr == '_' || pr == '$' {
+				i -= sz
+			} else {
+				break
+			}
+		}
+		word := strings.ToUpper(trimmed[i:])
+		return spaceBeforeOpenParenKeywords[word]
 	}
 	return true
+}
+
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
 func scanPlaceholderEnd(src string, start int) int {
@@ -931,8 +1128,52 @@ func parseJavaStringArray(body string) ([]string, bool) {
 	return parts, true
 }
 
+// collapseSingleLineSQL collapses whitespace to single spaces while preserving
+// spaces inside single-quoted string literals and quoted identifiers.
 func collapseSingleLineSQL(s string) string {
-	return strings.Join(strings.Fields(s), " ")
+	var b strings.Builder
+	b.Grow(len(s))
+	n := len(s)
+	inSpace := false
+	for i := 0; i < n; {
+		ch := s[i]
+		if ch == '\'' || ch == '"' || ch == '`' {
+			if inSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				inSpace = false
+			}
+			q := ch
+			b.WriteByte(q)
+			i++
+			for i < n {
+				b.WriteByte(s[i])
+				if s[i] == q {
+					if q == '\'' && i+1 < n && s[i+1] == '\'' {
+						i++
+						b.WriteByte(s[i])
+						i++
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			inSpace = true
+			i++
+			continue
+		}
+		if inSpace && b.Len() > 0 {
+			b.WriteByte(' ')
+			inSpace = false
+		}
+		b.WriteByte(ch)
+		i++
+	}
+	return b.String()
 }
 
 func lineIndentAt(text string, off int) string {

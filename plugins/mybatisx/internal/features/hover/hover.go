@@ -66,7 +66,7 @@ func hoverXML(store *index.Store, normPath string, req pluginapi.HoverProviderRe
 				b.WriteString(fmt.Sprintf("**MyBatis `<sql>` Fragment** `%s`\n", frag.ID))
 				b.WriteString(fmt.Sprintf("- File: `%s` (line %d)\n", targetXML.FilePath, frag.TagRange.Start.Line+1))
 				if snippet := extractInnerSnippet(targetXML.Text, frag.InnerStart, frag.InnerEnd, 320); snippet != "" {
-					b.WriteString("\n```sql\n" + snippet + "\n```")
+					b.WriteString("\n" + mdCodeFence("sql", snippet))
 				}
 				r := inc.RefIDRange.ToEditorRange()
 				return pluginapi.HoverProviderResponse{Handled: true, Markdown: b.String(), Range: &r}
@@ -90,7 +90,7 @@ func hoverXML(store *index.Store, normPath string, req pluginapi.HoverProviderRe
 			if mapper != nil && method != nil {
 				var b strings.Builder
 				b.WriteString(fmt.Sprintf("**Mapper Method** `%s.%s`\n", mapper.Name, method.Name))
-				b.WriteString(fmt.Sprintf("```%s\n%s\n```\n", mapper.Language, formatMethodSignature(method)))
+				b.WriteString(mdCodeFence(mapper.Language, formatMethodSignature(method)) + "\n")
 				b.WriteString(fmt.Sprintf("- File: `%s` (line %d)", mapper.FilePath, method.NameRange.Start.Line+1))
 				r := st.IDRange.ToEditorRange()
 				return pluginapi.HoverProviderResponse{Handled: true, Markdown: b.String(), Range: &r}
@@ -208,40 +208,71 @@ func hoverPlaceholder(store *index.Store, xm *model.XMLMapper, st *model.XMLStat
 
 	var b strings.Builder
 	prefix := ph.Kind + "{" + ph.Expr + "}"
-	b.WriteString(fmt.Sprintf("**MyBatis Parameter** `%s`\n", prefix))
+	b.WriteString(fmt.Sprintf("**MyBatis Parameter** %s\n", mdInlineCode(prefix)))
 
-	var matchedParam *model.JavaParam
-	for i := range method.Params {
-		p := &method.Params[i]
-		if p.EffectiveName() == ph.Root || p.Name == ph.Root {
-			matchedParam = p
-			break
+	resolved := false
+
+	// 1. Check lexical <foreach item/index> and <bind> variables in scope first so they are never
+	// shadowed or skipped when the Mapper method has a single unannotated parameter.
+	for _, fe := range st.ForeachBlocks {
+		if ph.StartOffset >= fe.OpenOffset && ph.StartOffset <= fe.CloseOffset {
+			if fe.Item != "" && fe.Item == ph.Root {
+				b.WriteString(fmt.Sprintf("- `<foreach>` item of %s\n", mdInlineCode(fe.Collection)))
+				resolved = true
+				break
+			}
+			if fe.Index != "" && fe.Index == ph.Root {
+				b.WriteString(fmt.Sprintf("- `<foreach>` index of %s\n", mdInlineCode(fe.Collection)))
+				resolved = true
+				break
+			}
+		}
+	}
+	if !resolved {
+		for _, bind := range st.BindVars {
+			if bind.Offset <= ph.StartOffset && bind.Name != "" && bind.Name == ph.Root {
+				b.WriteString(fmt.Sprintf("- `<bind>` variable = %s\n", mdInlineCode(bind.Value)))
+				resolved = true
+				break
+			}
 		}
 	}
 
-	resolved := false
-	if matchedParam != nil {
-		if len(ph.Props) == 0 {
-			b.WriteString(fmt.Sprintf("- Parameter: `%s %s`", matchedParam.TypeName, matchedParam.Name))
-			if matchedParam.HasParamAnnotation {
-				b.WriteString(fmt.Sprintf(" (`@Param(%q)`)", matchedParam.EffectiveName()))
+	// 2. Match explicit method parameters by @Param alias or Java/Kotlin parameter name.
+	if !resolved {
+		var matchedParam *model.JavaParam
+		for i := range method.Params {
+			p := &method.Params[i]
+			if p.EffectiveName() == ph.Root || p.Name == ph.Root {
+				matchedParam = p
+				break
 			}
-			b.WriteByte('\n')
-			resolved = true
-		} else if rootType := store.ResolveParamType(*matchedParam, mapper); rootType != nil {
-			ownerType := rootType
-			if len(ph.Props) > 1 {
-				ownerType, _ = store.ResolveFieldPath(rootType, ph.Props[:len(ph.Props)-1])
-			}
-			if ownerType != nil {
-				if _, field := store.ResolveFieldPath(ownerType, []string{ph.Props[len(ph.Props)-1]}); field != nil {
-					writeFieldHoverDetails(&b, ownerType, field)
-					resolved = true
+		}
+		if matchedParam != nil {
+			if len(ph.Props) == 0 {
+				b.WriteString(fmt.Sprintf("- Parameter: %s", mdInlineCode(matchedParam.TypeName+" "+matchedParam.Name)))
+				if matchedParam.HasParamAnnotation {
+					b.WriteString(fmt.Sprintf(" (`@Param(%q)`)", matchedParam.EffectiveName()))
+				}
+				b.WriteByte('\n')
+				resolved = true
+			} else if rootType := store.ResolveParamType(*matchedParam, mapper); rootType != nil {
+				ownerType := rootType
+				if len(ph.Props) > 1 {
+					ownerType, _ = store.ResolveFieldPath(rootType, ph.Props[:len(ph.Props)-1])
+				}
+				if ownerType != nil {
+					if _, field := store.ResolveFieldPath(ownerType, []string{ph.Props[len(ph.Props)-1]}); field != nil {
+						writeFieldHoverDetails(&b, ownerType, field)
+						resolved = true
+					}
 				}
 			}
 		}
-	} else if len(method.Params) == 1 && !method.Params[0].HasParamAnnotation {
-		// Single unannotated entity parameter: ph.Root may be an entity field.
+	}
+
+	// 3. Single unannotated entity parameter: ph.Root may be a direct field on that entity.
+	if !resolved && len(method.Params) == 1 && !method.Params[0].HasParamAnnotation {
 		if rootType := store.ResolveParamType(method.Params[0], mapper); rootType != nil {
 			fullPath := append([]string{ph.Root}, ph.Props...)
 			ownerType := rootType
@@ -252,24 +283,6 @@ func hoverPlaceholder(store *index.Store, xm *model.XMLMapper, st *model.XMLStat
 				if _, field := store.ResolveFieldPath(ownerType, []string{fullPath[len(fullPath)-1]}); field != nil {
 					writeFieldHoverDetails(&b, ownerType, field)
 					resolved = true
-				}
-			}
-		}
-	} else {
-		// Check <foreach item="..."> or <bind name="..."/>
-		for _, fe := range st.ForeachBlocks {
-			if fe.Item == ph.Root && ph.StartOffset >= fe.OpenOffset && ph.StartOffset <= fe.CloseOffset {
-				b.WriteString(fmt.Sprintf("- `<foreach>` item of `%s`\n", fe.Collection))
-				resolved = true
-				break
-			}
-		}
-		if !resolved {
-			for _, bind := range st.BindVars {
-				if bind.Name == ph.Root {
-					b.WriteString(fmt.Sprintf("- `<bind>` variable = `%s`\n", bind.Value))
-					resolved = true
-					break
 				}
 			}
 		}
@@ -365,7 +378,7 @@ func hoverJava(store *index.Store, normPath string, req pluginapi.HoverProviderR
 						}
 						b.WriteByte('\n')
 						if snippet := extractInnerSnippet(match.XML.Text, match.Stmt.InnerStart, match.Stmt.InnerEnd, 360); snippet != "" {
-							b.WriteString("\n```sql\n" + snippet + "\n```\n")
+							b.WriteString("\n" + mdCodeFence("sql", snippet) + "\n")
 						}
 					}
 					r := m.NameRange.ToEditorRange()
@@ -411,7 +424,7 @@ func formatMethodSignature(m *model.JavaMethod) string {
 	return fmt.Sprintf("%s %s(%s)", ret, m.Name, strings.Join(params, ", "))
 }
 
-func extractInnerSnippet(text string, start, end, maxLen int) string {
+func extractInnerSnippet(text string, start, end, maxRunes int) string {
 	if start <= 0 || end <= start || end > len(text) {
 		return ""
 	}
@@ -424,8 +437,45 @@ func extractInnerSnippet(text string, start, end, maxLen int) string {
 		lines[i] = strings.TrimSpace(lines[i])
 	}
 	out := strings.Join(lines, "\n")
-	if len(out) > maxLen {
-		out = out[:maxLen-3] + "..."
+	runes := []rune(out)
+	if len(runes) > maxRunes {
+		if maxRunes <= 3 {
+			return string(runes[:maxRunes])
+		}
+		out = string(runes[:maxRunes-3]) + "..."
 	}
 	return out
+}
+
+func mdInlineCode(s string) string {
+	maxRun := maxBacktickRun(s)
+	fence := strings.Repeat("`", maxRun+1)
+	if strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") {
+		return fence + " " + s + " " + fence
+	}
+	return fence + s + fence
+}
+
+func mdCodeFence(lang, code string) string {
+	fenceLen := maxBacktickRun(code) + 1
+	if fenceLen < 3 {
+		fenceLen = 3
+	}
+	fence := strings.Repeat("`", fenceLen)
+	return fence + lang + "\n" + code + "\n" + fence
+}
+
+func maxBacktickRun(s string) int {
+	best, cur := 0, 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			cur++
+			if cur > best {
+				best = cur
+			}
+		} else {
+			cur = 0
+		}
+	}
+	return best
 }

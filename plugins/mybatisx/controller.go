@@ -187,7 +187,7 @@ func (c *mybatisxController) activate() error {
 	settings := c.currentSettings()
 	if _, err := c.client.RegisterToolWindow(pluginapi.RegisterToolWindowRequest{
 		ID:    sqllog.ToolWindowID,
-		Title: "MybatisX SQL Log",
+		Title: i18n.New(settings.Locale).SQLLogTitle(),
 		Slot:  pluginapi.SlotBottomLeft,
 		Root:  c.sqlLog.BuildToolWindowRoot(settings.Locale),
 	}, c.handleSQLLogViewEvent); err != nil {

@@ -13,11 +13,13 @@ import (
 // TableMeta is the unified table schema model shared across DDL SQL parsing,
 // Java/Kotlin Entity extraction, and future direct database introspection.
 type TableMeta struct {
-	Name        string
-	Comment     string
-	Dialect     string
-	Columns     []ColumnMeta
-	PrimaryKeys []string
+	Name          string
+	Comment       string
+	Dialect       string
+	EntityName    string // optional explicit entity class name (preserved from Java/Kotlin Entity)
+	EntityPackage string // optional explicit entity package (preserved from Java/Kotlin Entity)
+	Columns       []ColumnMeta
+	PrimaryKeys   []string
 }
 
 // ColumnMeta describes one database column and its mapped Java/Kotlin/JDBC types.
@@ -46,7 +48,7 @@ var (
 	reTableCommentOpt = regexp.MustCompile(`(?is)\bCOMMENT\s*=?\s*'((?:''|\\'|[^'])*)'`)
 	reColComment      = regexp.MustCompile(`(?is)\bCOMMENT\s+'((?:''|\\'|[^'])*)'`)
 	reColDefault      = regexp.MustCompile(`(?is)\bDEFAULT\s+('(?:''|\\'|[^'])*'|[^\s,]+)`)
-	reParenPK         = regexp.MustCompile(`(?is)\bPRIMARY\s+KEY\s*\(([^)]+)\)`)
+	reParenPK         = regexp.MustCompile(`(?is)\bPRIMARY\s+KEY\s+(?:USING\s+\w+\s*)?\(([^)]+)\)`)
 )
 
 // ParseDDL parses one or more CREATE TABLE DDL statements (MySQL, PostgreSQL, Oracle, H2)
@@ -150,7 +152,11 @@ func parseCreateTable(stmt string) (TableMeta, bool, error) {
 		if isTableConstraint(upper) {
 			if pm := reParenPK.FindStringSubmatch(item); pm != nil {
 				for _, pkCol := range strings.Split(pm[1], ",") {
-					col := unquoteIdent(strings.TrimSpace(strings.Fields(pkCol)[0]))
+					fields := strings.Fields(pkCol)
+					if len(fields) == 0 {
+						continue
+					}
+					col := unquoteIdent(strings.TrimSpace(fields[0]))
 					if col != "" {
 						pkSet[strings.ToLower(col)] = true
 					}
@@ -219,15 +225,6 @@ func parseColumnDef(def string) (ColumnMeta, bool) {
 		return ColumnMeta{}, false
 	}
 
-	upperAttrs := strings.ToUpper(attrs)
-	nullable := !strings.Contains(upperAttrs, "NOT NULL")
-	isPK := strings.Contains(upperAttrs, "PRIMARY KEY")
-	autoInc := strings.Contains(upperAttrs, "AUTO_INCREMENT") ||
-		strings.Contains(upperAttrs, "AUTOINCREMENT") ||
-		strings.Contains(upperAttrs, "AS IDENTITY") ||
-		strings.Contains(upperAttrs, "IDENTITY") ||
-		baseType == "SERIAL" || baseType == "BIGSERIAL" || baseType == "SMALLSERIAL"
-
 	comment := ""
 	if cm := reColComment.FindStringSubmatch(attrs); cm != nil {
 		comment = unescapeSQLString(cm[1])
@@ -237,10 +234,23 @@ func parseColumnDef(def string) (ColumnMeta, bool) {
 		defVal = strings.TrimSpace(dm[1])
 	}
 
+	// Strip COMMENT and DEFAULT string literals before scanning constraint keywords so
+	// text inside comments (e.g. COMMENT 'identity / primary key') never triggers false flags.
+	cleanAttrs := reColComment.ReplaceAllString(attrs, " ")
+	cleanAttrs = reColDefault.ReplaceAllString(cleanAttrs, " ")
+	upperAttrs := strings.ToUpper(cleanAttrs)
+	nullable := !strings.Contains(upperAttrs, "NOT NULL")
+	isPK := strings.Contains(upperAttrs, "PRIMARY KEY")
+	autoInc := strings.Contains(upperAttrs, "AUTO_INCREMENT") ||
+		strings.Contains(upperAttrs, "AUTOINCREMENT") ||
+		strings.Contains(upperAttrs, "AS IDENTITY") ||
+		strings.Contains(upperAttrs, "IDENTITY") ||
+		baseType == "SERIAL" || baseType == "BIGSERIAL" || baseType == "SMALLSERIAL"
+
 	javaType, javaImport, kotlinType, jdbcType := mapSQLType(baseType, length, prec, scale)
 	return ColumnMeta{
 		Name:          colName,
-		PropertyName:  model.SnakeToCamel(colName, false),
+		PropertyName:  safePropertyIdent(model.SnakeToCamel(colName, false)),
 		SQLType:       sqlType,
 		JavaType:      javaType,
 		JavaImport:    javaImport,
@@ -482,6 +492,8 @@ func stripSQLComments(sql string) string {
 				i++
 			}
 			i++
+			// Emit a space so tokens separated only by /* comment */ never glue together.
+			b.WriteByte(' ')
 			continue
 		}
 		b.WriteByte(ch)

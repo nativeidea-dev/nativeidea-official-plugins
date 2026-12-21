@@ -263,3 +263,117 @@ public class Account {
 		t.Fatal("expected error for absolute path")
 	}
 }
+
+func TestGeneratorP0PathTraversalViaTableNameAndMalformedPrimaryKey(t *testing.T) {
+	// 1. P0: Malicious CREATE TABLE path traversal must be rejected before generating files.
+	maliciousDDL := "CREATE TABLE `../../../../.git/hooks/pwn` (id BIGINT PRIMARY KEY);"
+	if tables, err := ParseDDL(maliciousDDL); err == nil && len(tables) > 0 {
+		if _, genErr := Generate(tables[0], GenerateOptions{BasePackage: "com.example"}); genErr == nil {
+			t.Fatal("expected Generate to reject path traversal in table.Name")
+		}
+	}
+
+	// 2. P0: Malicious @TableName path traversal must also be rejected.
+	jfEvil := javaparser.Parse("src/main/java/com/example/entity/Evil.java", `package com.example.entity;
+import com.baomidou.mybatisplus.annotation.TableName;
+@TableName("../../../../etc/passwd")
+public class Evil {
+    private Long id;
+}
+`)
+	tmEvil, err := FromJavaType(jfEvil.Types[0], model.NewProjectConfig())
+	if err == nil {
+		if _, genErr := Generate(tmEvil, GenerateOptions{BasePackage: "com.example", SkipEntity: true}); genErr == nil {
+			t.Fatal("expected Generate to reject @TableName path traversal")
+		}
+	}
+
+	// 3. P0: Malformed PRIMARY KEY clauses must never panic.
+	for _, ddl := range []string{
+		"CREATE TABLE t_empty_pk (id BIGINT, PRIMARY KEY ( ));",
+		"CREATE TABLE t_trail_pk (id BIGINT, PRIMARY KEY (id,));",
+		"CREATE TABLE t_lead_pk (id BIGINT, PRIMARY KEY (,id));",
+		"CREATE TABLE t_btree_pk (id/*comment*/BIGINT, PRIMARY KEY USING BTREE (id));",
+	} {
+		tables, err := ParseDDL(ddl)
+		if err != nil {
+			t.Fatalf("ParseDDL(%q) unexpected error: %v", ddl, err)
+		}
+		if len(tables) != 1 || len(tables[0].Columns) != 1 {
+			t.Fatalf("ParseDDL(%q) unexpected result: %+v", ddl, tables)
+		}
+	}
+}
+
+func TestGeneratorP1EntityNamePackageImportsEscapingAndCommentStripping(t *testing.T) {
+	// 1. FromJavaType preserves Account entity name & original package even with @TableName("t_account").
+	jf := javaparser.Parse("src/main/java/com/acme/domain/Account.java", `package com.acme.domain;
+import com.baomidou.mybatisplus.annotation.*;
+import java.math.BigDecimal;
+@TableName("t_account")
+public class Account {
+    @TableId("id")
+    private BigDecimal id;
+    private String name;
+}
+`)
+	tm, err := FromJavaType(jf.Types[0], model.NewProjectConfig())
+	if err != nil {
+		t.Fatalf("FromJavaType: %v", err)
+	}
+	files, err := Generate(tm, GenerateOptions{
+		Template:    TemplateDefaultAll,
+		BasePackage: "com.acme.app",
+		SkipEntity:  true,
+	})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	byPath := make(map[string]string)
+	for _, f := range files {
+		byPath[f.Path] = f.Content
+	}
+	mapperCode, ok := byPath["src/main/java/com/acme/app/mapper/AccountMapper.java"]
+	if !ok {
+		t.Fatalf("expected AccountMapper.java (not TAccountMapper), got keys: %v", byPath)
+	}
+	if !strings.Contains(mapperCode, "import com.acme.domain.Account;") {
+		t.Fatalf("expected original entity package import in AccountMapper:\n%s", mapperCode)
+	}
+	if !strings.Contains(mapperCode, "import java.math.BigDecimal;") {
+		t.Fatalf("expected non-java.lang PK import BigDecimal in default-all Mapper:\n%s", mapperCode)
+	}
+
+	// 2. Column COMMENT containing 'primary key' / 'identity' must NOT mark column as PK/AutoInc;
+	// reserved words & Kotlin '$' must be safely handled.
+	ddl := "CREATE TABLE t_cfg (\n" +
+		"  id BIGINT PRIMARY KEY,\n" +
+		"  `class` VARCHAR(32) COMMENT 'not primary key or identity $price',\n" +
+		"  `1st_flag` VARCHAR(16)\n" +
+		");"
+	tables, err := ParseDDL(ddl)
+	if err != nil {
+		t.Fatalf("ParseDDL: %v", err)
+	}
+	if tables[0].Columns[1].PrimaryKey || tables[0].Columns[1].AutoIncrement {
+		t.Fatalf("comment text falsely set PK/AutoInc: %+v", tables[0].Columns[1])
+	}
+	if tables[0].Columns[1].PropertyName == "class" {
+		t.Fatalf("reserved keyword 'class' must be sanitized: %q", tables[0].Columns[1].PropertyName)
+	}
+	if strings.HasPrefix(tables[0].Columns[2].PropertyName, "1") {
+		t.Fatalf("leading digit property must be sanitized: %q", tables[0].Columns[2].PropertyName)
+	}
+	ktFiles, err := Generate(tables[0], GenerateOptions{
+		Template:    TemplateMyBatisPlus3Kotlin,
+		BasePackage: "com.acme.app",
+		SwaggerMode: SwaggerOpenAPI3,
+	})
+	if err != nil {
+		t.Fatalf("Generate kotlin: %v", err)
+	}
+	if !strings.Contains(ktFiles[0].Content, `\$price`) {
+		t.Fatalf("Kotlin string literal must escape '$':\n%s", ktFiles[0].Content)
+	}
+}
+

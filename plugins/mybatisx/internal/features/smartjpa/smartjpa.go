@@ -132,6 +132,7 @@ type MethodParam struct {
 	Name       string
 	TypeJava   string
 	TypeKotlin string
+	TypeFQN    string
 	NeedsList  bool
 }
 
@@ -374,10 +375,10 @@ func parseOrderBy(s string, cols []ColumnMeta) ([]OrderClause, bool) {
 		}
 		desc := false
 		switch {
-		case strings.HasPrefix(rem, "Desc"):
+		case strings.HasPrefix(rem, "Desc") && (len(rem) == 4 || unicode.IsUpper(rune(rem[4]))):
 			desc = true
 			rem = rem[4:]
-		case strings.HasPrefix(rem, "Asc"):
+		case strings.HasPrefix(rem, "Asc") && (len(rem) == 3 || unicode.IsUpper(rune(rem[3]))):
 			desc = false
 			rem = rem[3:]
 		}
@@ -385,7 +386,7 @@ func parseOrderBy(s string, cols []ColumnMeta) ([]OrderClause, bool) {
 		if rem == "" {
 			return out, true
 		}
-		if strings.HasPrefix(rem, "And") && len(rem) > 3 {
+		if strings.HasPrefix(rem, "And") && len(rem) > 3 && unicode.IsUpper(rune(rem[3])) {
 			cur = rem[3:]
 		} else {
 			cur = rem
@@ -446,6 +447,7 @@ func assignParamsAndReturnType(q *ParsedQuery) {
 			Name:       pName,
 			TypeJava:   javaParamType(f.TypeName),
 			TypeKotlin: kotlinParamType(f.TypeName),
+			TypeFQN:    f.TypeFQN,
 		})
 	}
 
@@ -462,8 +464,8 @@ func assignParamsAndReturnType(q *ParsedQuery) {
 			p2 := allocName("end" + c.Field.PascalName)
 			c.ParamNames = []string{p1, p2}
 			q.Params = append(q.Params,
-				MethodParam{Name: p1, TypeJava: jt, TypeKotlin: kt},
-				MethodParam{Name: p2, TypeJava: jt, TypeKotlin: kt},
+				MethodParam{Name: p1, TypeJava: jt, TypeKotlin: kt, TypeFQN: c.Field.TypeFQN},
+				MethodParam{Name: p2, TypeJava: jt, TypeKotlin: kt, TypeFQN: c.Field.TypeFQN},
 			)
 		case OpIn, OpNotIn:
 			pName := allocName(c.Field.FieldName + "List")
@@ -473,6 +475,7 @@ func assignParamsAndReturnType(q *ParsedQuery) {
 				Name:       pName,
 				TypeJava:   fmt.Sprintf("List<%s>", boxed),
 				TypeKotlin: fmt.Sprintf("List<%s>", kt),
+				TypeFQN:    c.Field.TypeFQN,
 				NeedsList:  true,
 			})
 			q.NeedsListImport = true
@@ -483,6 +486,7 @@ func assignParamsAndReturnType(q *ParsedQuery) {
 				Name:       pName,
 				TypeJava:   jt,
 				TypeKotlin: kt,
+				TypeFQN:    c.Field.TypeFQN,
 			})
 		}
 	}
@@ -771,11 +775,20 @@ func RenderAnnotationSQL(q *ParsedQuery, dialect, lang string, jdk17TextBlock bo
 
 	isKotlin := strings.EqualFold(lang, "kotlin")
 	if isKotlin || jdk17TextBlock {
+		body := sqlBody
+		if isKotlin {
+			// Escape '$' (Kotlin string template) and triple quotes inside raw strings.
+			body = strings.ReplaceAll(body, "$", "${'$'}")
+			body = strings.ReplaceAll(body, `"""`, `${"\"\"\""}`)
+		} else {
+			// Escape triple quotes inside Java 17 text blocks.
+			body = strings.ReplaceAll(body, `"""`, `\"""`)
+		}
 		var b strings.Builder
 		b.WriteString("    @")
 		b.WriteString(annoName)
 		b.WriteString("(\"\"\"\n")
-		b.WriteString(indentLines(sqlBody, "        "))
+		b.WriteString(indentLines(body, "        "))
 		b.WriteString("\n        \"\"\")")
 		return annoName, b.String()
 	}
@@ -844,6 +857,12 @@ func Complete(store *index.Store, req pluginapi.CompletionProviderRequest, setti
 		return pluginapi.CompletionProviderResponse{}
 	}
 
+	// Ensure cursor sits directly in the interface member declaration slot:
+	// skip comments, annotations, method bodies, parameter lists, and interface header before '{'.
+	if !isInterfaceMemberDeclContext(req.Text, li, targetMapper, cursorOff) {
+		return pluginapi.CompletionProviderResponse{}
+	}
+
 	// Extract identifier prefix immediately before cursor.
 	tokStart := cursorOff
 	for tokStart > 0 && isIdentByte(req.Text[tokStart-1]) {
@@ -856,11 +875,112 @@ func Complete(store *index.Store, req pluginapi.CompletionProviderRequest, setti
 		lang = "kotlin"
 	}
 
-	items := suggestChainedItems(prefix, entity, lang, settings.SQLDialect, replaceRange)
+	// Detect if user already typed a return type or Kotlin 'fun ' before the method name on this line.
+	hasLeadingDecl := hasLeadingMethodDeclOnLine(req.Text, tokStart)
+
+	items := suggestChainedItems(prefix, entity, lang, settings.SQLDialect, replaceRange, hasLeadingDecl)
 	return pluginapi.CompletionProviderResponse{Items: items}
 }
 
-func suggestChainedItems(prefix string, entity EntityMeta, lang, dialect string, rr pluginapi.EditorRange) []pluginapi.CompletionItem {
+func isInterfaceMemberDeclContext(text string, li *model.LineIndex, jt *model.JavaType, cursorOff int) bool {
+	declStart := li.PosToOffset(jt.DeclRange.Start.Line, jt.DeclRange.Start.Column)
+	if cursorOff <= declStart || cursorOff > len(text) {
+		return false
+	}
+	// Find opening '{' of the interface body.
+	bodyOpen := strings.IndexByte(text[declStart:], '{')
+	if bodyOpen < 0 {
+		return false
+	}
+	bodyStart := declStart + bodyOpen + 1
+	if cursorOff < bodyStart {
+		return false
+	}
+	// Walk from bodyStart to cursorOff tracking comments, strings, braces, parens, and annotations.
+	braceDepth := 0
+	parenDepth := 0
+	inLineComment := false
+	inBlockComment := false
+	inString := byte(0)
+	for i := bodyStart; i < cursorOff; i++ {
+		ch := text[i]
+		if inLineComment {
+			if ch == '\n' {
+				inLineComment = false
+			}
+			continue
+		}
+		if inBlockComment {
+			if ch == '*' && i+1 < cursorOff && text[i+1] == '/' {
+				i++
+				inBlockComment = false
+			}
+			continue
+		}
+		if inString != 0 {
+			if ch == '\\' && i+1 < cursorOff {
+				i++
+				continue
+			}
+			if ch == inString {
+				inString = 0
+			}
+			continue
+		}
+		if ch == '/' && i+1 < cursorOff && text[i+1] == '/' {
+			inLineComment = true
+			i++
+			continue
+		}
+		if ch == '/' && i+1 < cursorOff && text[i+1] == '*' {
+			inBlockComment = true
+			i++
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			inString = ch
+			continue
+		}
+		switch ch {
+		case '{':
+			braceDepth++
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		}
+	}
+	if inLineComment || inBlockComment || inString != 0 || braceDepth > 0 || parenDepth > 0 {
+		return false
+	}
+	// Reject if current line starts with '@' (typing an annotation like @Select / @Mapper).
+	lineStart := cursorOff
+	for lineStart > 0 && text[lineStart-1] != '\n' {
+		lineStart--
+	}
+	linePrefix := strings.TrimSpace(text[lineStart:cursorOff])
+	if strings.HasPrefix(linePrefix, "@") {
+		return false
+	}
+	return true
+}
+
+func hasLeadingMethodDeclOnLine(text string, tokStart int) bool {
+	lineStart := tokStart
+	for lineStart > 0 && text[lineStart-1] != '\n' {
+		lineStart--
+	}
+	beforeTok := strings.TrimSpace(text[lineStart:tokStart])
+	return beforeTok != ""
+}
+
+func suggestChainedItems(prefix string, entity EntityMeta, lang, dialect string, rr pluginapi.EditorRange, hasLeadingDecl bool) []pluginapi.CompletionItem {
 	var out []pluginapi.CompletionItem
 	seen := make(map[string]bool)
 	add := func(label, insertText, detail, doc, kind, sortKey string) {
@@ -880,11 +1000,16 @@ func suggestChainedItems(prefix string, entity EntityMeta, lang, dialect string,
 		})
 	}
 
-	// 1. If prefix already parses as a complete SmartJPA query, offer full signature expansion first.
+	// 1. If prefix already parses as a complete SmartJPA query, offer signature expansion first
+	// (only methodName(params) if return type / 'fun' is already present on the line).
 	if q, ok := ParseMethodName(prefix, entity); ok {
 		sig := RenderMethodSignature(q, lang)
+		insert := sig
+		if hasLeadingDecl {
+			insert = renderMethodNameAndParams(q, lang)
+		}
 		sqlPreview, _ := RenderSQL(q, dialect)
-		add(sig, sig, fmt.Sprintf("SmartJPA (%s)", entity.TableName), "```sql\n"+sqlPreview+"\n```", "method", "00_"+prefix)
+		add(sig, insert, fmt.Sprintf("SmartJPA (%s)", entity.TableName), "```sql\n"+sqlPreview+"\n```", "method", "00_"+prefix)
 	}
 
 	// 2. Starter prefixes (when prefix is empty or partially matches a starter).
@@ -894,7 +1019,11 @@ func suggestChainedItems(prefix string, entity EntityMeta, lang, dialect string,
 			insert := st.prefix
 			if st.action == ActionInsertBatch || st.action == ActionInsertSelective {
 				if q, ok := ParseMethodName(st.prefix, entity); ok {
-					insert = RenderMethodSignature(q, lang)
+					if hasLeadingDecl {
+						insert = renderMethodNameAndParams(q, lang)
+					} else {
+						insert = RenderMethodSignature(q, lang)
+					}
 				}
 			}
 			add(st.prefix, insert, st.detail, "", "keyword", "10_"+st.prefix)
@@ -1171,7 +1300,7 @@ func nextOrderByTokens(base, rest string, entity EntityMeta) []chainCandidate {
 			)
 			return out
 		}
-		if strings.HasPrefix(cur, "Asc") {
+		if strings.HasPrefix(cur, "Asc") && (len(cur) == 3 || unicode.IsUpper(rune(cur[3]))) {
 			curBase += "Asc"
 			cur = cur[3:]
 			if cur == "" {
@@ -1180,7 +1309,7 @@ func nextOrderByTokens(base, rest string, entity EntityMeta) []chainCandidate {
 			}
 			continue
 		}
-		if strings.HasPrefix(cur, "Desc") {
+		if strings.HasPrefix(cur, "Desc") && (len(cur) == 4 || unicode.IsUpper(rune(cur[4]))) {
 			curBase += "Desc"
 			cur = cur[4:]
 			if cur == "" {
@@ -1218,7 +1347,8 @@ func CodeActions(store *index.Store, jf *model.JavaFile, req pluginapi.CodeActio
 		if jt.Kind != "interface" || !jt.DeclRange.Contains(line, col) {
 			continue
 		}
-		isMapper := store.IsMapper(jt.FQN) || jt.HasMapperAnno || jt.ExtendsBaseMP || jt.ExtendsIService
+		// Only Mapper interfaces (not IService<Entity> service interfaces) receive Mapper XML / @Select generation.
+		isMapper := store.IsMapper(jt.FQN) || jt.HasMapperAnno || jt.ExtendsBaseMP
 		if !isMapper {
 			continue
 		}
@@ -1376,6 +1506,14 @@ func buildSmartJPAXMLEdit(
 		wsEdit.Edits[jf.FilePath] = javaEdits
 	}
 
+	// Skip appending duplicate XML statement if an XML statement with the same ID already exists.
+	if len(store.StatementsForMethod(mapper.FQN, q.MethodName)) > 0 {
+		if len(wsEdit.Edits) == 0 {
+			return nil
+		}
+		return wsEdit
+	}
+
 	// Insert into existing XML (preferring <MapperName>.xml when multiple XMLs share a namespace) or create new *Mapper.xml.
 	_, stmtSnippet := RenderXMLStatement(q, settings.SQLDialect)
 	xmls := store.XMLsForNamespace(mapper.FQN)
@@ -1389,12 +1527,21 @@ func buildSmartJPAXMLEdit(
 			}
 		}
 		pos := xm.CloseTagPos
+		insertText := stmtSnippet + "\n"
+		// If </mapper> is missing (CloseTagOffset at EOF), append closing </mapper> cleanly.
+		if xm.CloseTagOffset >= len(xm.Text) {
+			prefixNL := ""
+			if len(xm.Text) > 0 && !strings.HasSuffix(xm.Text, "\n") {
+				prefixNL = "\n"
+			}
+			insertText = prefixNL + stmtSnippet + "\n</mapper>\n"
+		}
 		wsEdit.Edits[xm.FilePath] = append(wsEdit.Edits[xm.FilePath], pluginapi.LanguageTextEdit{
 			StartLine:   pos.Line,
 			StartColumn: pos.Column,
 			EndLine:     pos.Line,
 			EndColumn:   pos.Column,
-			NewText:     stmtSnippet + "\n",
+			NewText:     insertText,
 		})
 		return wsEdit
 	}
@@ -1451,22 +1598,75 @@ func buildSmartJPAAnnotationEdit(
 	}
 }
 
+func renderMethodNameAndParams(q *ParsedQuery, lang string) string {
+	if strings.EqualFold(lang, "kotlin") {
+		params := make([]string, 0, len(q.Params))
+		for _, p := range q.Params {
+			params = append(params, fmt.Sprintf(`@Param("%s") %s: %s`, p.Name, p.Name, p.TypeKotlin))
+		}
+		return fmt.Sprintf("%s(%s): %s", q.MethodName, strings.Join(params, ", "), q.ReturnKotlin)
+	}
+	params := make([]string, 0, len(q.Params))
+	for _, p := range q.Params {
+		params = append(params, fmt.Sprintf(`@Param("%s") %s %s`, p.Name, p.TypeJava, p.Name))
+	}
+	return fmt.Sprintf("%s(%s);", q.MethodName, strings.Join(params, ", "))
+}
+
+var wellKnownJavaTypeFQNs = map[string]string{
+	"BigDecimal":    "java.math.BigDecimal",
+	"BigInteger":    "java.math.BigInteger",
+	"LocalDateTime": "java.time.LocalDateTime",
+	"LocalDate":     "java.time.LocalDate",
+	"LocalTime":     "java.time.LocalTime",
+	"Instant":       "java.time.Instant",
+	"OffsetDateTime": "java.time.OffsetDateTime",
+	"ZonedDateTime": "java.time.ZonedDateTime",
+	"Date":          "java.util.Date",
+	"UUID":          "java.util.UUID",
+}
+
 func buildMissingImports(jf *model.JavaFile, q *ParsedQuery, sqlAnno string) []pluginapi.LanguageTextEdit {
 	needed := []string{}
+	addNeeded := func(fqn string) {
+		fqn = strings.TrimSpace(fqn)
+		if fqn == "" || !strings.ContainsRune(fqn, '.') {
+			return
+		}
+		pkg := fqn[:strings.LastIndexByte(fqn, '.')]
+		if pkg == "java.lang" || pkg == jf.Package {
+			return
+		}
+		if !slices.Contains(needed, fqn) {
+			needed = append(needed, fqn)
+		}
+	}
+
+	if q.Entity.FQN != "" {
+		addNeeded(q.Entity.FQN)
+	}
 	if len(q.Params) > 0 {
-		needed = append(needed, "org.apache.ibatis.annotations.Param")
+		addNeeded("org.apache.ibatis.annotations.Param")
 	}
 	if sqlAnno != "" {
-		needed = append(needed, "org.apache.ibatis.annotations."+sqlAnno)
+		addNeeded("org.apache.ibatis.annotations." + sqlAnno)
 	}
 	if jf.Language != "kotlin" {
 		if q.NeedsListImport {
-			needed = append(needed, "java.util.List")
+			addNeeded("java.util.List")
 		}
 		if q.NeedsOptImport {
-			needed = append(needed, "java.util.Optional")
+			addNeeded("java.util.Optional")
 		}
 	}
+	for _, p := range q.Params {
+		if p.TypeFQN != "" && strings.ContainsRune(p.TypeFQN, '.') {
+			addNeeded(p.TypeFQN)
+		} else if fqn, ok := wellKnownJavaTypeFQNs[p.TypeJava]; ok {
+			addNeeded(fqn)
+		}
+	}
+
 	var toAdd []string
 	for _, fqn := range needed {
 		simple := fqn[strings.LastIndexByte(fqn, '.')+1:]
@@ -1482,6 +1682,7 @@ func buildMissingImports(jf *model.JavaFile, q *ParsedQuery, sqlAnno string) []p
 	if len(toAdd) == 0 {
 		return nil
 	}
+	slices.Sort(toAdd)
 	insertLine := findImportInsertLine(jf.Text)
 	var b strings.Builder
 	for _, fqn := range toAdd {

@@ -3,6 +3,7 @@ package generator
 import (
 	"fmt"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -12,6 +13,118 @@ import (
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/i18n"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/model"
 )
+
+var reValidClassIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+var reservedIdentifiers = map[string]bool{
+	// Java reserved keywords
+	"abstract": true, "assert": true, "boolean": true, "break": true, "byte": true,
+	"case": true, "catch": true, "char": true, "class": true, "const": true,
+	"continue": true, "default": true, "do": true, "double": true, "else": true,
+	"enum": true, "extends": true, "final": true, "finally": true, "float": true,
+	"for": true, "goto": true, "if": true, "implements": true, "import": true,
+	"instanceof": true, "int": true, "interface": true, "long": true, "native": true,
+	"new": true, "package": true, "private": true, "protected": true, "public": true,
+	"return": true, "short": true, "static": true, "strictfp": true, "super": true,
+	"switch": true, "synchronized": true, "this": true, "throw": true, "throws": true,
+	"transient": true, "try": true, "void": true, "volatile": true, "while": true,
+	"true": true, "false": true, "null": true, "record": true, "sealed": true, "var": true,
+	// Kotlin hard keywords
+	"as": true, "fun": true, "in": true, "is": true, "object": true,
+	"typealias": true, "typeof": true, "val": true, "when": true,
+}
+
+func safePropertyIdent(name string) string {
+	s := strings.TrimSpace(name)
+	if s == "" {
+		return "field"
+	}
+	var b strings.Builder
+	for i, r := range s {
+		if i == 0 && !unicode.IsLetter(r) && r != '_' {
+			b.WriteString("col")
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	out := b.String()
+	if out == "" {
+		out = "field"
+	}
+	if reservedIdentifiers[out] {
+		out += "Field"
+	}
+	return out
+}
+
+func quoteJavaString(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if r < 0x20 {
+				b.WriteString(fmt.Sprintf(`\u%04x`, r))
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func quoteKotlinString(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '$':
+			b.WriteString(`\$`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if r < 0x20 {
+				b.WriteString(fmt.Sprintf(`\u%04x`, r))
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+var xmlAttrEscaper = strings.NewReplacer(
+	"&", "&amp;",
+	`"`, "&quot;",
+	"'", "&apos;",
+	"<", "&lt;",
+	">", "&gt;",
+)
+
+func escapeXMLAttr(s string) string {
+	return xmlAttrEscaper.Replace(s)
+}
 
 const (
 	TemplateMyBatisPlus3       = "mybatis-plus3"
@@ -57,7 +170,9 @@ func FromJavaType(jt *model.JavaType, cfg model.ProjectConfig) (TableMeta, error
 		tableName = cfg.TablePrefix + model.CamelToSnake(jt.Name)
 	}
 	tm := TableMeta{
-		Name: tableName,
+		Name:          tableName,
+		EntityName:    jt.Name,
+		EntityPackage: jt.Package,
 	}
 	for _, f := range jt.Fields {
 		if !f.Exist || f.Name == "" || f.Name == "serialVersionUID" {
@@ -97,14 +212,39 @@ func Generate(table TableMeta, opts GenerateOptions) ([]GeneratedFile, error) {
 	if strings.TrimSpace(table.Name) == "" || len(table.Columns) == 0 {
 		return nil, fmt.Errorf("table metadata must have a name and at least one column")
 	}
+	// Reject path separators, traversal tokens, or NUL bytes in table name before deriving file names.
+	if strings.ContainsAny(table.Name, "/\\\x00") || strings.Contains(table.Name, "..") {
+		return nil, fmt.Errorf("invalid table name %q", table.Name)
+	}
 	normOpts, err := normalizeOptions(opts)
 	if err != nil {
 		return nil, err
 	}
 
-	className := entityClassName(table.Name, normOpts.TablePrefix)
-	if className == "" {
-		return nil, fmt.Errorf("could not derive class name from table %q", table.Name)
+	className := ""
+	if strings.TrimSpace(table.EntityName) != "" {
+		className = strings.TrimSpace(table.EntityName)
+	} else {
+		className = entityClassName(table.Name, normOpts.TablePrefix)
+	}
+	if !reValidClassIdent.MatchString(className) || reservedIdentifiers[strings.ToLower(className)] {
+		return nil, fmt.Errorf("invalid generated class name %q derived from table %q", className, table.Name)
+	}
+
+	// Sanitize column property names so generated Java/Kotlin compiles cleanly.
+	safeTable := table
+	safeTable.Columns = make([]ColumnMeta, len(table.Columns))
+	for i, c := range table.Columns {
+		c.PropertyName = safePropertyIdent(c.PropertyName)
+		safeTable.Columns[i] = c
+	}
+
+	entityFQN := normOpts.BasePackage + ".entity." + className
+	if normOpts.SkipEntity && strings.TrimSpace(table.EntityPackage) != "" {
+		if err := ValidatePackageName(strings.TrimSpace(table.EntityPackage)); err != nil {
+			return nil, err
+		}
+		entityFQN = strings.TrimSpace(table.EntityPackage) + "." + className
 	}
 
 	pkgPath := strings.ReplaceAll(normOpts.BasePackage, ".", "/")
@@ -118,9 +258,9 @@ func Generate(table TableMeta, opts GenerateOptions) ([]GeneratedFile, error) {
 	if !normOpts.SkipEntity {
 		var entityContent string
 		if isKotlin {
-			entityContent = renderKotlinEntity(table, className, normOpts)
+			entityContent = renderKotlinEntity(safeTable, className, normOpts)
 		} else {
-			entityContent = renderJavaEntity(table, className, normOpts)
+			entityContent = renderJavaEntity(safeTable, className, normOpts)
 		}
 		files = append(files, GeneratedFile{
 			Path:    path.Join(normOpts.JavaOutputDir, pkgPath, "entity", className+ext),
@@ -132,25 +272,25 @@ func Generate(table TableMeta, opts GenerateOptions) ([]GeneratedFile, error) {
 	var mapperContent, xmlContent, svcContent, svcImplContent string
 	switch normOpts.Template {
 	case TemplateMyBatisPlus3:
-		mapperContent = renderMPJavaMapper(className, normOpts, false)
-		xmlContent = renderMPMapperXML(table, className, normOpts)
-		svcContent = renderMPJavaService(className, normOpts, false)
-		svcImplContent = renderMPJavaServiceImpl(className, normOpts, false)
+		mapperContent = renderMPJavaMapper(className, entityFQN, normOpts, false)
+		xmlContent = renderMPMapperXML(safeTable, className, entityFQN, normOpts)
+		svcContent = renderMPJavaService(className, entityFQN, normOpts, false)
+		svcImplContent = renderMPJavaServiceImpl(className, entityFQN, normOpts, false)
 	case TemplateMyBatisPlus2:
-		mapperContent = renderMPJavaMapper(className, normOpts, true)
-		xmlContent = renderMPMapperXML(table, className, normOpts)
-		svcContent = renderMPJavaService(className, normOpts, true)
-		svcImplContent = renderMPJavaServiceImpl(className, normOpts, true)
+		mapperContent = renderMPJavaMapper(className, entityFQN, normOpts, true)
+		xmlContent = renderMPMapperXML(safeTable, className, entityFQN, normOpts)
+		svcContent = renderMPJavaService(className, entityFQN, normOpts, true)
+		svcImplContent = renderMPJavaServiceImpl(className, entityFQN, normOpts, true)
 	case TemplateDefaultAll:
-		mapperContent = renderClassicJavaMapper(table, className, normOpts)
-		xmlContent = renderClassicMapperXML(table, className, normOpts)
-		svcContent = renderClassicJavaService(table, className, normOpts)
-		svcImplContent = renderClassicJavaServiceImpl(table, className, normOpts)
+		mapperContent = renderClassicJavaMapper(safeTable, className, entityFQN, normOpts)
+		xmlContent = renderClassicMapperXML(safeTable, className, entityFQN, normOpts)
+		svcContent = renderClassicJavaService(safeTable, className, entityFQN, normOpts)
+		svcImplContent = renderClassicJavaServiceImpl(safeTable, className, entityFQN, normOpts)
 	case TemplateMyBatisPlus3Kotlin:
-		mapperContent = renderMPKotlinMapper(className, normOpts)
-		xmlContent = renderMPMapperXML(table, className, normOpts)
-		svcContent = renderMPKotlinService(className, normOpts)
-		svcImplContent = renderMPKotlinServiceImpl(className, normOpts)
+		mapperContent = renderMPKotlinMapper(className, entityFQN, normOpts)
+		xmlContent = renderMPMapperXML(safeTable, className, entityFQN, normOpts)
+		svcContent = renderMPKotlinService(className, entityFQN, normOpts)
+		svcImplContent = renderMPKotlinServiceImpl(className, entityFQN, normOpts)
 	}
 
 	files = append(files,
@@ -176,10 +316,19 @@ func Generate(table TableMeta, opts GenerateOptions) ([]GeneratedFile, error) {
 		},
 	)
 
-	// Re-validate every generated relative path before returning.
+	// Re-validate every generated relative path AND enforce output directory prefix containment.
 	for _, f := range files {
 		if err := ValidateSafeRelPath(f.Path); err != nil {
 			return nil, err
+		}
+		if f.Kind == "xml" {
+			if !strings.HasPrefix(f.Path, normOpts.XMLOutputDir+"/") {
+				return nil, fmt.Errorf("generated XML path %q escapes %q", f.Path, normOpts.XMLOutputDir)
+			}
+		} else {
+			if !strings.HasPrefix(f.Path, normOpts.JavaOutputDir+"/") {
+				return nil, fmt.Errorf("generated source path %q escapes %q", f.Path, normOpts.JavaOutputDir)
+			}
 		}
 	}
 	return files, nil
@@ -477,13 +626,13 @@ func renderJavaEntity(table TableMeta, className string, opts GenerateOptions) s
 		b.WriteString("@Data\n")
 	}
 	if opts.Template == TemplateMyBatisPlus3 || opts.Template == TemplateMyBatisPlus2 {
-		b.WriteString(fmt.Sprintf("@TableName(%q)\n", table.Name))
+		b.WriteString(fmt.Sprintf("@TableName(%s)\n", quoteJavaString(table.Name)))
 	}
 	switch opts.SwaggerMode {
 	case Swagger2:
-		b.WriteString(fmt.Sprintf("@ApiModel(value = %q, description = %q)\n", className, firstNonEmpty(table.Comment, table.Name)))
+		b.WriteString(fmt.Sprintf("@ApiModel(value = %s, description = %s)\n", quoteJavaString(className), quoteJavaString(firstNonEmpty(table.Comment, table.Name))))
 	case SwaggerOpenAPI3:
-		b.WriteString(fmt.Sprintf("@Schema(name = %q, description = %q)\n", className, firstNonEmpty(table.Comment, table.Name)))
+		b.WriteString(fmt.Sprintf("@Schema(name = %s, description = %s)\n", quoteJavaString(className), quoteJavaString(firstNonEmpty(table.Comment, table.Name))))
 	}
 	b.WriteString(fmt.Sprintf("public class %s implements Serializable {\n", className))
 	b.WriteString("    private static final long serialVersionUID = 1L;\n\n")
@@ -494,19 +643,19 @@ func renderJavaEntity(table TableMeta, className string, opts GenerateOptions) s
 		}
 		switch opts.SwaggerMode {
 		case Swagger2:
-			b.WriteString(fmt.Sprintf("    @ApiModelProperty(value = %q)\n", firstNonEmpty(c.Comment, c.PropertyName)))
+			b.WriteString(fmt.Sprintf("    @ApiModelProperty(value = %s)\n", quoteJavaString(firstNonEmpty(c.Comment, c.PropertyName))))
 		case SwaggerOpenAPI3:
-			b.WriteString(fmt.Sprintf("    @Schema(description = %q)\n", firstNonEmpty(c.Comment, c.PropertyName)))
+			b.WriteString(fmt.Sprintf("    @Schema(description = %s)\n", quoteJavaString(firstNonEmpty(c.Comment, c.PropertyName))))
 		}
 		if opts.Template == TemplateMyBatisPlus3 || opts.Template == TemplateMyBatisPlus2 {
 			if c.PrimaryKey {
 				if c.AutoIncrement {
-					b.WriteString(fmt.Sprintf("    @TableId(value = %q, type = IdType.AUTO)\n", c.Name))
+					b.WriteString(fmt.Sprintf("    @TableId(value = %s, type = IdType.AUTO)\n", quoteJavaString(c.Name)))
 				} else {
-					b.WriteString(fmt.Sprintf("    @TableId(%q)\n", c.Name))
+					b.WriteString(fmt.Sprintf("    @TableId(%s)\n", quoteJavaString(c.Name)))
 				}
 			} else {
-				b.WriteString(fmt.Sprintf("    @TableField(%q)\n", c.Name))
+				b.WriteString(fmt.Sprintf("    @TableField(%s)\n", quoteJavaString(c.Name)))
 			}
 		}
 		b.WriteString(fmt.Sprintf("    private %s %s;\n\n", c.JavaType, c.PropertyName))
@@ -554,12 +703,12 @@ func renderKotlinEntity(table TableMeta, className string, opts GenerateOptions)
 	writeSortedKotlinImports(&b, imports)
 	b.WriteString("\n")
 	writeJavadoc(&b, table.Comment, opts.Author)
-	b.WriteString(fmt.Sprintf("@TableName(%q)\n", table.Name))
+	b.WriteString(fmt.Sprintf("@TableName(%s)\n", quoteKotlinString(table.Name)))
 	switch opts.SwaggerMode {
 	case Swagger2:
-		b.WriteString(fmt.Sprintf("@ApiModel(value = %q, description = %q)\n", className, firstNonEmpty(table.Comment, table.Name)))
+		b.WriteString(fmt.Sprintf("@ApiModel(value = %s, description = %s)\n", quoteKotlinString(className), quoteKotlinString(firstNonEmpty(table.Comment, table.Name))))
 	case SwaggerOpenAPI3:
-		b.WriteString(fmt.Sprintf("@Schema(name = %q, description = %q)\n", className, firstNonEmpty(table.Comment, table.Name)))
+		b.WriteString(fmt.Sprintf("@Schema(name = %s, description = %s)\n", quoteKotlinString(className), quoteKotlinString(firstNonEmpty(table.Comment, table.Name))))
 	}
 	b.WriteString(fmt.Sprintf("data class %s(\n", className))
 	for i, c := range table.Columns {
@@ -568,18 +717,18 @@ func renderKotlinEntity(table TableMeta, className string, opts GenerateOptions)
 		}
 		switch opts.SwaggerMode {
 		case Swagger2:
-			b.WriteString(fmt.Sprintf("    @ApiModelProperty(value = %q)\n", firstNonEmpty(c.Comment, c.PropertyName)))
+			b.WriteString(fmt.Sprintf("    @ApiModelProperty(value = %s)\n", quoteKotlinString(firstNonEmpty(c.Comment, c.PropertyName))))
 		case SwaggerOpenAPI3:
-			b.WriteString(fmt.Sprintf("    @Schema(description = %q)\n", firstNonEmpty(c.Comment, c.PropertyName)))
+			b.WriteString(fmt.Sprintf("    @Schema(description = %s)\n", quoteKotlinString(firstNonEmpty(c.Comment, c.PropertyName))))
 		}
 		if c.PrimaryKey {
 			if c.AutoIncrement {
-				b.WriteString(fmt.Sprintf("    @TableId(value = %q, type = IdType.AUTO)\n", c.Name))
+				b.WriteString(fmt.Sprintf("    @TableId(value = %s, type = IdType.AUTO)\n", quoteKotlinString(c.Name)))
 			} else {
-				b.WriteString(fmt.Sprintf("    @TableId(%q)\n", c.Name))
+				b.WriteString(fmt.Sprintf("    @TableId(%s)\n", quoteKotlinString(c.Name)))
 			}
 		} else {
-			b.WriteString(fmt.Sprintf("    @TableField(%q)\n", c.Name))
+			b.WriteString(fmt.Sprintf("    @TableField(%s)\n", quoteKotlinString(c.Name)))
 		}
 		comma := ","
 		if i == len(table.Columns)-1 {
@@ -591,7 +740,7 @@ func renderKotlinEntity(table TableMeta, className string, opts GenerateOptions)
 	return b.String()
 }
 
-func renderMPJavaMapper(className string, opts GenerateOptions, mp2 bool) string {
+func renderMPJavaMapper(className, entityFQN string, opts GenerateOptions, mp2 bool) string {
 	baseMapperImport := "com.baomidou.mybatisplus.core.mapper.BaseMapper"
 	if mp2 {
 		baseMapperImport = "com.baomidou.mybatisplus.mapper.BaseMapper"
@@ -599,7 +748,7 @@ func renderMPJavaMapper(className string, opts GenerateOptions, mp2 bool) string
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("package %s.mapper;\n\n", opts.BasePackage))
 	b.WriteString(fmt.Sprintf("import %s;\n", baseMapperImport))
-	b.WriteString(fmt.Sprintf("import %s.entity.%s;\n", opts.BasePackage, className))
+	b.WriteString(fmt.Sprintf("import %s;\n", entityFQN))
 	b.WriteString("import org.apache.ibatis.annotations.Mapper;\n\n")
 	writeJavadoc(&b, className+" Mapper interface", opts.Author)
 	b.WriteString("@Mapper\n")
@@ -607,7 +756,7 @@ func renderMPJavaMapper(className string, opts GenerateOptions, mp2 bool) string
 	return b.String()
 }
 
-func renderMPJavaService(className string, opts GenerateOptions, mp2 bool) string {
+func renderMPJavaService(className, entityFQN string, opts GenerateOptions, mp2 bool) string {
 	iServiceImport := "com.baomidou.mybatisplus.extension.service.IService"
 	if mp2 {
 		iServiceImport = "com.baomidou.mybatisplus.service.IService"
@@ -615,13 +764,13 @@ func renderMPJavaService(className string, opts GenerateOptions, mp2 bool) strin
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("package %s.service;\n\n", opts.BasePackage))
 	b.WriteString(fmt.Sprintf("import %s;\n", iServiceImport))
-	b.WriteString(fmt.Sprintf("import %s.entity.%s;\n\n", opts.BasePackage, className))
+	b.WriteString(fmt.Sprintf("import %s;\n\n", entityFQN))
 	writeJavadoc(&b, className+" Service interface", opts.Author)
 	b.WriteString(fmt.Sprintf("public interface %sService extends IService<%s> {\n}\n", className, className))
 	return b.String()
 }
 
-func renderMPJavaServiceImpl(className string, opts GenerateOptions, mp2 bool) string {
+func renderMPJavaServiceImpl(className, entityFQN string, opts GenerateOptions, mp2 bool) string {
 	svcImplImport := "com.baomidou.mybatisplus.extension.service.impl.ServiceImpl"
 	if mp2 {
 		svcImplImport = "com.baomidou.mybatisplus.service.impl.ServiceImpl"
@@ -629,7 +778,7 @@ func renderMPJavaServiceImpl(className string, opts GenerateOptions, mp2 bool) s
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("package %s.service.impl;\n\n", opts.BasePackage))
 	b.WriteString(fmt.Sprintf("import %s;\n", svcImplImport))
-	b.WriteString(fmt.Sprintf("import %s.entity.%s;\n", opts.BasePackage, className))
+	b.WriteString(fmt.Sprintf("import %s;\n", entityFQN))
 	b.WriteString(fmt.Sprintf("import %s.mapper.%sMapper;\n", opts.BasePackage, className))
 	b.WriteString(fmt.Sprintf("import %s.service.%sService;\n", opts.BasePackage, className))
 	b.WriteString("import org.springframework.stereotype.Service;\n\n")
@@ -639,11 +788,11 @@ func renderMPJavaServiceImpl(className string, opts GenerateOptions, mp2 bool) s
 	return b.String()
 }
 
-func renderMPKotlinMapper(className string, opts GenerateOptions) string {
+func renderMPKotlinMapper(className, entityFQN string, opts GenerateOptions) string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("package %s.mapper\n\n", opts.BasePackage))
 	b.WriteString("import com.baomidou.mybatisplus.core.mapper.BaseMapper\n")
-	b.WriteString(fmt.Sprintf("import %s.entity.%s\n", opts.BasePackage, className))
+	b.WriteString(fmt.Sprintf("import %s\n", entityFQN))
 	b.WriteString("import org.apache.ibatis.annotations.Mapper\n\n")
 	writeJavadoc(&b, className+" Mapper interface", opts.Author)
 	b.WriteString("@Mapper\n")
@@ -651,21 +800,21 @@ func renderMPKotlinMapper(className string, opts GenerateOptions) string {
 	return b.String()
 }
 
-func renderMPKotlinService(className string, opts GenerateOptions) string {
+func renderMPKotlinService(className, entityFQN string, opts GenerateOptions) string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("package %s.service\n\n", opts.BasePackage))
 	b.WriteString("import com.baomidou.mybatisplus.extension.service.IService\n")
-	b.WriteString(fmt.Sprintf("import %s.entity.%s\n\n", opts.BasePackage, className))
+	b.WriteString(fmt.Sprintf("import %s\n\n", entityFQN))
 	writeJavadoc(&b, className+" Service interface", opts.Author)
 	b.WriteString(fmt.Sprintf("interface %sService : IService<%s>\n", className, className))
 	return b.String()
 }
 
-func renderMPKotlinServiceImpl(className string, opts GenerateOptions) string {
+func renderMPKotlinServiceImpl(className, entityFQN string, opts GenerateOptions) string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("package %s.service.impl\n\n", opts.BasePackage))
 	b.WriteString("import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl\n")
-	b.WriteString(fmt.Sprintf("import %s.entity.%s\n", opts.BasePackage, className))
+	b.WriteString(fmt.Sprintf("import %s\n", entityFQN))
 	b.WriteString(fmt.Sprintf("import %s.mapper.%sMapper\n", opts.BasePackage, className))
 	b.WriteString(fmt.Sprintf("import %s.service.%sService\n", opts.BasePackage, className))
 	b.WriteString("import org.springframework.stereotype.Service\n\n")
@@ -675,40 +824,47 @@ func renderMPKotlinServiceImpl(className string, opts GenerateOptions) string {
 	return b.String()
 }
 
-func renderMPMapperXML(table TableMeta, className string, opts GenerateOptions) string {
+func renderMPMapperXML(table TableMeta, className, entityFQN string, opts GenerateOptions) string {
 	var b strings.Builder
 	writeXMLHeader(&b, opts.BasePackage+".mapper."+className+"Mapper")
-	writeBaseResultMapAndCols(&b, table, opts.BasePackage+".entity."+className)
+	writeBaseResultMapAndCols(&b, table, entityFQN)
 	b.WriteString("</mapper>\n")
 	return b.String()
 }
 
-func renderClassicJavaMapper(table TableMeta, className string, opts GenerateOptions) string {
+func renderClassicJavaMapper(table TableMeta, className, entityFQN string, opts GenerateOptions) string {
 	pk := primaryKeyColumn(table)
+	imports := map[string]bool{
+		entityFQN:                            true,
+		"org.apache.ibatis.annotations.Mapper": true,
+		"org.apache.ibatis.annotations.Param":  true,
+	}
+	if pk.JavaImport != "" {
+		imports[pk.JavaImport] = true
+	}
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("package %s.mapper;\n\n", opts.BasePackage))
-	b.WriteString(fmt.Sprintf("import %s.entity.%s;\n", opts.BasePackage, className))
-	b.WriteString("import org.apache.ibatis.annotations.Mapper;\n")
-	b.WriteString("import org.apache.ibatis.annotations.Param;\n\n")
+	writeSortedJavaImports(&b, imports)
+	b.WriteString("\n")
 	writeJavadoc(&b, className+" classic MyBatis Mapper", opts.Author)
 	b.WriteString("@Mapper\n")
 	b.WriteString(fmt.Sprintf("public interface %sMapper {\n", className))
-	b.WriteString(fmt.Sprintf("    %s selectByPrimaryKey(@Param(%q) %s %s);\n\n", className, pk.PropertyName, pk.JavaType, pk.PropertyName))
+	b.WriteString(fmt.Sprintf("    %s selectByPrimaryKey(@Param(%s) %s %s);\n\n", className, quoteJavaString(pk.PropertyName), pk.JavaType, pk.PropertyName))
 	b.WriteString(fmt.Sprintf("    int insert(%s record);\n\n", className))
 	b.WriteString(fmt.Sprintf("    int insertSelective(%s record);\n\n", className))
 	b.WriteString(fmt.Sprintf("    int updateByPrimaryKeySelective(%s record);\n\n", className))
-	b.WriteString(fmt.Sprintf("    int deleteByPrimaryKey(@Param(%q) %s %s);\n", pk.PropertyName, pk.JavaType, pk.PropertyName))
+	b.WriteString(fmt.Sprintf("    int deleteByPrimaryKey(@Param(%s) %s %s);\n", quoteJavaString(pk.PropertyName), pk.JavaType, pk.PropertyName))
 	b.WriteString("}\n")
 	return b.String()
 }
 
-func renderClassicMapperXML(table TableMeta, className string, opts GenerateOptions) string {
+func renderClassicMapperXML(table TableMeta, className, entityFQN string, opts GenerateOptions) string {
 	pk := primaryKeyColumn(table)
-	entityFQN := opts.BasePackage + ".entity." + className
 	var b strings.Builder
 	writeXMLHeader(&b, opts.BasePackage+".mapper."+className+"Mapper")
 	writeBaseResultMapAndCols(&b, table, entityFQN)
 
+	escapedEntity := escapeXMLAttr(entityFQN)
 	// selectByPrimaryKey
 	b.WriteString(fmt.Sprintf("\n    <select id=\"selectByPrimaryKey\" resultMap=\"BaseResultMap\">\n        SELECT <include refid=\"Base_Column_List\"/>\n        FROM %s\n        WHERE %s = #{%s, jdbcType=%s}\n    </select>\n",
 		table.Name, pk.Name, pk.PropertyName, pk.JdbcType))
@@ -721,26 +877,26 @@ func renderClassicMapperXML(table TableMeta, className string, opts GenerateOpti
 		vals = append(vals, fmt.Sprintf("#{%s, jdbcType=%s}", c.PropertyName, c.JdbcType))
 	}
 	b.WriteString(fmt.Sprintf("\n    <insert id=\"insert\" parameterType=\"%s\">\n        INSERT INTO %s (%s)\n        VALUES (%s)\n    </insert>\n",
-		entityFQN, table.Name, strings.Join(cols, ", "), strings.Join(vals, ", ")))
+		escapedEntity, table.Name, strings.Join(cols, ", "), strings.Join(vals, ", ")))
 
 	// insertSelective
-	b.WriteString(fmt.Sprintf("\n    <insert id=\"insertSelective\" parameterType=\"%s\">\n        INSERT INTO %s\n        <trim prefix=\"(\" suffix=\")\" suffixOverrides=\",\">\n", entityFQN, table.Name))
+	b.WriteString(fmt.Sprintf("\n    <insert id=\"insertSelective\" parameterType=\"%s\">\n        INSERT INTO %s\n        <trim prefix=\"(\" suffix=\")\" suffixOverrides=\",\">\n", escapedEntity, table.Name))
 	for _, c := range table.Columns {
-		b.WriteString(fmt.Sprintf("            <if test=\"%s != null\">%s,</if>\n", c.PropertyName, c.Name))
+		b.WriteString(fmt.Sprintf("            <if test=\"%s != null\">%s,</if>\n", escapeXMLAttr(c.PropertyName), c.Name))
 	}
 	b.WriteString("        </trim>\n        <trim prefix=\"VALUES (\" suffix=\")\" suffixOverrides=\",\">\n")
 	for _, c := range table.Columns {
-		b.WriteString(fmt.Sprintf("            <if test=\"%s != null\">#{%s, jdbcType=%s},</if>\n", c.PropertyName, c.PropertyName, c.JdbcType))
+		b.WriteString(fmt.Sprintf("            <if test=\"%s != null\">#{%s, jdbcType=%s},</if>\n", escapeXMLAttr(c.PropertyName), c.PropertyName, c.JdbcType))
 	}
 	b.WriteString("        </trim>\n    </insert>\n")
 
 	// updateByPrimaryKeySelective
-	b.WriteString(fmt.Sprintf("\n    <update id=\"updateByPrimaryKeySelective\" parameterType=\"%s\">\n        UPDATE %s\n        <set>\n", entityFQN, table.Name))
+	b.WriteString(fmt.Sprintf("\n    <update id=\"updateByPrimaryKeySelective\" parameterType=\"%s\">\n        UPDATE %s\n        <set>\n", escapedEntity, table.Name))
 	for _, c := range table.Columns {
 		if c.Name == pk.Name {
 			continue
 		}
-		b.WriteString(fmt.Sprintf("            <if test=\"%s != null\">%s = #{%s, jdbcType=%s},</if>\n", c.PropertyName, c.Name, c.PropertyName, c.JdbcType))
+		b.WriteString(fmt.Sprintf("            <if test=\"%s != null\">%s = #{%s, jdbcType=%s},</if>\n", escapeXMLAttr(c.PropertyName), c.Name, c.PropertyName, c.JdbcType))
 	}
 	b.WriteString(fmt.Sprintf("        </set>\n        WHERE %s = #{%s, jdbcType=%s}\n    </update>\n", pk.Name, pk.PropertyName, pk.JdbcType))
 
@@ -752,11 +908,16 @@ func renderClassicMapperXML(table TableMeta, className string, opts GenerateOpti
 	return b.String()
 }
 
-func renderClassicJavaService(table TableMeta, className string, opts GenerateOptions) string {
+func renderClassicJavaService(table TableMeta, className, entityFQN string, opts GenerateOptions) string {
 	pk := primaryKeyColumn(table)
+	imports := map[string]bool{entityFQN: true}
+	if pk.JavaImport != "" {
+		imports[pk.JavaImport] = true
+	}
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("package %s.service;\n\n", opts.BasePackage))
-	b.WriteString(fmt.Sprintf("import %s.entity.%s;\n\n", opts.BasePackage, className))
+	writeSortedJavaImports(&b, imports)
+	b.WriteString("\n")
 	writeJavadoc(&b, className+" Service interface", opts.Author)
 	b.WriteString(fmt.Sprintf("public interface %sService {\n", className))
 	b.WriteString(fmt.Sprintf("    %s getById(%s %s);\n\n", className, pk.JavaType, pk.PropertyName))
@@ -767,14 +928,21 @@ func renderClassicJavaService(table TableMeta, className string, opts GenerateOp
 	return b.String()
 }
 
-func renderClassicJavaServiceImpl(table TableMeta, className string, opts GenerateOptions) string {
+func renderClassicJavaServiceImpl(table TableMeta, className, entityFQN string, opts GenerateOptions) string {
 	pk := primaryKeyColumn(table)
+	imports := map[string]bool{
+		entityFQN:                                             true,
+		fmt.Sprintf("%s.mapper.%sMapper", opts.BasePackage, className):   true,
+		fmt.Sprintf("%s.service.%sService", opts.BasePackage, className): true,
+		"org.springframework.stereotype.Service":              true,
+	}
+	if pk.JavaImport != "" {
+		imports[pk.JavaImport] = true
+	}
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("package %s.service.impl;\n\n", opts.BasePackage))
-	b.WriteString(fmt.Sprintf("import %s.entity.%s;\n", opts.BasePackage, className))
-	b.WriteString(fmt.Sprintf("import %s.mapper.%sMapper;\n", opts.BasePackage, className))
-	b.WriteString(fmt.Sprintf("import %s.service.%sService;\n", opts.BasePackage, className))
-	b.WriteString("import org.springframework.stereotype.Service;\n\n")
+	writeSortedJavaImports(&b, imports)
+	b.WriteString("\n")
 	writeJavadoc(&b, className+" Service implementation", opts.Author)
 	b.WriteString("@Service\n")
 	b.WriteString(fmt.Sprintf("public class %sServiceImpl implements %sService {\n", className, className))
@@ -791,11 +959,11 @@ func renderClassicJavaServiceImpl(table TableMeta, className string, opts Genera
 func writeXMLHeader(b *strings.Builder, namespace string) {
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
 	b.WriteString(`<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">` + "\n")
-	b.WriteString(fmt.Sprintf("<mapper namespace=\"%s\">\n", namespace))
+	b.WriteString(fmt.Sprintf("<mapper namespace=\"%s\">\n", escapeXMLAttr(namespace)))
 }
 
 func writeBaseResultMapAndCols(b *strings.Builder, table TableMeta, entityFQN string) {
-	b.WriteString(fmt.Sprintf("    <resultMap id=\"BaseResultMap\" type=\"%s\">\n", entityFQN))
+	b.WriteString(fmt.Sprintf("    <resultMap id=\"BaseResultMap\" type=\"%s\">\n", escapeXMLAttr(entityFQN)))
 	colNames := make([]string, 0, len(table.Columns))
 	for _, c := range table.Columns {
 		colNames = append(colNames, c.Name)
@@ -803,7 +971,8 @@ func writeBaseResultMapAndCols(b *strings.Builder, table TableMeta, entityFQN st
 		if c.PrimaryKey {
 			tag = "id"
 		}
-		b.WriteString(fmt.Sprintf("        <%s column=\"%s\" property=\"%s\" jdbcType=\"%s\"/>\n", tag, c.Name, c.PropertyName, c.JdbcType))
+		b.WriteString(fmt.Sprintf("        <%s column=\"%s\" property=\"%s\" jdbcType=\"%s\"/>\n",
+			tag, escapeXMLAttr(c.Name), escapeXMLAttr(c.PropertyName), escapeXMLAttr(c.JdbcType)))
 	}
 	b.WriteString("    </resultMap>\n\n")
 	b.WriteString("    <sql id=\"Base_Column_List\">\n")

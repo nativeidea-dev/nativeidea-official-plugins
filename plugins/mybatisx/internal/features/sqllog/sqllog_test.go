@@ -119,3 +119,53 @@ func TestIngestBulkTextWithoutTrailingNewline(t *testing.T) {
 		t.Fatalf("unexpected SQL:\n%s", added[0].RestoredSQL)
 	}
 }
+
+func TestSQLLogP1ArrayTypesParenCommaCommentsBoundsAndUTF8Truncation(t *testing.T) {
+	// 1. Array type byte[] and lowercase parenthetical "(world)," inside String value.
+	prep := "INSERT INTO t_doc (title, payload, tag) VALUES (?, ?, ?)"
+	params := "hello (world), more(String), [B@1a2b(byte[]), ok(String)"
+	got := RestoreSQL(prep, params)
+	if !strings.Contains(got, "'hello (world), more'") || !strings.Contains(got, "'[B@1a2b'") || !strings.Contains(got, "'ok'") {
+		t.Fatalf("failed to parse (world), or byte[]:\n%s", got)
+	}
+
+	// 2. SQL -- line comment & /* */ block comment must not corrupt executable SQL.
+	commentPrep := "SELECT /* hint */ id\n-- keep this comment\nFROM t_user WHERE id = ?"
+	commentGot := RestoreSQL(commentPrep, "7(Long)")
+	if !strings.Contains(commentGot, "/* hint */") || !strings.Contains(commentGot, "-- keep this comment\n") || !strings.Contains(commentGot, "id = 7") {
+		t.Fatalf("comments mangled in restored SQL:\n%s", commentGot)
+	}
+
+	// 3. Oversized chunk drains complete lines without losing tail SQL.
+	mgr := NewManager()
+	bigNoise := strings.Repeat("INFO noise line\n", 20000)
+	tailLog := "==>  Preparing: SELECT id FROM t_tail WHERE id = ?\n==> Parameters: 999(Long)\n"
+	mgr.FeedOutput(pluginapi.RunOutputEvent{
+		SessionID: "big",
+		Stream:    pluginapi.RunOutputStreamStdout,
+		Text:      bigNoise + tailLog,
+	})
+	if len(mgr.Entries()) != 1 || !strings.Contains(mgr.Entries()[0].RestoredSQL, "id = 999") {
+		t.Fatalf("oversized chunk lost tail SQL: %+v", mgr.Entries())
+	}
+
+	// 4. Bounded pending map prevents unbounded memory growth.
+	for i := 0; i < maxPendingMapEntries+50; i++ {
+		mgr.FeedOutput(pluginapi.RunOutputEvent{
+			SessionID: "leak",
+			Stream:    pluginapi.RunOutputStreamStdout,
+			Text:      "[t-" + strings.Repeat("x", 1) + string(rune('a'+i%26)) + string(rune('0'+i/26)) + "] ==>  Preparing: SELECT 1\n",
+		})
+	}
+	if len(mgr.pending) > maxPendingMapEntries {
+		t.Fatalf("pending map grew past cap: %d > %d", len(mgr.pending), maxPendingMapEntries)
+	}
+
+	// 5. UTF-8 rune-safe truncation in tool window subtitle.
+	zh := strings.Repeat("中", 200)
+	trunc := truncateRunes(zh, 160)
+	if !strings.HasSuffix(trunc, "...") || len([]rune(trunc)) != 160 {
+		t.Fatalf("expected valid 160-rune UTF-8 truncation, got len=%d", len([]rune(trunc)))
+	}
+}
+
