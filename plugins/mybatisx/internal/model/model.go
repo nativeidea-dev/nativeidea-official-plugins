@@ -432,12 +432,14 @@ type XMLResultProp struct {
 
 // XMLResultMap describes a <resultMap id="..." type="..."> declaration.
 type XMLResultMap struct {
-	ID         string
-	IDRange    Range
-	Type       string
-	TypeRange  Range
-	TagRange   Range
-	Properties []XMLResultProp
+	ID          string
+	IDRange     Range
+	Type        string
+	TypeRange   Range
+	TagRange    Range
+	StartOffset int
+	EndOffset   int
+	Properties  []XMLResultProp
 }
 
 // XMLSqlFragment describes a <sql id="..."> reusable fragment.

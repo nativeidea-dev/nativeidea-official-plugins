@@ -104,7 +104,7 @@ func Complete(store *index.Store, req pluginapi.CompletionProviderRequest) plugi
 	case xmlparser.CursorPlaceholderExpr:
 		items = completeExpressionVars(store, xm, ctx.StatementID, ctx.CursorOffset, ctx.Prefix, replaceRange, li)
 	case xmlparser.CursorPlaceholderAttr:
-		items = completePlaceholderAttrs(ctx.Prefix, replaceRange)
+		items = completePlaceholderAttrs(xm.Text, ctx, replaceRange, li)
 	case xmlparser.CursorOgnlTest:
 		items = completeOgnlTest(store, xm, ctx, li)
 	}
@@ -264,9 +264,16 @@ func completeAttrValues(store *index.Store, xm *model.XMLMapper, ctx xmlparser.C
 		}
 
 	case "property":
-		// Find enclosing resultMap type and offer its entity fields.
+		// Locate the specific enclosing <resultMap> containing ctx.CursorOffset.
+		var targetRM *model.XMLResultMap
 		for _, rm := range xm.ResultMaps {
-			if jt, _, ok := store.ResolveTypeOrAlias(rm.Type); ok && jt != nil {
+			if ctx.CursorOffset >= rm.StartOffset && ctx.CursorOffset <= rm.EndOffset {
+				targetRM = rm
+				break
+			}
+		}
+		if targetRM != nil {
+			if jt, _, ok := store.ResolveTypeOrAlias(targetRM.Type); ok && jt != nil {
 				for _, f := range jt.Fields {
 					if pl != "" && !strings.HasPrefix(strings.ToLower(f.Name), pl) {
 						continue
@@ -280,7 +287,6 @@ func completeAttrValues(store *index.Store, xm *model.XMLMapper, ctx xmlparser.C
 						ReplaceRange: &r,
 					})
 				}
-				break
 			}
 		}
 
@@ -466,16 +472,22 @@ func completeExpressionVars(
 	return out
 }
 
-func completePlaceholderAttrs(prefix string, rr pluginapi.EditorRange) []pluginapi.CompletionItem {
+func completePlaceholderAttrs(text string, ctx xmlparser.CursorContext, rr pluginapi.EditorRange, li *model.LineIndex) []pluginapi.CompletionItem {
+	prefix := ctx.Prefix
 	// Check if cursor is after "key="
 	if eq := strings.IndexByte(prefix, '='); eq >= 0 {
 		key := strings.ToLower(strings.TrimSpace(prefix[:eq]))
-		valPfx := strings.ToLower(strings.TrimSpace(prefix[eq+1:]))
-		valStartCol := rr.Start.Column + eq + 1
-		valRange := pluginapi.EditorRange{
-			Start: pluginapi.EditorPosition{Line: rr.Start.Line, Column: valStartCol},
-			End:   rr.End,
+		rawVal := prefix[eq+1:]
+		leadSpaces := len(rawVal) - len(strings.TrimLeft(rawVal, " \t\r\n"))
+		valStartOff := ctx.ReplaceStart + eq + 1 + leadSpaces
+		if valStartOff > ctx.CursorOffset {
+			valStartOff = ctx.CursorOffset
 		}
+		if valStartOff > len(text) {
+			valStartOff = len(text)
+		}
+		valPfx := strings.ToLower(strings.TrimSpace(rawVal))
+		valRange := li.RangeFromOffsets(valStartOff, ctx.CursorOffset).ToEditorRange()
 		switch key {
 		case "jdbctype":
 			var out []pluginapi.CompletionItem

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -175,7 +176,7 @@ func (c *mybatisxController) currentSettings() model.Settings {
 	return c.settings
 }
 
-func (c *mybatisxController) loadSettings() {
+func (c *mybatisxController) loadSettings() bool {
 	s := model.DefaultSettings()
 	if resp, err := c.client.GetSetting("icon_style"); err == nil && resp.Found {
 		if v, ok := resp.Value.(string); ok && strings.TrimSpace(v) != "" {
@@ -218,8 +219,21 @@ func (c *mybatisxController) loadSettings() {
 		}
 	}
 	c.mu.Lock()
+	changed := !settingsEqual(c.settings, s)
 	c.settings = s
 	c.mu.Unlock()
+	return changed
+}
+
+func settingsEqual(a, b model.Settings) bool {
+	return a.IconStyle == b.IconStyle &&
+		a.DefaultXMLDir == b.DefaultXMLDir &&
+		a.EnableDiagnostics == b.EnableDiagnostics &&
+		a.Locale == b.Locale &&
+		slices.Equal(a.SelectPrefixes, b.SelectPrefixes) &&
+		slices.Equal(a.InsertPrefixes, b.InsertPrefixes) &&
+		slices.Equal(a.UpdatePrefixes, b.UpdatePrefixes) &&
+		slices.Equal(a.DeletePrefixes, b.DeletePrefixes)
 }
 
 func (c *mybatisxController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) error {
@@ -275,23 +289,66 @@ func (c *mybatisxController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) e
 		c.refreshFileAndCounterparts(norm)
 
 	case pluginapi.WorkspaceEventActiveChanged:
+		settingsChanged := c.loadSettings()
 		if ev.Document != nil && strings.TrimSpace(ev.Document.Path) != "" {
 			norm := index.NormalizePath(ev.Document.Path)
 			c.mu.Lock()
 			c.openFiles[norm] = true
 			c.mu.Unlock()
-			c.refreshFile(norm)
+			if settingsChanged {
+				c.refreshAllOpenFiles()
+			} else {
+				c.refreshFile(norm)
+			}
+		} else if settingsChanged {
+			c.refreshAllOpenFiles()
 		}
 
 	case pluginapi.WorkspaceEventDocumentClosed:
 		if ev.Document != nil && strings.TrimSpace(ev.Document.Path) != "" {
 			norm := index.NormalizePath(ev.Document.Path)
+			counterparts := c.counterpartPaths(norm)
 			c.mu.Lock()
 			delete(c.openFiles, norm)
 			c.mu.Unlock()
+			// Revert any unsaved draft buffer edits in the index by reloading from disk.
+			if rf, err := c.client.ReadWorkspaceFile(pluginapi.WorkspaceReadFileRequest{
+				Path:         norm,
+				PreferBuffer: false,
+				MaxBytes:     2 << 20,
+			}); err == nil {
+				c.store.UpdateFile(norm, rf.Text)
+			} else {
+				c.store.RemoveFile(norm)
+			}
+			for _, cp := range counterparts {
+				c.refreshFile(cp)
+			}
+			c.refreshCounterparts(norm)
 		}
 	}
 	return nil
+}
+
+func (c *mybatisxController) counterpartPaths(relPath string) []string {
+	lower := strings.ToLower(relPath)
+	var out []string
+	if strings.HasSuffix(lower, ".xml") {
+		if xm := c.store.XMLMapper(relPath); xm != nil && xm.Namespace != "" {
+			if mapper := c.store.MapperByFQN(xm.Namespace); mapper != nil {
+				out = append(out, mapper.FilePath)
+			}
+		}
+	} else if strings.HasSuffix(lower, ".java") || strings.HasSuffix(lower, ".kt") {
+		if jf := c.store.JavaFile(relPath); jf != nil {
+			for _, jt := range jf.Types {
+				for _, xm := range c.store.XMLsForNamespace(jt.FQN) {
+					out = append(out, xm.FilePath)
+				}
+			}
+		}
+	}
+	return out
 }
 
 func (c *mybatisxController) refreshAllOpenFiles() {
@@ -308,6 +365,10 @@ func (c *mybatisxController) refreshAllOpenFiles() {
 
 func (c *mybatisxController) refreshFileAndCounterparts(relPath string) {
 	c.refreshFile(relPath)
+	c.refreshCounterparts(relPath)
+}
+
+func (c *mybatisxController) refreshCounterparts(relPath string) {
 	lower := strings.ToLower(relPath)
 	if strings.HasSuffix(lower, ".xml") {
 		if xm := c.store.XMLMapper(relPath); xm != nil && xm.Namespace != "" {

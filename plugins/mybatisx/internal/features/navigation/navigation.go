@@ -5,6 +5,7 @@ import (
 	"path"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/nativeidea-dev/nativeidea-plugin-sdk/pkg/pluginapi"
 
@@ -326,9 +327,16 @@ func xmlDefinition(store *index.Store, normPath string, req pluginapi.Definition
 		for _, prop := range rm.Properties {
 			if prop.Property != "" && prop.PropertyRange.Contains(req.Line, req.Column) {
 				if jt, _, ok := store.ResolveTypeOrAlias(rm.Type); ok && jt != nil {
-					if _, f := store.ResolveFieldPath(jt, strings.Split(prop.Property, ".")); f != nil {
-						sr := prop.PropertyRange.ToEditorRange()
-						return singleFieldDef(sr, jt, f)
+					parts := strings.Split(prop.Property, ".")
+					ownerType := jt
+					if len(parts) > 1 {
+						ownerType, _ = store.ResolveFieldPath(jt, parts[:len(parts)-1])
+					}
+					if ownerType != nil {
+						if _, f := store.ResolveFieldPath(ownerType, []string{parts[len(parts)-1]}); f != nil {
+							sr := prop.PropertyRange.ToEditorRange()
+							return singleFieldDef(sr, ownerType, f)
+						}
 					}
 				}
 			}
@@ -750,21 +758,34 @@ func extractDottedIdentAt(expr string, off int) (string, int, int) {
 	if off < 0 || off > len(expr) {
 		return "", 0, 0
 	}
-	isIdentOrDot := func(b byte) bool {
-		r := rune(b)
-		return unicode.IsLetter(r) || unicode.IsDigit(r) || b == '_' || b == '.'
+	isIdentOrDot := func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '.'
+	}
+	// Align off to a valid UTF-8 rune boundary if it landed mid-rune.
+	for off > 0 && off < len(expr) && !utf8.RuneStart(expr[off]) {
+		off--
 	}
 	start := off
-	for start > 0 && isIdentOrDot(expr[start-1]) {
-		start--
+	for start > 0 {
+		r, sz := utf8.DecodeLastRuneInString(expr[:start])
+		if sz == 0 || !isIdentOrDot(r) {
+			break
+		}
+		start -= sz
 	}
 	end := off
-	for end < len(expr) && isIdentOrDot(expr[end]) {
-		end++
+	for end < len(expr) {
+		r, sz := utf8.DecodeRuneInString(expr[end:])
+		if sz == 0 || !isIdentOrDot(r) {
+			break
+		}
+		end += sz
 	}
-	tok := strings.Trim(expr[start:end], ".")
+	raw := expr[start:end]
+	leadTrim := len(raw) - len(strings.TrimLeft(raw, "."))
+	tok := strings.Trim(raw, ".")
 	if tok == "" {
 		return "", 0, 0
 	}
-	return tok, start, end
+	return tok, start + leadTrim, start + leadTrim + len(tok)
 }

@@ -90,8 +90,7 @@ func Handle(store *index.Store, req pluginapi.CodeActionProviderRequest, setting
 						act.CommandPayload = PayloadRestricted
 					}
 					actions = append(actions, act)
-				} else {
-					xmlPath := store.DefaultXMLPathForMapper(jt, settings.DefaultXMLDir)
+				} else if xmlPath := store.DefaultXMLPathForMapper(jt, settings.DefaultXMLDir); xmlPath != "" {
 					edit := buildCreateMapperXMLEdit(store, jt, activeMethod, xmlPath, tag)
 					act := pluginapi.CodeAction{
 						ID:        ActionIDCreateMapperXML,
@@ -108,66 +107,70 @@ func Handle(store *index.Store, req pluginapi.CodeActionProviderRequest, setting
 				}
 			}
 
-			// 2. Add @Param("...") annotation to parameter under cursor or all missing parameters.
-			var missingParams []model.JavaParam
-			var cursorParam *model.JavaParam
-			for i := range activeMethod.Params {
-				p := &activeMethod.Params[i]
-				if !p.HasParamAnnotation {
-					missingParams = append(missingParams, *p)
-					if p.ParamRange.Contains(line, col) {
-						cursorParam = p
+			// 2. Add @Param("...") annotation to parameter under cursor or all missing parameters
+			// (only for Mapper interface non-static/non-default/non-private methods).
+			if isMapper && !activeMethod.IsStatic && !activeMethod.IsDefault && !activeMethod.IsPrivate {
+				var missingParams []model.JavaParam
+				var cursorParam *model.JavaParam
+				for i := range activeMethod.Params {
+					p := &activeMethod.Params[i]
+					if !p.HasParamAnnotation {
+						missingParams = append(missingParams, *p)
+						if p.ParamRange.Contains(line, col) {
+							cursorParam = p
+						}
 					}
 				}
-			}
-			if cursorParam != nil {
-				edit := buildAddParamEdit(jf, []model.JavaParam{*cursorParam})
-				act := pluginapi.CodeAction{
-					ID:    ActionIDAddParam,
-					Title: msg.ActionAddParam(cursorParam.Name),
-					Kind:  pluginapi.CodeActionKindRefactor,
+				if cursorParam != nil {
+					edit := buildAddParamEdit(jf, []model.JavaParam{*cursorParam})
+					act := pluginapi.CodeAction{
+						ID:    ActionIDAddParam,
+						Title: msg.ActionAddParam(cursorParam.Name),
+						Kind:  pluginapi.CodeActionKindRefactor,
+					}
+					if trusted {
+						act.Edit = edit
+					} else {
+						act.CommandPayload = PayloadRestricted
+					}
+					actions = append(actions, act)
 				}
-				if trusted {
-					act.Edit = edit
-				} else {
-					act.CommandPayload = PayloadRestricted
+				if len(missingParams) > 1 || (len(missingParams) == 1 && cursorParam == nil) {
+					edit := buildAddParamEdit(jf, missingParams)
+					title := msg.ActionAddAllParams()
+					if len(missingParams) == 1 {
+						title = msg.ActionAddParam(missingParams[0].Name)
+					}
+					act := pluginapi.CodeAction{
+						ID:    ActionIDAddAllParams,
+						Title: title,
+						Kind:  pluginapi.CodeActionKindRefactor,
+					}
+					if trusted {
+						act.Edit = edit
+					} else {
+						act.CommandPayload = PayloadRestricted
+					}
+					actions = append(actions, act)
 				}
-				actions = append(actions, act)
-			}
-			if len(missingParams) > 1 || (len(missingParams) == 1 && cursorParam == nil) {
-				edit := buildAddParamEdit(jf, missingParams)
-				title := msg.ActionAddAllParams()
-				if len(missingParams) == 1 {
-					title = msg.ActionAddParam(missingParams[0].Name)
-				}
-				act := pluginapi.CodeAction{
-					ID:    ActionIDAddAllParams,
-					Title: title,
-					Kind:  pluginapi.CodeActionKindRefactor,
-				}
-				if trusted {
-					act.Edit = edit
-				} else {
-					act.CommandPayload = PayloadRestricted
-				}
-				actions = append(actions, act)
 			}
 		} else if isMapper && len(xmls) == 0 && jt.NameRange.Contains(line, col) {
 			// 3. Cursor on Mapper interface name without XML -> Create *Mapper.xml.
-			xmlPath := store.DefaultXMLPathForMapper(jt, settings.DefaultXMLDir)
-			edit := buildCreateMapperXMLEdit(store, jt, nil, xmlPath, "")
-			act := pluginapi.CodeAction{
-				ID:        ActionIDCreateMapperXML,
-				Title:     msg.ActionCreateMapperXML(path.Base(xmlPath)),
-				Kind:      pluginapi.CodeActionKindQuickFix,
-				Preferred: true,
+			if xmlPath := store.DefaultXMLPathForMapper(jt, settings.DefaultXMLDir); xmlPath != "" {
+				edit := buildCreateMapperXMLEdit(store, jt, nil, xmlPath, "")
+				act := pluginapi.CodeAction{
+					ID:        ActionIDCreateMapperXML,
+					Title:     msg.ActionCreateMapperXML(path.Base(xmlPath)),
+					Kind:      pluginapi.CodeActionKindQuickFix,
+					Preferred: true,
+				}
+				if trusted {
+					act.Edit = edit
+				} else {
+					act.CommandPayload = PayloadRestricted
+				}
+				actions = append(actions, act)
 			}
-			if trusted {
-				act.Edit = edit
-			} else {
-				act.CommandPayload = PayloadRestricted
-			}
-			actions = append(actions, act)
 		}
 	}
 
@@ -221,10 +224,13 @@ func buildInsertStatementEdit(store *index.Store, xm *model.XMLMapper, mapper *m
 }
 
 func buildCreateMapperXMLEdit(store *index.Store, mapper *model.JavaType, m *model.JavaMethod, xmlPath, tag string) *pluginapi.WorkspaceEdit {
+	if xmlPath == "" {
+		return nil
+	}
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
 	b.WriteString(`<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">` + "\n")
-	b.WriteString(fmt.Sprintf(`<mapper namespace="%s">`+"\n", mapper.FQN))
+	b.WriteString(fmt.Sprintf(`<mapper namespace="%s">`+"\n", escapeXMLAttr(mapper.FQN)))
 	if m != nil && tag != "" {
 		b.WriteString("\n")
 		b.WriteString(renderStatementSnippet(store, mapper, m, tag))
@@ -243,13 +249,25 @@ func buildCreateMapperXMLEdit(store *index.Store, mapper *model.JavaType, m *mod
 }
 
 func renderStatementSnippet(store *index.Store, mapper *model.JavaType, m *model.JavaMethod, tag string) string {
-	attrs := fmt.Sprintf(`id="%s"`, m.Name)
+	attrs := fmt.Sprintf(`id="%s"`, escapeXMLAttr(m.Name))
 	if tag == "select" {
 		if rt := resolveReturnResultType(store, mapper, m); rt != "" {
-			attrs += fmt.Sprintf(` resultType="%s"`, rt)
+			attrs += fmt.Sprintf(` resultType="%s"`, escapeXMLAttr(rt))
 		}
 	}
 	return fmt.Sprintf("    <%s %s>\n        \n    </%s>", tag, attrs, tag)
+}
+
+var xmlAttrEscaper = strings.NewReplacer(
+	"&", "&amp;",
+	`"`, "&quot;",
+	"'", "&apos;",
+	"<", "&lt;",
+	">", "&gt;",
+)
+
+func escapeXMLAttr(s string) string {
+	return xmlAttrEscaper.Replace(s)
 }
 
 func resolveReturnResultType(store *index.Store, mapper *model.JavaType, m *model.JavaMethod) string {
@@ -328,10 +346,32 @@ func findImportInsertLine(text string) int {
 	pkgLine := -1
 	for i, raw := range lines {
 		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*") {
+			continue
+		}
 		if strings.HasPrefix(trimmed, "package ") {
 			pkgLine = i
-		} else if strings.HasPrefix(trimmed, "import ") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "import ") {
 			lastImport = i
+			continue
+		}
+		// Stop before the first top-level annotation or type declaration so strings
+		// inside class/method bodies are never mistaken for import statements.
+		if strings.HasPrefix(trimmed, "@") ||
+			strings.HasPrefix(trimmed, "public ") ||
+			strings.HasPrefix(trimmed, "interface ") ||
+			strings.HasPrefix(trimmed, "class ") ||
+			strings.HasPrefix(trimmed, "record ") ||
+			strings.HasPrefix(trimmed, "enum ") ||
+			strings.HasPrefix(trimmed, "abstract ") ||
+			strings.HasPrefix(trimmed, "final ") ||
+			strings.HasPrefix(trimmed, "sealed ") ||
+			strings.HasPrefix(trimmed, "internal ") ||
+			strings.HasPrefix(trimmed, "data ") ||
+			strings.HasPrefix(trimmed, "object ") {
+			break
 		}
 	}
 	if lastImport >= 0 {

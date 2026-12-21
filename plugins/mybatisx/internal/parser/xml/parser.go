@@ -15,23 +15,23 @@ const (
 	CursorTagName
 	CursorAttrName
 	CursorAttrValue
-	CursorPlaceholderExpr  // inside #{...} or ${...} before comma
-	CursorPlaceholderAttr  // inside #{expr, ...} after comma (jdbcType/mode/typeHandler)
-	CursorOgnlTest         // inside <if test="..."> or <when test="...">
+	CursorPlaceholderExpr // inside #{...} or ${...} before comma
+	CursorPlaceholderAttr // inside #{expr, ...} after comma (jdbcType/mode/typeHandler)
+	CursorOgnlTest        // inside <if test="..."> or <when test="...">
 )
 
 // CursorContext describes the XML/MyBatis completion or definition context at a cursor offset.
 type CursorContext struct {
-	Kind           CursorContextKind
-	TagName        string
-	AttrName       string
-	AttrValue      string
-	Prefix         string // text from start of current token up to cursor
-	StatementID    string
-	Placeholder    *model.XMLPlaceholder
-	ReplaceStart   int
-	ReplaceEnd     int
-	CursorOffset   int
+	Kind         CursorContextKind
+	TagName      string
+	AttrName     string
+	AttrValue    string
+	Prefix       string // text from start of current token up to cursor
+	StatementID  string
+	Placeholder  *model.XMLPlaceholder
+	ReplaceStart int
+	ReplaceEnd   int
+	CursorOffset int
 }
 
 // Parse parses a MyBatis Mapper XML document with full fault tolerance (never panics on
@@ -123,7 +123,10 @@ func Parse(filePath, text string) *model.XMLMapper {
 					foreachStack = nil
 				}
 			case "resultmap":
-				curResultMap = nil
+				if curResultMap != nil {
+					curResultMap.EndOffset = nextI
+					curResultMap = nil
+				}
 			case "foreach":
 				if curStmt != nil && len(foreachStack) > 0 {
 					idx := foreachStack[len(foreachStack)-1]
@@ -196,7 +199,11 @@ func Parse(filePath, text string) *model.XMLMapper {
 			}
 			m.SQLFragments = append(m.SQLFragments, frag)
 		case "resultmap":
-			rm := &model.XMLResultMap{TagRange: tagRange}
+			rm := &model.XMLResultMap{
+				TagRange:    tagRange,
+				StartOffset: i,
+				EndOffset:   n,
+			}
 			if a, ok := attrs["id"]; ok {
 				rm.ID = a.Value
 				rm.IDRange = a.ValueRange
@@ -208,6 +215,8 @@ func Parse(filePath, text string) *model.XMLMapper {
 			m.ResultMaps = append(m.ResultMaps, rm)
 			if !selfClosing {
 				curResultMap = rm
+			} else {
+				rm.EndOffset = nextI
 			}
 		case "id", "result", "association", "collection":
 			if curResultMap != nil {
@@ -325,8 +334,9 @@ func Parse(filePath, text string) *model.XMLMapper {
 	return m
 }
 
-// ContextAt inspects the XML text at (line, col) and returns the precise editing context
-// for intelligent completion or definition lookup, even on incomplete/unclosed XML.
+// ContextAt inspects the XML text at (line, col) using a forward state-machine scan
+// that safely handles XML comments, CDATA sections (including '<' / '>' inside CDATA
+// and unclosed CDATA), multiline quoted attributes, and '>' inside quoted values.
 func ContextAt(m *model.XMLMapper, line, col int) CursorContext {
 	if m == nil {
 		return CursorContext{}
@@ -334,9 +344,14 @@ func ContextAt(m *model.XMLMapper, line, col int) CursorContext {
 	text := m.Text
 	li := model.NewLineIndex(text)
 	off := li.PosToOffset(line, col)
-	ctx := CursorContext{CursorOffset: off}
+	if off < 0 {
+		off = 0
+	}
+	if off > len(text) {
+		off = len(text)
+	}
 
-	// Determine enclosing statement ID (if any).
+	ctx := CursorContext{CursorOffset: off}
 	for _, st := range m.Statements {
 		if off >= st.StartOffset && off <= st.EndOffset {
 			ctx.StatementID = st.ID
@@ -344,33 +359,117 @@ func ContextAt(m *model.XMLMapper, line, col int) CursorContext {
 		}
 	}
 
-	// 1. Check if cursor is inside a #{...} or ${...} placeholder.
-	if phCtx, ok := placeholderContextAt(text, off, ctx.StatementID, li); ok {
+	n := len(text)
+	i := 0
+	for i < n && i < off {
+		if text[i] != '<' {
+			i++
+			continue
+		}
+
+		// 1. XML comment: <!-- ... -->
+		if strings.HasPrefix(text[i:], "<!--") {
+			bodyStart := i + 4
+			endRel := strings.Index(text[bodyStart:], "-->")
+			if endRel < 0 {
+				// Unclosed comment covers to EOF.
+				return ctx
+			}
+			end := bodyStart + endRel + 3
+			if off < end {
+				return ctx
+			}
+			i = end
+			continue
+		}
+
+		// 2. CDATA section: <![CDATA[ ... ]]>
+		// Never interpret '<' or '>' inside CDATA as XML tags; only allow #{...}/${...} inside CDATA body.
+		if strings.HasPrefix(text[i:], "<![CDATA[") {
+			bodyStart := i + len("<![CDATA[")
+			endRel := strings.Index(text[bodyStart:], "]]>")
+			bodyEnd := n
+			nextI := n
+			if endRel >= 0 {
+				bodyEnd = bodyStart + endRel
+				nextI = bodyEnd + 3
+			}
+			if off <= bodyEnd {
+				if off >= bodyStart {
+					if phCtx, ok := placeholderContextAt(text, off, bodyStart, ctx.StatementID, li); ok {
+						return phCtx
+					}
+				}
+				return ctx
+			}
+			if off < nextI {
+				return ctx
+			}
+			i = nextI
+			continue
+		}
+
+		// 3. Processing instruction / DOCTYPE: <?...?> or <!...>
+		if i+1 < n && (text[i+1] == '?' || text[i+1] == '!') {
+			end := findTagEnd(text, i+2)
+			if end < 0 || off <= end {
+				return ctx
+			}
+			i = end + 1
+			continue
+		}
+
+		// 4. Closing tag: </name>
+		if i+1 < n && text[i+1] == '/' {
+			end := findTagEnd(text, i+2)
+			if end < 0 || off <= end {
+				return ctx
+			}
+			i = end + 1
+			continue
+		}
+
+		// 5. Opening tag: <name ...> (only if followed by valid tag name start or cursor right after '<').
+		nameStart := i + 1
+		if nameStart == off {
+			ctx.Kind = CursorTagName
+			ctx.ReplaceStart = nameStart
+			ctx.ReplaceEnd = nameStart
+			return ctx
+		}
+		if nameStart >= n || !isTagNameStart(text[nameStart]) {
+			i++
+			continue
+		}
+
+		// Scan to the end of this opening tag respecting quotes and multiline attribute values.
+		_, tagEnd, _ := parseTagAttrs(text, scanTagName(text, nameStart), li)
+		if tagEnd >= 0 && off > tagEnd {
+			i = tagEnd + 1
+			continue
+		}
+
+		// Cursor is inside this opening tag [i, tagEnd] (or unclosed tag).
+		return contextInOpenTag(text, i, off, ctx.StatementID)
+	}
+
+	// Cursor is in text content outside any XML tag/comment/CDATA: check #{...}/${...}.
+	if phCtx, ok := placeholderContextAt(text, off, 0, ctx.StatementID, li); ok {
 		return phCtx
 	}
+	return ctx
+}
 
-	// 2. Scan backwards for the nearest '<' not closed by '>'.
-	tagStart := -1
-	inQuote := byte(0)
-	for j := off - 1; j >= 0; j-- {
-		ch := text[j]
-		if ch == '>' && inQuote == 0 {
-			break
-		}
-		if ch == '<' {
-			tagStart = j
-			break
-		}
+func contextInOpenTag(text string, tagStart, off int, stmtID string) CursorContext {
+	ctx := CursorContext{
+		CursorOffset: off,
+		StatementID:  stmtID,
 	}
-	if tagStart < 0 {
-		return ctx
-	}
-	if tagStart+1 < len(text) && (text[tagStart+1] == '/' || text[tagStart+1] == '!' || text[tagStart+1] == '?') {
-		return ctx
-	}
-
-	// Parse tag header from tagStart up to cursor (and slightly beyond to get replace end).
+	n := len(text)
 	nameStart := tagStart + 1
+	if nameStart >= n || !isTagNameStart(text[nameStart]) {
+		return ctx
+	}
 	nameEnd := scanTagName(text, nameStart)
 	if off <= nameEnd {
 		ctx.Kind = CursorTagName
@@ -382,23 +481,25 @@ func ContextAt(m *model.XMLMapper, line, col int) CursorContext {
 	}
 	ctx.TagName = strings.ToLower(text[nameStart:nameEnd])
 
-	// Walk attributes from nameEnd to off.
 	pos := nameEnd
 	for pos < off {
 		pos = skipSpaces(text, pos)
 		if pos >= off {
-			// Cursor in whitespace after tag name or previous attribute -> attribute name completion.
 			ctx.Kind = CursorAttrName
-			ctx.Prefix = ""
 			ctx.ReplaceStart = off
 			ctx.ReplaceEnd = off
 			return ctx
 		}
 		if text[pos] == '/' || text[pos] == '>' {
-			return CursorContext{CursorOffset: off, StatementID: ctx.StatementID}
+			return CursorContext{CursorOffset: off, StatementID: stmtID}
 		}
 		attrStart := pos
 		attrEnd := scanAttrName(text, attrStart)
+		if attrEnd == attrStart {
+			// Guaranteed forward progress on unexpected characters.
+			pos++
+			continue
+		}
 		attrName := strings.ToLower(text[attrStart:attrEnd])
 		if off <= attrEnd {
 			ctx.Kind = CursorAttrName
@@ -420,7 +521,12 @@ func ContextAt(m *model.XMLMapper, line, col int) CursorContext {
 			quote := text[pos]
 			valStart := pos + 1
 			valEnd := valStart
-			for valEnd < len(text) && text[valEnd] != quote && text[valEnd] != '\n' {
+			// Allow multiline attribute values and '>' inside quotes; only stop on matching quote
+			// or a likely next XML tag if the quote was left unclosed.
+			for valEnd < n && text[valEnd] != quote {
+				if text[valEnd] == '<' && valEnd+1 < n && (text[valEnd+1] == '/' || isTagNameStart(text[valEnd+1])) {
+					break
+				}
 				valEnd++
 			}
 			if off >= valStart && off <= valEnd {
@@ -436,7 +542,7 @@ func ContextAt(m *model.XMLMapper, line, col int) CursorContext {
 				}
 				return ctx
 			}
-			if valEnd < len(text) && text[valEnd] == quote {
+			if valEnd < n && text[valEnd] == quote {
 				pos = valEnd + 1
 			} else {
 				pos = valEnd
@@ -452,11 +558,13 @@ func ContextAt(m *model.XMLMapper, line, col int) CursorContext {
 	return ctx
 }
 
-func placeholderContextAt(text string, off int, stmtID string, li *model.LineIndex) (CursorContext, bool) {
-	// Scan backward up to 256 bytes for '#{' or '${' without passing '}' or '<' or '>'.
+func placeholderContextAt(text string, off, minOffset int, stmtID string, li *model.LineIndex) (CursorContext, bool) {
+	if off < minOffset || off > len(text) {
+		return CursorContext{}, false
+	}
 	limit := off - 256
-	if limit < 0 {
-		limit = 0
+	if limit < minOffset {
+		limit = minOffset
 	}
 	openIdx := -1
 	for j := off - 1; j >= limit; j-- {
@@ -464,7 +572,7 @@ func placeholderContextAt(text string, off int, stmtID string, li *model.LineInd
 		if ch == '}' || ch == '<' || ch == '>' {
 			return CursorContext{}, false
 		}
-		if ch == '{' && j > 0 && (text[j-1] == '#' || text[j-1] == '$') {
+		if ch == '{' && j > minOffset && (text[j-1] == '#' || text[j-1] == '$') {
 			openIdx = j - 1
 			break
 		}
@@ -486,7 +594,7 @@ func placeholderContextAt(text string, off int, stmtID string, li *model.LineInd
 		if lastComma := strings.LastIndexByte(afterComma, ','); lastComma >= 0 {
 			afterComma = afterComma[lastComma+1:]
 		}
-		trimmed := strings.TrimLeft(afterComma, " \t")
+		trimmed := strings.TrimLeft(afterComma, " \t\r\n")
 		ctx.Prefix = trimmed
 		ctx.ReplaceStart = off - len(trimmed)
 		ctx.ReplaceEnd = off
@@ -495,7 +603,6 @@ func placeholderContextAt(text string, off int, stmtID string, li *model.LineInd
 		trimmed := strings.TrimLeft(prefix, " \t")
 		ctx.Prefix = trimmed
 		ctx.ReplaceStart = off - len(trimmed)
-		// Extend ReplaceEnd across identifier chars right of cursor
 		end := off
 		for end < len(text) && (isIdentByte(text[end]) || text[end] == '.') {
 			end++

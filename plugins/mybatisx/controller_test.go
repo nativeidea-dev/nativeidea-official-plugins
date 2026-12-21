@@ -647,3 +647,228 @@ func hasCompletionLabel(items []pluginapi.CompletionItem, label string) bool {
 	}
 	return false
 }
+
+func TestReviewRegressionSuite(t *testing.T) {
+	files := sampleSpringMyBatisProject()
+	// Add a second resultMap + nested property + XML entity OGNL expressions + non-mapper interface.
+	files["module-a/src/main/resources/mapper/UserMapper.xml"] = `<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="com.example.mapper.UserMapper">
+    <resultMap id="UserMap" type="user">
+        <id column="id" property="id"/>
+        <result column="kw" property="query.keyword"/>
+    </resultMap>
+    <resultMap id="QueryMap" type="com.example.entity.UserQuery">
+        <result column="kw" property="keyword"/>
+    </resultMap>
+
+    <sql id="Cols">id, user_name</sql>
+
+    <select id="findByQuery" resultType="user">
+        SELECT <include refid="Cols"/>
+        FROM t_user
+        <where>
+            <if test="q.keyword != null and q.keyword != &apos;&apos; and age &gt;= 18 and age &lt;= 60 and tag != &quot;x&quot;">
+                AND user_name = #{q.keyword, jdbcType=VARCHAR}
+            </if>
+        </where>
+    </select>
+</mapper>
+`
+	files["module-a/src/main/java/com/example/service/PlainInterface.java"] = `package com.example.service;
+
+public interface PlainInterface {
+    void doWork(String input);
+}
+`
+	files["module-a/src/main/java/com/example/mapper/ImportBodyMapper.java"] = `package com.example.mapper;
+
+import org.apache.ibatis.annotations.Mapper;
+
+@Mapper
+public interface ImportBodyMapper {
+    default String demo() {
+        String s = "\nimport fake.ShouldNotMatter;\n";
+        return s;
+    }
+    int countByName(String name);
+}
+`
+
+	host := newMockHost("/workspace/demo", true, files)
+	host.openDocs = []pluginapi.WorkspaceDocumentInfo{
+		{ID: "d1", Path: "module-a/src/main/java/com/example/mapper/UserMapper.java", LanguageID: "java", Version: 1},
+		{ID: "d2", Path: "module-a/src/main/resources/mapper/UserMapper.xml", LanguageID: "xml", Version: 1},
+	}
+
+	ctrl := newMybatisXController(pluginapi.NewClient(host))
+	if err := ctrl.activate(); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	defer ctrl.deactivate()
+
+	// 1. OGNL XML entities (&gt;=, &lt;=, &apos;, &quot;) must produce ZERO diagnostics.
+	if diags := host.diagnostics["module-a/src/main/resources/mapper/UserMapper.xml"]; len(diags) != 0 {
+		t.Fatalf("expected 0 diagnostics for XML-escaped OGNL entities, got %+v", diags)
+	}
+
+	// 2. Nested <result property="query.keyword"/> jumps directly to UserQuery.java (owner of keyword).
+	xmlText := files["module-a/src/main/resources/mapper/UserMapper.xml"]
+	defReq, _ := json.Marshal(pluginapi.DefinitionProviderRequest{
+		Path: "module-a/src/main/resources/mapper/UserMapper.xml", LanguageID: "xml",
+		Line: 4, Column: 42, Text: xmlText,
+	})
+	defOut, _ := host.defCB(defReq)
+	var defResp pluginapi.DefinitionProviderResponse
+	_ = json.Unmarshal(defOut, &defResp)
+	if !defResp.Handled || len(defResp.Locations) != 1 || !strings.HasSuffix(defResp.Locations[0].Path, "UserQuery.java") {
+		t.Fatalf("expected nested resultMap property query.keyword to jump to UserQuery.java, got %+v", defResp)
+	}
+
+	// 3. Completion for <result property="..."/> in SECOND <resultMap> uses UserQuery fields (not User fields).
+	compSecondRM := `<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="com.example.mapper.UserMapper">
+    <resultMap id="UserMap" type="user">
+        <id column="id" property="id"/>
+    </resultMap>
+    <resultMap id="QueryMap" type="com.example.entity.UserQuery">
+        <result column="kw" property=""/>
+    </resultMap>
+</mapper>
+`
+	compReq, _ := json.Marshal(pluginapi.CompletionProviderRequest{
+		Path: "module-a/src/main/resources/mapper/UserMapper.xml", LanguageID: "xml",
+		Line: 6, Column: len(`        <result column="kw" property="`), Text: compSecondRM,
+	})
+	compOut, _ := host.compCB(compReq)
+	var compResp pluginapi.CompletionProviderResponse
+	_ = json.Unmarshal(compOut, &compResp)
+	if !hasCompletionLabel(compResp.Items, "keyword") || hasCompletionLabel(compResp.Items, "userName") {
+		t.Fatalf("expected second resultMap property completion to offer UserQuery fields only, got %+v", compResp.Items)
+	}
+
+	// 4. Placeholder attribute completion with non-ASCII prefix computes exact UTF-16 ReplaceRange.
+	utf16XML := "<mapper namespace=\"com.example.mapper.UserMapper\">\n<select id=\"findByQuery\">\n  -- 中文注释 #{q.keyword, jdbcType=VAR\n"
+	utf16Req, _ := json.Marshal(pluginapi.CompletionProviderRequest{
+		Path: "module-a/src/main/resources/mapper/UserMapper.xml", LanguageID: "xml",
+		Line: 2, Column: len([]rune("  -- 中文注释 #{q.keyword, jdbcType=VAR")), Text: utf16XML,
+	})
+	utf16Out, _ := host.compCB(utf16Req)
+	var utf16Resp pluginapi.CompletionProviderResponse
+	_ = json.Unmarshal(utf16Out, &utf16Resp)
+	if len(utf16Resp.Items) == 0 || utf16Resp.Items[0].Label != "VARCHAR" {
+		t.Fatalf("expected VARCHAR completion, got %+v", utf16Resp.Items)
+	}
+	wantCol := len([]rune("  -- 中文注释 #{q.keyword, jdbcType="))
+	if utf16Resp.Items[0].ReplaceRange.Start.Column != wantCol {
+		t.Fatalf("UTF-16 placeholder attr replace start col = %d, want %d", utf16Resp.Items[0].ReplaceRange.Start.Column, wantCol)
+	}
+
+	// 5. renameFromXML uses live req.Text and avoids duplicating active normPath's own st.IDRange,
+	// while updating sibling UserExtMapper.xml and UserMapper.java. Also rejects invalid NewName.
+	shiftedXML := "\n\n" + xmlText // shifted by 2 lines compared to cached store!
+	renXMLReq, _ := json.Marshal(pluginapi.RenameProviderRequest{
+		Path: "module-a/src/main/resources/mapper/UserMapper.xml", LanguageID: "xml",
+		Line: 14, Column: 20, NewName: "searchUsers", Text: shiftedXML,
+	})
+	renXMLOut, _ := host.renameCB(renXMLReq)
+	var renXMLResp pluginapi.RenameProviderResponse
+	_ = json.Unmarshal(renXMLOut, &renXMLResp)
+	if !renXMLResp.Handled || renXMLResp.Mode != pluginapi.RenameModeAugment {
+		t.Fatalf("expected handled augment rename from XML, got %+v", renXMLResp)
+	}
+	if _, dupSelf := renXMLResp.Edits["module-a/src/main/resources/mapper/UserMapper.xml"]; dupSelf {
+		t.Fatalf("renameFromXML in augment mode must not duplicate/overlap active XML st.IDRange: %+v", renXMLResp.Edits)
+	}
+	if _, ok := renXMLResp.Edits["module-a/src/main/resources/mapper/UserExtMapper.xml"]; !ok {
+		t.Fatalf("expected sibling UserExtMapper.xml edit, got %+v", renXMLResp.Edits)
+	}
+	if _, ok := renXMLResp.Edits["module-a/src/main/java/com/example/mapper/UserMapper.java"]; !ok {
+		t.Fatalf("expected UserMapper.java edit, got %+v", renXMLResp.Edits)
+	}
+
+	// Reject illegal identifier in Rename.
+	badRenReq, _ := json.Marshal(pluginapi.RenameProviderRequest{
+		Path: "module-a/src/main/java/com/example/mapper/UserMapper.java", LanguageID: "java",
+		Line: 13, Column: 18, NewName: `bad"id<script>`, Text: files["module-a/src/main/java/com/example/mapper/UserMapper.java"],
+	})
+	badRenOut, _ := host.renameCB(badRenReq)
+	var badRenResp pluginapi.RenameProviderResponse
+	_ = json.Unmarshal(badRenOut, &badRenResp)
+	if badRenResp.Handled {
+		t.Fatalf("expected invalid rename identifier to be rejected, got %+v", badRenResp)
+	}
+
+	// 6. Add @Param is NOT offered on PlainInterface or default/static methods; and findImportInsertLine stops before interface.
+	plainCA, _ := json.Marshal(pluginapi.CodeActionProviderRequest{
+		Path: "module-a/src/main/java/com/example/service/PlainInterface.java", LanguageID: "java",
+		Range: pluginapi.EditorRange{Start: pluginapi.EditorPosition{Line: 3, Column: 20}, End: pluginapi.EditorPosition{Line: 3, Column: 20}},
+		Text:  files["module-a/src/main/java/com/example/service/PlainInterface.java"],
+	})
+	plainOut, _ := host.codeActCB(plainCA)
+	var plainResp pluginapi.CodeActionProviderResponse
+	_ = json.Unmarshal(plainOut, &plainResp)
+	if len(plainResp.Actions) != 0 {
+		t.Fatalf("non-mapper interface must not receive MybatisX code actions, got %+v", plainResp.Actions)
+	}
+
+	impBodyCA, _ := json.Marshal(pluginapi.CodeActionProviderRequest{
+		Path: "module-a/src/main/java/com/example/mapper/ImportBodyMapper.java", LanguageID: "java",
+		Range: pluginapi.EditorRange{Start: pluginapi.EditorPosition{Line: 10, Column: 25}, End: pluginapi.EditorPosition{Line: 10, Column: 25}},
+		Text:  files["module-a/src/main/java/com/example/mapper/ImportBodyMapper.java"],
+	})
+	impBodyOut, _ := host.codeActCB(impBodyCA)
+	var impBodyResp pluginapi.CodeActionProviderResponse
+	_ = json.Unmarshal(impBodyOut, &impBodyResp)
+	var paramAct *pluginapi.CodeAction
+	for i := range impBodyResp.Actions {
+		if impBodyResp.Actions[i].ID == codeaction.ActionIDAddParam {
+			paramAct = &impBodyResp.Actions[i]
+		}
+	}
+	if paramAct == nil || paramAct.Edit == nil {
+		t.Fatalf("expected Add @Param action, got %+v", impBodyResp.Actions)
+	}
+	impEdits := paramAct.Edit.Edits["module-a/src/main/java/com/example/mapper/ImportBodyMapper.java"]
+	if len(impEdits) < 2 || impEdits[0].StartLine != 3 {
+		t.Fatalf("import must be inserted at line 3 (before @Mapper), not inside method body: %+v", impEdits)
+	}
+
+	// 7. Closing an unsaved dirty XML buffer reverts index from disk and restores Java missing-statement diagnostic.
+	dirtyXML := strings.Replace(xmlText, "</mapper>", `    <select id="selectMissingXml" resultType="user">SELECT 1</select>`+"\n</mapper>", 1)
+	chgEv, _ := json.Marshal(pluginapi.WorkspaceEvent{
+		Event: pluginapi.WorkspaceEventDocumentChanged,
+		Document: &pluginapi.WorkspaceEventDocument{
+			ID: "d2", Path: "module-a/src/main/resources/mapper/UserMapper.xml",
+			LanguageID: "xml", Version: 2, Text: dirtyXML,
+		},
+	})
+	_, _ = host.wsEventCB(chgEv)
+	if len(host.diagnostics["module-a/src/main/java/com/example/mapper/UserMapper.java"]) != 0 {
+		t.Fatalf("expected 0 diagnostics while unsaved XML adds selectMissingXml")
+	}
+	closeEv, _ := json.Marshal(pluginapi.WorkspaceEvent{
+		Event: pluginapi.WorkspaceEventDocumentClosed,
+		Document: &pluginapi.WorkspaceEventDocument{
+			ID: "d2", Path: "module-a/src/main/resources/mapper/UserMapper.xml",
+		},
+	})
+	_, _ = host.wsEventCB(closeEv)
+	if got := host.diagnostics["module-a/src/main/java/com/example/mapper/UserMapper.java"]; len(got) != 1 || got[0].Code != diagnostics.CodeMissingStatement {
+		t.Fatalf("expected missing_statement diagnostic to return after closing unsaved XML, got %+v", got)
+	}
+
+	// 8. Settings change (bird -> classic) refreshes open gutter markers on active_changed.
+	beforeSVG := host.gutters["module-a/src/main/java/com/example/mapper/UserMapper.java"][0].IconSVG
+	host.settings["icon_style"] = "classic"
+	actEv, _ := json.Marshal(pluginapi.WorkspaceEvent{
+		Event: pluginapi.WorkspaceEventActiveChanged,
+		Document: &pluginapi.WorkspaceEventDocument{
+			ID: "d1", Path: "module-a/src/main/java/com/example/mapper/UserMapper.java",
+		},
+	})
+	_, _ = host.wsEventCB(actEv)
+	afterSVG := host.gutters["module-a/src/main/java/com/example/mapper/UserMapper.java"][0].IconSVG
+	if afterSVG == beforeSVG {
+		t.Fatalf("expected gutter icon SVG to refresh after icon_style changed to classic")
+	}
+}

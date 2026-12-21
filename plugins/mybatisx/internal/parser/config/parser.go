@@ -13,47 +13,58 @@ import (
 )
 
 // ParseMyBatisConfigXML parses a mybatis-config.xml file and extracts <typeAlias>,
-// <package>, and mapUnderscoreToCamelCase settings.
+// <typeAliases>/<package>, and mapUnderscoreToCamelCase settings.
 func ParseMyBatisConfigXML(text string) (model.ProjectConfig, bool) {
 	cfg := model.NewProjectConfig()
 	dec := xml.NewDecoder(strings.NewReader(text))
 	dec.Strict = false
 	isConfig := false
+	var stack []string
 	for {
 		tok, err := dec.Token()
 		if err != nil {
 			break
 		}
-		se, ok := tok.(xml.StartElement)
-		if !ok {
-			continue
-		}
-		attrs := make(map[string]string, len(se.Attr))
-		for _, a := range se.Attr {
-			attrs[strings.ToLower(a.Name.Local)] = strings.TrimSpace(a.Value)
-		}
-		switch strings.ToLower(se.Name.Local) {
-		case "configuration":
-			isConfig = true
-		case "typealias":
-			if isConfig {
-				alias := strings.ToLower(attrs["alias"])
-				typ := attrs["type"]
-				if alias != "" && typ != "" {
-					cfg.ExplicitAliases[alias] = typ
+		switch t := tok.(type) {
+		case xml.StartElement:
+			name := strings.ToLower(t.Name.Local)
+			parent := ""
+			if len(stack) > 0 {
+				parent = stack[len(stack)-1]
+			}
+			stack = append(stack, name)
+			attrs := make(map[string]string, len(t.Attr))
+			for _, a := range t.Attr {
+				attrs[strings.ToLower(a.Name.Local)] = strings.TrimSpace(a.Value)
+			}
+			switch name {
+			case "configuration":
+				isConfig = true
+			case "typealias":
+				if isConfig && parent == "typealiases" {
+					alias := strings.ToLower(attrs["alias"])
+					typ := attrs["type"]
+					if alias != "" && typ != "" {
+						cfg.ExplicitAliases[alias] = typ
+					}
+				}
+			case "package":
+				// Strictly distinguish <typeAliases><package .../> from <mappers><package .../>.
+				if isConfig && parent == "typealiases" {
+					if pkg := attrs["name"]; pkg != "" {
+						cfg.TypeAliasesPackages = appendUnique(cfg.TypeAliasesPackages, pkg)
+					}
+				}
+			case "setting":
+				if isConfig && strings.EqualFold(attrs["name"], "mapUnderscoreToCamelCase") {
+					if strings.EqualFold(attrs["value"], "true") {
+						cfg.MapUnderscoreToCamelCase = true
+					}
 				}
 			}
-		case "package":
-			if isConfig {
-				if pkg := attrs["name"]; pkg != "" {
-					cfg.TypeAliasesPackages = appendUnique(cfg.TypeAliasesPackages, pkg)
-				}
-			}
-		case "setting":
-			if isConfig && strings.EqualFold(attrs["name"], "mapUnderscoreToCamelCase") {
-				if strings.EqualFold(attrs["value"], "true") {
-					cfg.MapUnderscoreToCamelCase = true
-				}
+		case xml.EndElement:
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
 			}
 		}
 	}

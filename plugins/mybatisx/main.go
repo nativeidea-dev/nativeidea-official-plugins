@@ -131,6 +131,13 @@ func (cHostCaller) InvokeHost(service, method string, payload []byte, cb plugina
 		callbacks[cbID] = cb
 		pluginMu.Unlock()
 	}
+	cleanupCallback := func() {
+		if cb != nil {
+			pluginMu.Lock()
+			delete(callbacks, cbID)
+			pluginMu.Unlock()
+		}
+	}
 
 	bufCap := uint64(initialInvokeBufCap)
 	for attempt := 0; attempt < 2; attempt++ {
@@ -170,8 +177,10 @@ func (cHostCaller) InvokeHost(service, method string, payload []byte, cb plugina
 			bufCap = needed
 			continue
 		}
+		cleanupCallback()
 		return 0, nil, fmt.Errorf("invoke_host %s.%s failed: status %d", service, method, int(st))
 	}
+	cleanupCallback()
 	return 0, nil, fmt.Errorf("invoke_host %s.%s exceeded buffer retry", service, method)
 }
 

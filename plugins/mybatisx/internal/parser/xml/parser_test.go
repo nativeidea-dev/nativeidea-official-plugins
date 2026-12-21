@@ -1,6 +1,9 @@
 package xmlparser
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestParseCompleteMapperXML(t *testing.T) {
 	src := `<?xml version="1.0" encoding="UTF-8"?>
@@ -89,5 +92,84 @@ func TestParseBrokenAndPartialXMLNeverPanics(t *testing.T) {
 	ctx := ContextAt(xm, 2, len("  SELECT * FROM t WHERE name = #{user."))
 	if ctx.Kind != CursorPlaceholderExpr || ctx.Prefix != "user." || ctx.StatementID != "find" {
 		t.Fatalf("unexpected cursor context: %+v", ctx)
+	}
+}
+
+func TestContextAtNoInfiniteLoopCDATAAndMultilineAttrs(t *testing.T) {
+	// P0: CDATA containing "< (" and unclosed CDATA must never infinite-loop or panic.
+	cases := []struct {
+		name string
+		src  string
+		line int
+		col  int
+		want CursorContextKind
+	}{
+		{
+			name: "CDATA with less-than paren",
+			src:  "<mapper namespace=\"a.B\"><select id=\"q\"><![CDATA[ SELECT * FROM t WHERE a < (b + 1) ]]></select></mapper>",
+			line: 0,
+			col:  len("<mapper namespace=\"a.B\"><select id=\"q\"><![CDATA[ SELECT * FROM t WHERE a < (b"),
+			want: CursorNone,
+		},
+		{
+			name: "Unclosed CDATA with less-than paren",
+			src:  "<mapper namespace=\"a.B\"><select id=\"q\"><![CDATA[ a < (b",
+			line: 0,
+			col:  len("<mapper namespace=\"a.B\"><select id=\"q\"><![CDATA[ a < (b"),
+			want: CursorNone,
+		},
+		{
+			name: "Invalid tag syntax with non-ident chars",
+			src:  "<mapper namespace=\"a.B\"><select id=\"q\" (???) == >",
+			line: 0,
+			col:  len("<mapper namespace=\"a.B\"><select id=\"q\" (???) == "),
+			want: CursorAttrName,
+		},
+		{
+			name: "XML comment containing fake tag",
+			src:  "<mapper namespace=\"a.B\"><!-- <if test=\"a\" --><select id=\"q\"></select></mapper>",
+			line: 0,
+			col:  len("<mapper namespace=\"a.B\"><!-- <if test=\"a"),
+			want: CursorNone,
+		},
+		{
+			name: "CDATA placeholder completion",
+			src:  "<mapper namespace=\"a.B\"><select id=\"q\"><![CDATA[ AND a < #{user. ]]></select></mapper>",
+			line: 0,
+			col:  len("<mapper namespace=\"a.B\"><select id=\"q\"><![CDATA[ AND a < #{user."),
+			want: CursorPlaceholderExpr,
+		},
+		{
+			name: "Quoted greater-than inside <if test>",
+			src:  "<mapper namespace=\"a.B\"><select id=\"q\"><if test=\"list.size() > 0 and q.\"></if></select></mapper>",
+			line: 0,
+			col:  len("<mapper namespace=\"a.B\"><select id=\"q\"><if test=\"list.size() > 0 and q."),
+			want: CursorOgnlTest,
+		},
+		{
+			name: "Multiline <if test> attribute",
+			src:  "<mapper namespace=\"a.B\">\n<select id=\"q\">\n<if test=\"a != null\n and b != null\">\n</if>\n</select>\n</mapper>",
+			line: 3,
+			col:  len(" and b"),
+			want: CursorOgnlTest,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			done := make(chan CursorContext, 1)
+			go func() {
+				xm := Parse("test.xml", tc.src)
+				done <- ContextAt(xm, tc.line, tc.col)
+			}()
+			select {
+			case got := <-done:
+				if got.Kind != tc.want {
+					t.Fatalf("ContextAt(%s) kind = %v, want %v (ctx=%+v)", tc.name, got.Kind, tc.want, got)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("ContextAt(%s) timed out (possible infinite loop)", tc.name)
+			}
+		})
 	}
 }

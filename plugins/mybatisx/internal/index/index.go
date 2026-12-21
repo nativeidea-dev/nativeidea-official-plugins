@@ -54,10 +54,13 @@ type Store struct {
 
 	projectRoot string
 	trusted     bool
+	generation  uint64
 
-	javaFiles   map[string]*model.JavaFile
-	xmlMappers  map[string]*model.XMLMapper
-	configFiles map[string]model.ProjectConfig
+	javaFiles    map[string]*model.JavaFile
+	xmlMappers   map[string]*model.XMLMapper
+	configFiles  map[string]model.ProjectConfig
+	dirtyFiles   map[string]struct{}
+	deletedFiles map[string]struct{}
 
 	// Derived maps rebuilt on mutation.
 	projectCfg     model.ProjectConfig
@@ -71,23 +74,29 @@ type Store struct {
 // NewStore creates an empty initialized Store.
 func NewStore() *Store {
 	s := &Store{
-		javaFiles:   make(map[string]*model.JavaFile),
-		xmlMappers:  make(map[string]*model.XMLMapper),
-		configFiles: make(map[string]model.ProjectConfig),
+		javaFiles:    make(map[string]*model.JavaFile),
+		xmlMappers:   make(map[string]*model.XMLMapper),
+		configFiles:  make(map[string]model.ProjectConfig),
+		dirtyFiles:   make(map[string]struct{}),
+		deletedFiles: make(map[string]struct{}),
 	}
 	s.rebuildLocked()
 	return s
 }
 
-// Reset clears the index and sets project root and trust state.
+// Reset clears the index, increments generation to invalidate in-flight cold starts,
+// and sets project root and trust state.
 func (s *Store) Reset(projectRoot string, trusted bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.generation++
 	s.projectRoot = projectRoot
 	s.trusted = trusted
 	s.javaFiles = make(map[string]*model.JavaFile)
 	s.xmlMappers = make(map[string]*model.XMLMapper)
 	s.configFiles = make(map[string]model.ProjectConfig)
+	s.dirtyFiles = make(map[string]struct{})
+	s.deletedFiles = make(map[string]struct{})
 	s.rebuildLocked()
 }
 
@@ -113,11 +122,16 @@ func (s *Store) ProjectRoot() string {
 }
 
 // ColdStart discovers and indexes Java, Kotlin, XML, and Spring/MyBatis config files
-// via nativeidea.workspace.v1 findFiles + readFile.
+// via nativeidea.workspace.v1 findFiles + readFile. It guards against concurrent Reset
+// via generation tracking and preserves live UpdateFile/RemoveFile edits made in flight.
 func (s *Store) ColdStart(client *pluginapi.Client) error {
 	if client == nil {
 		return nil
 	}
+	s.mu.RLock()
+	startGen := s.generation
+	s.mu.RUnlock()
+
 	resp, err := client.FindWorkspaceFiles(pluginapi.WorkspaceFindFilesRequest{
 		IncludeGlobs: []string{
 			"**/*.java",
@@ -161,11 +175,35 @@ func (s *Store) ColdStart(client *pluginapi.Client) error {
 	}
 
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.generation != startGen {
+		// Superseded by a newer Reset/project switch; discard stale snapshot.
+		return nil
+	}
+	// Preserve any live edits made while ColdStart was running, and respect deletions.
+	for p := range s.deletedFiles {
+		delete(javaFiles, p)
+		delete(xmlMappers, p)
+		delete(configFiles, p)
+	}
+	for p := range s.dirtyFiles {
+		delete(javaFiles, p)
+		delete(xmlMappers, p)
+		delete(configFiles, p)
+		if jf, ok := s.javaFiles[p]; ok {
+			javaFiles[p] = jf
+		}
+		if xm, ok := s.xmlMappers[p]; ok {
+			xmlMappers[p] = xm
+		}
+		if cf, ok := s.configFiles[p]; ok {
+			configFiles[p] = cf
+		}
+	}
 	s.javaFiles = javaFiles
 	s.xmlMappers = xmlMappers
 	s.configFiles = configFiles
 	s.rebuildLocked()
-	s.mu.Unlock()
 	return nil
 }
 
@@ -182,17 +220,24 @@ func (s *Store) UpdateFile(relPath, text string) {
 	delete(s.xmlMappers, norm)
 	delete(s.configFiles, norm)
 	indexIntoMaps(norm, text, s.javaFiles, s.xmlMappers, s.configFiles)
+	s.dirtyFiles[norm] = struct{}{}
+	delete(s.deletedFiles, norm)
 	s.rebuildLocked()
 }
 
 // RemoveFile removes a deleted file from the index.
 func (s *Store) RemoveFile(relPath string) {
 	norm := NormalizePath(relPath)
+	if norm == "" {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.javaFiles, norm)
 	delete(s.xmlMappers, norm)
 	delete(s.configFiles, norm)
+	delete(s.dirtyFiles, norm)
+	s.deletedFiles[norm] = struct{}{}
 	s.rebuildLocked()
 }
 
@@ -223,6 +268,9 @@ func indexIntoMaps(
 }
 
 func isRelevantFile(norm string) bool {
+	if norm == "" || isIgnoredBuildPath(norm) {
+		return false
+	}
 	lower := strings.ToLower(norm)
 	base := path.Base(lower)
 	if strings.HasSuffix(lower, ".java") || strings.HasSuffix(lower, ".kt") || strings.HasSuffix(lower, ".xml") {
@@ -234,6 +282,16 @@ func isRelevantFile(norm string) bool {
 	if strings.HasPrefix(base, "application") &&
 		(strings.HasSuffix(lower, ".yml") || strings.HasSuffix(lower, ".yaml") || strings.HasSuffix(lower, ".properties")) {
 		return true
+	}
+	return false
+}
+
+func isIgnoredBuildPath(norm string) bool {
+	for _, seg := range strings.Split(strings.ToLower(norm), "/") {
+		switch seg {
+		case "target", "build", ".git", "node_modules", ".idea":
+			return true
+		}
 	}
 	return false
 }
@@ -568,7 +626,7 @@ type AliasEntry struct {
 
 // DefaultXMLPathForMapper computes the project-relative path where a new *Mapper.xml should be created,
 // honoring multi-module prefixes (e.g. module-a/src/main/java/... -> module-a/src/main/resources/...)
-// and Spring Boot mapper-locations when configured.
+// and Spring Boot mapper-locations when configured, while enforcing safe relative paths (no '..' or leading '/').
 func (s *Store) DefaultXMLPathForMapper(mapper *model.JavaType, defaultXMLDir string) string {
 	s.mu.RLock()
 	cfg := s.projectCfg
@@ -577,24 +635,17 @@ func (s *Store) DefaultXMLPathForMapper(mapper *model.JavaType, defaultXMLDir st
 	if mapper == nil {
 		return ""
 	}
-	dir := strings.TrimSpace(defaultXMLDir)
+	const fallbackDir = "src/main/resources/mapper"
+	dir := sanitizeSafeRelDir(defaultXMLDir)
 	if dir == "" {
-		dir = "src/main/resources/mapper"
+		dir = fallbackDir
 	}
 
-	// Derive directory from configured mapper-locations (e.g. "classpath*:mapper/**/*.xml" -> "src/main/resources/mapper").
-	if len(cfg.MapperLocations) > 0 {
-		loc := cfg.MapperLocations[0]
-		loc = strings.TrimPrefix(loc, "classpath*:")
-		loc = strings.TrimPrefix(loc, "classpath:")
-		loc = strings.TrimPrefix(loc, "/")
-		if wild := strings.IndexAny(loc, "*?"); wild >= 0 {
-			loc = strings.TrimSuffix(loc[:wild], "/")
-		} else {
-			loc = path.Dir(loc)
-		}
-		if loc != "" && loc != "." {
-			dir = "src/main/resources/" + strings.TrimPrefix(loc, "/")
+	// Derive directory from configured mapper-locations (e.g. "classpath*:mapper/*Mapper.xml" -> "src/main/resources/mapper").
+	for _, rawLoc := range cfg.MapperLocations {
+		if derived := dirFromMapperLocation(rawLoc); derived != "" {
+			dir = derived
+			break
 		}
 	}
 
@@ -602,21 +653,100 @@ func (s *Store) DefaultXMLPathForMapper(mapper *model.JavaType, defaultXMLDir st
 	normFile := NormalizePath(mapper.FilePath)
 	modulePrefix := ""
 	if idx := strings.Index(normFile, "/src/main/"); idx > 0 {
-		modulePrefix = normFile[:idx]
+		if safeMod := sanitizeSafeRelDir(normFile[:idx]); safeMod != "" {
+			modulePrefix = safeMod
+		}
 	}
 
-	fileName := mapper.Name + ".xml"
+	baseName := strings.TrimSpace(mapper.Name)
+	if baseName == "" || strings.ContainsAny(baseName, `/\:*?"<>|`) || strings.Contains(baseName, "..") {
+		return ""
+	}
+	fileName := baseName + ".xml"
 	if modulePrefix != "" && !strings.HasPrefix(dir, modulePrefix+"/") {
 		return path.Join(modulePrefix, dir, fileName)
 	}
 	return path.Join(dir, fileName)
 }
 
-// NormalizePath converts OS separators to forward slashes and cleans leading "./".
+func dirFromMapperLocation(raw string) string {
+	loc := strings.ReplaceAll(strings.TrimSpace(raw), `\`, "/")
+	isFileScheme := false
+	switch {
+	case strings.HasPrefix(loc, "classpath*:"):
+		loc = strings.TrimPrefix(loc, "classpath*:")
+	case strings.HasPrefix(loc, "classpath:"):
+		loc = strings.TrimPrefix(loc, "classpath:")
+	case strings.HasPrefix(loc, "file:"):
+		isFileScheme = true
+		loc = strings.TrimPrefix(loc, "file:")
+	}
+	if isFileScheme {
+		// Reject absolute filesystem paths like file:/etc/... or file:///C:/...
+		if strings.HasPrefix(loc, "/") || hasDrivePrefix(loc) {
+			return ""
+		}
+	} else {
+		loc = strings.TrimPrefix(loc, "/")
+	}
+	if wild := strings.IndexAny(loc, "*?"); wild >= 0 {
+		prefix := loc[:wild]
+		if strings.HasSuffix(prefix, "/") {
+			loc = strings.TrimSuffix(prefix, "/")
+		} else {
+			// Take parent directory so "mapper/User*Mapper.xml" yields "mapper", not "mapper/User".
+			loc = path.Dir(prefix)
+		}
+	} else {
+		loc = path.Dir(loc)
+	}
+	if loc == "." || loc == "/" {
+		loc = ""
+	}
+	safe := sanitizeSafeRelDir(loc)
+	if safe == "" {
+		return ""
+	}
+	if isFileScheme {
+		return safe
+	}
+	return path.Join("src/main/resources", safe)
+}
+
+func sanitizeSafeRelDir(raw string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), `\`, "/")
+	if s == "" || strings.HasPrefix(s, "/") || hasDrivePrefix(s) || strings.ContainsRune(s, '\x00') {
+		return ""
+	}
+	for _, seg := range strings.Split(s, "/") {
+		if seg == ".." {
+			return ""
+		}
+	}
+	cleaned := path.Clean(s)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "../") {
+		return ""
+	}
+	return cleaned
+}
+
+func hasDrivePrefix(s string) bool {
+	return len(s) >= 2 && s[1] == ':'
+}
+
+// NormalizePath converts both Windows and POSIX path separators to forward slashes and cleans leading "./".
 func NormalizePath(p string) string {
-	p = filepath.ToSlash(strings.TrimSpace(p))
+	p = strings.ReplaceAll(strings.TrimSpace(p), `\`, "/")
+	p = filepath.ToSlash(p)
 	p = strings.TrimPrefix(p, "./")
-	return p
+	if p == "" || p == "." {
+		return ""
+	}
+	cleaned := path.Clean(p)
+	if cleaned == "." {
+		return ""
+	}
+	return cleaned
 }
 
 func matchesPackagePattern(pkg, pattern string) bool {

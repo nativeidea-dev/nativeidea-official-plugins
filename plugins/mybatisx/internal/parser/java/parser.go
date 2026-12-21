@@ -248,9 +248,13 @@ func parseJavaMethod(node *gotreesitter.Node, lang *gotreesitter.Language, src [
 
 	if mods := findChildOfType(node, lang, "modifiers"); mods != nil {
 		m.Annotations = parseJavaAnnotations(mods, lang, src, li)
-		rawMods := mods.Text(src)
-		for _, tok := range strings.Fields(rawMods) {
-			switch tok {
+		for i := 0; i < mods.ChildCount(); i++ {
+			ch := mods.Child(i)
+			ct := ch.Type(lang)
+			if ct == "marker_annotation" || ct == "annotation" {
+				continue
+			}
+			switch strings.TrimSpace(ch.Text(src)) {
 			case "default":
 				m.IsDefault = true
 			case "static":
@@ -332,7 +336,7 @@ func parseJavaParams(fp *gotreesitter.Node, lang *gotreesitter.Language, src []b
 			Name:        strings.TrimSpace(nameNode.Text(src)),
 			TypeName:    typeText,
 			TypeSimple:  simpleTypeName(typeText),
-			TypeFQN:     ResolveTypeFQN(simpleTypeName(typeText), jf.Imports, jf.Package),
+			TypeFQN:     ResolveTypeFQN(typeText, jf.Imports, jf.Package),
 			NameRange:   nodeRange(nameNode, li),
 			ParamRange:  nodeRange(ch, li),
 			StartOffset: int(ch.StartByte()),
@@ -364,7 +368,7 @@ func parseJavaField(node *gotreesitter.Node, lang *gotreesitter.Language, src []
 		typeText = strings.TrimSpace(tn.Text(src))
 	}
 	simple := simpleTypeName(typeText)
-	fqn := ResolveTypeFQN(simple, jf.Imports, jf.Package)
+	fqn := ResolveTypeFQN(typeText, jf.Imports, jf.Package)
 
 	var fields []model.JavaField
 	var injections []model.InjectionPoint
@@ -568,10 +572,17 @@ func parseKotlinType(node *gotreesitter.Node, jf *model.JavaFile, enclosingFQN s
 	if node.Type(lang) == "object_declaration" {
 		kind = "object"
 	} else {
-		// Check whether "interface" keyword precedes the name.
-		headerText := textBeforeNode(node, nameNode, src)
-		for _, tok := range strings.Fields(headerText) {
-			if tok == "interface" {
+		// Check direct non-modifier AST children before nameNode for the "interface" keyword.
+		for i := 0; i < node.ChildCount(); i++ {
+			ch := node.Child(i)
+			if ch == nameNode {
+				break
+			}
+			ct := ch.Type(lang)
+			if ct == "modifiers" || ct == "annotation" {
+				continue
+			}
+			if strings.TrimSpace(ch.Text(src)) == "interface" {
 				kind = "interface"
 				break
 			}
@@ -694,7 +705,7 @@ func parseKotlinClassParam(node *gotreesitter.Node, lang *gotreesitter.Language,
 		Name:       strings.TrimSpace(nameNode.Text(src)),
 		TypeName:   typeText,
 		TypeSimple: simple,
-		TypeFQN:    ResolveTypeFQN(simple, jf.Imports, jf.Package),
+		TypeFQN:    ResolveTypeFQN(typeText, jf.Imports, jf.Package),
 		Exist:      true,
 		NameRange:  nodeRange(nameNode, li),
 	}
@@ -734,7 +745,7 @@ func parseKotlinProperty(node *gotreesitter.Node, lang *gotreesitter.Language, s
 		typeText = strings.TrimSuffix(strings.TrimSpace(typeNode.Text(src)), "?")
 	}
 	simple := simpleTypeName(typeText)
-	fqn := ResolveTypeFQN(simple, jf.Imports, jf.Package)
+	fqn := ResolveTypeFQN(typeText, jf.Imports, jf.Package)
 	nr := nodeRange(nameNode, li)
 
 	f := model.JavaField{
@@ -783,8 +794,14 @@ func parseKotlinFunction(node *gotreesitter.Node, lang *gotreesitter.Language, s
 	}
 	if mods := findChildOfType(node, lang, "modifiers"); mods != nil {
 		m.Annotations = parseKotlinAnnotations(mods, lang, src, li)
-		if strings.Contains(mods.Text(src), "private") {
-			m.IsPrivate = true
+		for i := 0; i < mods.ChildCount(); i++ {
+			ch := mods.Child(i)
+			if ch.Type(lang) == "annotation" {
+				continue
+			}
+			if strings.TrimSpace(ch.Text(src)) == "private" {
+				m.IsPrivate = true
+			}
 		}
 		classifyMethodAnnotations(&m)
 	}
@@ -820,7 +837,7 @@ func parseKotlinFunction(node *gotreesitter.Node, lang *gotreesitter.Language, s
 				Name:        strings.TrimSpace(pn.Text(src)),
 				TypeName:    typeText,
 				TypeSimple:  simpleTypeName(typeText),
-				TypeFQN:     ResolveTypeFQN(simpleTypeName(typeText), jf.Imports, jf.Package),
+				TypeFQN:     ResolveTypeFQN(typeText, jf.Imports, jf.Package),
 				NameRange:   nodeRange(pn, li),
 				ParamRange:  nodeRange(ch, li),
 				StartOffset: int(ch.StartByte()),
@@ -1149,15 +1166,6 @@ func nodeRange(n *gotreesitter.Node, li *model.LineIndex) model.Range {
 		return model.Range{}
 	}
 	return li.RangeFromOffsets(int(n.StartByte()), int(n.EndByte()))
-}
-
-func textBeforeNode(parent, child *gotreesitter.Node, src []byte) string {
-	start := int(parent.StartByte())
-	end := int(child.StartByte())
-	if start < 0 || end < start || end > len(src) {
-		return ""
-	}
-	return string(src[start:end])
 }
 
 func firstNonEmpty(values ...string) string {

@@ -55,10 +55,14 @@ mybatis.configuration.map-underscore-to-camel-case=true
     <typeAlias alias="orderVo" type="com.example.vo.OrderVO"/>
     <package name="com.example.po"/>
   </typeAliases>
+  <mappers>
+    <package name="com.example.mapper"/>
+  </mappers>
 </configuration>
 `
 	mcfg, ok := ParseMyBatisConfigXML(xmlCfg)
-	if !ok || mcfg.ExplicitAliases["ordervo"] != "com.example.vo.OrderVO" || len(mcfg.TypeAliasesPackages) != 1 {
-		t.Fatalf("mybatis-config.xml unexpected: ok=%v cfg=%+v", ok, mcfg)
+	if !ok || mcfg.ExplicitAliases["ordervo"] != "com.example.vo.OrderVO" ||
+		len(mcfg.TypeAliasesPackages) != 1 || mcfg.TypeAliasesPackages[0] != "com.example.po" {
+		t.Fatalf("mybatis-config.xml unexpected (must ignore <mappers><package>): ok=%v cfg=%+v", ok, mcfg)
 	}
 }

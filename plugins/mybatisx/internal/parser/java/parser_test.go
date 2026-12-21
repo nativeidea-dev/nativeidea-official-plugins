@@ -164,3 +164,62 @@ data class User(val id: Long, val email: String)
 		t.Fatalf("kotlin data class fields unexpected: %+v", ef.Types)
 	}
 }
+
+func TestQualifiedTypesAndAnnotationModifierSafety(t *testing.T) {
+	javaSrc := `package com.example.mapper;
+
+import org.apache.ibatis.annotations.Mapper;
+
+@Mapper
+public interface QualifiedMapper {
+    @CustomNote("default static private")
+    com.other.dto.ResultDto findExternal(com.other.dto.ExternalQuery query);
+}
+
+class Holder {
+    private com.other.dto.Address addr;
+}
+`
+	jf := Parse("src/main/java/com/example/mapper/QualifiedMapper.java", javaSrc)
+	if len(jf.Types) != 2 {
+		t.Fatalf("expected 2 types, got %d", len(jf.Types))
+	}
+	qm := jf.Types[0]
+	if len(qm.Methods) != 1 {
+		t.Fatalf("expected 1 method, got %d", len(qm.Methods))
+	}
+	m := qm.Methods[0]
+	if m.IsDefault || m.IsStatic || m.IsPrivate || !m.RequiresXMLStatement() {
+		t.Fatalf("annotation text must not trigger modifier flags: %+v", m)
+	}
+	if len(m.Params) != 1 || m.Params[0].TypeFQN != "com.other.dto.ExternalQuery" {
+		t.Fatalf("expected preserved FQN com.other.dto.ExternalQuery, got %+v", m.Params)
+	}
+	holder := jf.Types[1]
+	if len(holder.Fields) != 1 || holder.Fields[0].TypeFQN != "com.other.dto.Address" {
+		t.Fatalf("expected preserved field FQN com.other.dto.Address, got %+v", holder.Fields)
+	}
+
+	ktSrc := `package com.example.service
+
+@Deprecated("interface marker")
+class RegularService(val ext: com.other.dto.ExternalQuery) {
+    @Custom("private")
+    fun query(arg: com.other.dto.Address): Unit = Unit
+}
+`
+	kf := Parse("src/main/kotlin/com/example/service/RegularService.kt", ktSrc)
+	if len(kf.Types) != 1 {
+		t.Fatalf("expected 1 kotlin class, got %d", len(kf.Types))
+	}
+	kt := kf.Types[0]
+	if kt.Kind != "class" {
+		t.Fatalf("annotation containing 'interface' must not turn class into interface, got %q", kt.Kind)
+	}
+	if len(kt.Fields) != 1 || kt.Fields[0].TypeFQN != "com.other.dto.ExternalQuery" {
+		t.Fatalf("kotlin class param FQN not preserved: %+v", kt.Fields)
+	}
+	if len(kt.Methods) != 1 || kt.Methods[0].IsPrivate || kt.Methods[0].Params[0].TypeFQN != "com.other.dto.Address" {
+		t.Fatalf("kotlin method modifier or param FQN wrong: %+v", kt.Methods)
+	}
+}

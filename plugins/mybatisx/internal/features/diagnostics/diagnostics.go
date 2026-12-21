@@ -1,6 +1,7 @@
 package diagnostics
 
 import (
+	"html"
 	"strings"
 
 	"github.com/nativeidea-dev/nativeidea-plugin-sdk/pkg/pluginapi"
@@ -240,9 +241,10 @@ func hasReference(store *index.Store, local map[string]bool, ref string, isResul
 }
 
 // validateOGNLTest checks common MyBatis OGNL bugs: empty test, === / !==, single '=' assignment,
-// and unbalanced quotes or parentheses.
+// and unbalanced quotes or parentheses. XML entities (&lt;, &gt;, &quot;, &apos;, &amp;) are
+// decoded first so valid XML expressions such as "age &gt;= 18" are not falsely flagged.
 func validateOGNLTest(ognl model.XMLOgnlTest, msg i18n.Messages) []pluginapi.EditorDiagnostic {
-	expr := strings.TrimSpace(ognl.Expr)
+	expr := strings.TrimSpace(html.UnescapeString(ognl.Expr))
 	if expr == "" {
 		return []pluginapi.EditorDiagnostic{{
 			Range:    ognl.ExprRange.ToEditorRange(),
