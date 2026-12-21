@@ -176,3 +176,170 @@ func (m Messages) NotifyReindexed(mappers, xmls int) string {
 	}
 	return fmt.Sprintf("MybatisX reindexed %d mappers and %d XML files", mappers, xmls)
 }
+
+// --- Phase 2: SmartJPA ---
+
+func (m Messages) ActionSmartJPAGenerateXML(methodName string) string {
+	if m.zh {
+		return fmt.Sprintf("MybatisX SmartJPA：生成方法签名与 XML SQL (%s)", methodName)
+	}
+	return fmt.Sprintf("MybatisX SmartJPA: Generate signature & XML SQL for %s", methodName)
+}
+
+func (m Messages) ActionSmartJPAGenerateAnnotation(anno, methodName string) string {
+	if m.zh {
+		return fmt.Sprintf("MybatisX SmartJPA：生成 @%s 注解 SQL (%s)", anno, methodName)
+	}
+	return fmt.Sprintf("MybatisX SmartJPA: Generate @%s annotation SQL for %s", anno, methodName)
+}
+
+func (m Messages) NotifySmartJPANoTarget() string {
+	if m.zh {
+		return "当前光标处未识别到有效的 SmartJPA Mapper 方法名"
+	}
+	return "No valid SmartJPA Mapper method name detected at cursor"
+}
+
+// --- Phase 2: SQL Log ---
+
+func (m Messages) SQLLogTitle() string {
+	if m.zh {
+		return "MybatisX SQL 日志"
+	}
+	return "MybatisX SQL Log"
+}
+
+func (m Messages) SQLLogEmpty() string {
+	if m.zh {
+		return "暂无捕获的 MyBatis SQL 日志。运行测试/应用，或点击“从剪贴板还原”/“粘贴日志”。"
+	}
+	return "No MyBatis SQL logs captured yet. Run your app/tests, or click Restore from Clipboard / Paste Log."
+}
+
+func (m Messages) SQLLogEmptyFiltered(filter string) string {
+	if m.zh {
+		return fmt.Sprintf("没有匹配关键字 %q 的 SQL 记录。", filter)
+	}
+	return fmt.Sprintf("No SQL entries match filter %q.", filter)
+}
+
+func (m Messages) SQLLogCopied() string {
+	if m.zh {
+		return "已复制可执行 SQL 到剪贴板"
+	}
+	return "Executable SQL copied to clipboard"
+}
+
+func (m Messages) SQLLogRestoredCount(n int) string {
+	if m.zh {
+		return fmt.Sprintf("已还原 %d 条可执行 SQL 并复制到剪贴板", n)
+	}
+	return fmt.Sprintf("Restored %d executable SQL statement(s) and copied to clipboard", n)
+}
+
+func (m Messages) SQLLogNoMatch() string {
+	if m.zh {
+		return "未在输入文本中检测到 MyBatis Preparing:/Parameters: 日志"
+	}
+	return "No MyBatis Preparing:/Parameters: log pairs found in input text"
+}
+
+func (m Messages) SQLLogDialogTitle() string {
+	if m.zh {
+		return "粘贴 MyBatis 日志还原 SQL"
+	}
+	return "Restore Executable SQL from MyBatis Log"
+}
+
+func (m Messages) SQLLogFilterDialogTitle() string {
+	if m.zh {
+		return "过滤 MyBatis SQL 日志"
+	}
+	return "Filter MyBatis SQL Log"
+}
+
+func (m Messages) SQLLogBtnFilter() string {
+	if m.zh {
+		return "过滤"
+	}
+	return "Filter"
+}
+
+func (m Messages) SQLLogBtnClearFilter() string {
+	if m.zh {
+		return "清除过滤"
+	}
+	return "Clear Filter"
+}
+
+func (m Messages) SQLLogBtnPaste() string {
+	if m.zh {
+		return "粘贴日志"
+	}
+	return "Paste Log"
+}
+
+func (m Messages) SQLLogBtnClipboard() string {
+	if m.zh {
+		return "从剪贴板还原"
+	}
+	return "From Clipboard"
+}
+
+func (m Messages) SQLLogBtnCopyLatest() string {
+	if m.zh {
+		return "复制最新 SQL"
+	}
+	return "Copy Latest"
+}
+
+func (m Messages) SQLLogBtnClear() string {
+	if m.zh {
+		return "清空"
+	}
+	return "Clear"
+}
+
+// --- Phase 2: Offline Code Generator ---
+
+func (m Messages) GenDialogDDLTitle() string {
+	if m.zh {
+		return "MybatisX：从 DDL SQL 生成代码"
+	}
+	return "MybatisX: Generate Code from DDL SQL"
+}
+
+func (m Messages) GenDialogEntityTitle(entityName string) string {
+	if m.zh {
+		return fmt.Sprintf("MybatisX：从实体 %s 生成代码", entityName)
+	}
+	return fmt.Sprintf("MybatisX: Generate Code from Entity %s", entityName)
+}
+
+func (m Messages) GenNoEntityAtCursor() string {
+	if m.zh {
+		return "当前打开的文件中未找到可用的 Java/Kotlin 实体类"
+	}
+	return "No Java/Kotlin entity class found in the active editor"
+}
+
+func (m Messages) GenSuccess(count int, table string) string {
+	if m.zh {
+		return fmt.Sprintf("已为表 %s 生成 %d 个文件", table, count)
+	}
+	return fmt.Sprintf("Generated %d file(s) for table %s", count, table)
+}
+
+func (m Messages) GenInvalidDDL(errMsg string) string {
+	if m.zh {
+		return fmt.Sprintf("DDL SQL 解析失败：%s", errMsg)
+	}
+	return fmt.Sprintf("Failed to parse DDL SQL: %s", errMsg)
+}
+
+func (m Messages) GenInvalidPath(errMsg string) string {
+	if m.zh {
+		return fmt.Sprintf("输出路径校验失败：%s", errMsg)
+	}
+	return fmt.Sprintf("Invalid output path: %s", errMsg)
+}

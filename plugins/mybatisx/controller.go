@@ -2,48 +2,73 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
 
 	"github.com/nativeidea-dev/nativeidea-plugin-sdk/pkg/pluginapi"
 
+	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/assets"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/codeaction"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/completion"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/diagnostics"
+	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/formatter"
+	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/generator"
+	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/hover"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/navigation"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/rename"
+	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/smartjpa"
+	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/sqllog"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/i18n"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/index"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/model"
+	javaparser "github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/parser/java"
 )
 
 const (
 	mybatisxPluginID      = "nativeidea.mybatisx"
 	mybatisxPluginName    = "MybatisX"
-	mybatisxPluginVersion = "0.1.0"
+	mybatisxPluginVersion = "0.2.0"
 
 	actionJumpBetweenMapperAndXML = "nativeidea.mybatisx.jumpBetweenMapperAndXml"
 	actionGenerateStatement       = "nativeidea.mybatisx.generateStatement"
+	actionSmartJPAGenerate        = "nativeidea.mybatisx.smartJpaGenerate"
+	actionOpenSQLLog              = "nativeidea.mybatisx.openSqlLog"
+	actionRestoreSQLFromClipboard = "nativeidea.mybatisx.restoreSqlFromClipboard"
+	actionRestoreSQLFromText      = "nativeidea.mybatisx.restoreSqlFromText"
+	actionGenerateFromDDL         = "nativeidea.mybatisx.generateFromDdl"
+	actionGenerateFromEntity      = "nativeidea.mybatisx.generateFromEntity"
 	actionReindex                 = "nativeidea.mybatisx.reindex"
 
-	gutterNamespace = "nativeidea.mybatisx.gutter"
+	gutterNamespace    = "nativeidea.mybatisx.gutter"
+	fileIconsNamespace = "nativeidea.mybatisx.fileicons"
 )
+
+type iconOverrideState struct {
+	initialized bool
+	enabled     bool
+	style       string
+	pathIcons   map[string]string
+}
 
 type mybatisxController struct {
 	client *pluginapi.Client
 	store  *index.Store
+	sqlLog *sqllog.Manager
 
-	mu        sync.RWMutex
-	settings  model.Settings
-	openFiles map[string]bool
-	active    bool
+	mu            sync.RWMutex
+	settings      model.Settings
+	openFiles     map[string]bool
+	lastIconState iconOverrideState
+	active        bool
 }
 
 func newMybatisXController(client *pluginapi.Client) *mybatisxController {
 	return &mybatisxController{
 		client:    client,
 		store:     index.NewStore(),
+		sqlLog:    sqllog.NewManager(),
 		settings:  model.DefaultSettings(),
 		openFiles: make(map[string]bool),
 	}
@@ -56,7 +81,7 @@ func (c *mybatisxController) activate() error {
 		return err
 	}
 
-	// Register workbench actions.
+	// Register workbench actions (Phase 1 + Phase 2).
 	if _, err := c.client.RegisterAction(pluginapi.RegisterActionRequest{
 		ID:              actionJumpBetweenMapperAndXML,
 		Title:           "Jump Between Mapper and XML",
@@ -83,6 +108,71 @@ func (c *mybatisxController) activate() error {
 	}
 
 	if _, err := c.client.RegisterAction(pluginapi.RegisterActionRequest{
+		ID:              actionSmartJPAGenerate,
+		Title:           "MybatisX: SmartJPA Generate Method & SQL",
+		Menu:            "Code",
+		Keywords:        []string{"mybatis", "mybatisx", "smartjpa", "jpa", "sql", "generate"},
+		Description:     "Generate Java/Kotlin Mapper method signature and XML or annotation SQL from a SmartJPA method name",
+		RequiresProject: true,
+		EditorOnly:      true,
+	}, c.handleSmartJPAGenerateAction); err != nil {
+		return err
+	}
+
+	if _, err := c.client.RegisterAction(pluginapi.RegisterActionRequest{
+		ID:          actionOpenSQLLog,
+		Title:       "MybatisX: Open SQL Log",
+		Menu:        "Tools",
+		Keywords:    []string{"mybatis", "mybatisx", "sql", "log"},
+		Description: "Open the MybatisX SQL Log tool window for real-time executable SQL restoration",
+	}, c.handleOpenSQLLogAction); err != nil {
+		return err
+	}
+
+	if _, err := c.client.RegisterAction(pluginapi.RegisterActionRequest{
+		ID:          actionRestoreSQLFromClipboard,
+		Title:       "MybatisX: Restore SQL from Clipboard",
+		Menu:        "Tools",
+		Keywords:    []string{"mybatis", "mybatisx", "sql", "log", "clipboard"},
+		Description: "Parse MyBatis Preparing/Parameters logs from the clipboard into executable SQL",
+	}, c.handleRestoreSQLFromClipboardAction); err != nil {
+		return err
+	}
+
+	if _, err := c.client.RegisterAction(pluginapi.RegisterActionRequest{
+		ID:          actionRestoreSQLFromText,
+		Title:       "MybatisX: Restore SQL from Log Text...",
+		Menu:        "Tools",
+		Keywords:    []string{"mybatis", "mybatisx", "sql", "log", "paste"},
+		Description: "Paste MyBatis Preparing/Parameters log lines to restore executable SQL",
+	}, c.handleRestoreSQLFromTextAction); err != nil {
+		return err
+	}
+
+	if _, err := c.client.RegisterAction(pluginapi.RegisterActionRequest{
+		ID:              actionGenerateFromDDL,
+		Title:           "MybatisX: Generate Code from DDL SQL...",
+		Menu:            "Tools",
+		Keywords:        []string{"mybatis", "mybatisx", "generator", "ddl", "sql"},
+		Description:     "Generate Entity, Mapper, Mapper XML, Service, and ServiceImpl from CREATE TABLE DDL SQL",
+		RequiresProject: true,
+	}, c.handleGenerateFromDDLAction); err != nil {
+		return err
+	}
+
+	if _, err := c.client.RegisterAction(pluginapi.RegisterActionRequest{
+		ID:              actionGenerateFromEntity,
+		Title:           "MybatisX: Generate Code from Entity...",
+		Menu:            "Tools",
+		Keywords:        []string{"mybatis", "mybatisx", "generator", "entity"},
+		Description:     "Generate Mapper, Mapper XML, Service, and ServiceImpl from the current Java/Kotlin Entity class",
+		RequiresProject: true,
+		EditorOnly:      true,
+	}, c.handleGenerateFromEntityAction); err != nil {
+		return err
+	}
+
+	if _, err := c.client.RegisterAction(pluginapi.RegisterActionRequest{
 		ID:              actionReindex,
 		Title:           "MybatisX: Reindex Mappers",
 		Menu:            "Tools",
@@ -93,7 +183,22 @@ func (c *mybatisxController) activate() error {
 		return err
 	}
 
-	// Register Phase 1 language providers.
+	// Register MybatisX SQL Log Tool Window & Run Output subscriber.
+	settings := c.currentSettings()
+	if _, err := c.client.RegisterToolWindow(pluginapi.RegisterToolWindowRequest{
+		ID:    sqllog.ToolWindowID,
+		Title: "MybatisX SQL Log",
+		Slot:  pluginapi.SlotBottomLeft,
+		Root:  c.sqlLog.BuildToolWindowRoot(settings.Locale),
+	}, c.handleSQLLogViewEvent); err != nil {
+		return err
+	}
+
+	if _, err := c.client.SubscribeRunOutput(pluginapi.RunOutputSubscribeRequest{}, c.handleRunOutput); err != nil {
+		return err
+	}
+
+	// Register language providers (Phase 1 + Phase 2).
 	if _, err := c.client.RegisterDefinitionProvider(pluginapi.RegisterDefinitionProviderRequest{
 		ID:        "nativeidea.mybatisx.definition",
 		Languages: []string{"java", "kotlin", "xml"},
@@ -104,7 +209,7 @@ func (c *mybatisxController) activate() error {
 
 	if _, err := c.client.RegisterCompletionProvider(pluginapi.RegisterCompletionProviderRequest{
 		ID:                "nativeidea.mybatisx.completion",
-		Languages:         []string{"xml"},
+		Languages:         []string{"xml", "java", "kotlin"},
 		TriggerCharacters: []string{"#", "$", ".", "\"", "<", ","},
 	}, c.handleCompletion); err != nil {
 		return err
@@ -122,6 +227,22 @@ func (c *mybatisxController) activate() error {
 		ID:        "nativeidea.mybatisx.rename",
 		Languages: []string{"java", "kotlin", "xml"},
 	}, c.handleRename); err != nil {
+		return err
+	}
+
+	if _, err := c.client.RegisterHoverProvider(pluginapi.RegisterHoverProviderRequest{
+		ID:        "nativeidea.mybatisx.hover",
+		Languages: []string{"xml", "java", "kotlin"},
+		Priority:  10,
+	}, c.handleHover); err != nil {
+		return err
+	}
+
+	if _, err := c.client.RegisterFormattingProvider(pluginapi.RegisterFormattingProviderRequest{
+		ID:        "nativeidea.mybatisx.formatter",
+		Languages: []string{"xml", "java", "kotlin"},
+		Priority:  10,
+	}, c.handleFormatting); err != nil {
 		return err
 	}
 
@@ -157,6 +278,7 @@ func (c *mybatisxController) activate() error {
 		}
 		c.mu.Unlock()
 		c.refreshAllOpenFiles()
+		c.syncFileIconOverrides(true)
 	}
 
 	return nil
@@ -166,7 +288,9 @@ func (c *mybatisxController) deactivate() {
 	c.mu.Lock()
 	c.active = false
 	clear(c.openFiles)
+	c.lastIconState = iconOverrideState{}
 	c.mu.Unlock()
+	c.sqlLog.Clear()
 	c.store.Reset("", false)
 }
 
@@ -181,6 +305,36 @@ func (c *mybatisxController) loadSettings() bool {
 	if resp, err := c.client.GetSetting("icon_style"); err == nil && resp.Found {
 		if v, ok := resp.Value.(string); ok && strings.TrimSpace(v) != "" {
 			s.IconStyle = strings.TrimSpace(v)
+		}
+	}
+	if resp, err := c.client.GetSetting("enable_file_icons"); err == nil && resp.Found {
+		if v, ok := resp.Value.(bool); ok {
+			s.EnableFileIcons = v
+		}
+	}
+	if resp, err := c.client.GetSetting("sql_dialect"); err == nil && resp.Found {
+		if v, ok := resp.Value.(string); ok && strings.TrimSpace(v) != "" {
+			s.SQLDialect = strings.TrimSpace(v)
+		}
+	}
+	if resp, err := c.client.GetSetting("smartjpa_mode"); err == nil && resp.Found {
+		if v, ok := resp.Value.(string); ok && strings.TrimSpace(v) != "" {
+			s.SmartJPAMode = strings.TrimSpace(v)
+		}
+	}
+	if resp, err := c.client.GetSetting("jdk17_text_block"); err == nil && resp.Found {
+		if v, ok := resp.Value.(bool); ok {
+			s.JDK17TextBlock = v
+		}
+	}
+	if resp, err := c.client.GetSetting("enable_sql_log"); err == nil && resp.Found {
+		if v, ok := resp.Value.(bool); ok {
+			s.EnableSQLLog = v
+		}
+	}
+	if resp, err := c.client.GetSetting("enable_sql_formatter"); err == nil && resp.Found {
+		if v, ok := resp.Value.(bool); ok {
+			s.EnableSQLFormatter = v
 		}
 	}
 	if resp, err := c.client.GetSetting("select_prefixes"); err == nil && resp.Found {
@@ -227,6 +381,12 @@ func (c *mybatisxController) loadSettings() bool {
 
 func settingsEqual(a, b model.Settings) bool {
 	return a.IconStyle == b.IconStyle &&
+		a.EnableFileIcons == b.EnableFileIcons &&
+		a.SQLDialect == b.SQLDialect &&
+		a.SmartJPAMode == b.SmartJPAMode &&
+		a.JDK17TextBlock == b.JDK17TextBlock &&
+		a.EnableSQLLog == b.EnableSQLLog &&
+		a.EnableSQLFormatter == b.EnableSQLFormatter &&
 		a.DefaultXMLDir == b.DefaultXMLDir &&
 		a.EnableDiagnostics == b.EnableDiagnostics &&
 		a.Locale == b.Locale &&
@@ -234,6 +394,58 @@ func settingsEqual(a, b model.Settings) bool {
 		slices.Equal(a.InsertPrefixes, b.InsertPrefixes) &&
 		slices.Equal(a.UpdatePrefixes, b.UpdatePrefixes) &&
 		slices.Equal(a.DeletePrefixes, b.DeletePrefixes)
+}
+
+func (c *mybatisxController) syncFileIconOverrides(force bool) {
+	settings := c.currentSettings()
+	style := strings.ToLower(strings.TrimSpace(settings.IconStyle))
+	if style == "" {
+		style = "bird"
+	}
+
+	pathIcons := make(map[string]string)
+	var icons map[string]pluginapi.FileIconSVG
+	if settings.EnableFileIcons && c.store.ProjectRoot() != "" {
+		for _, m := range c.store.AllMappers() {
+			if m != nil && m.FilePath != "" {
+				pathIcons[m.FilePath] = "mapper"
+			}
+		}
+		for _, xm := range c.store.AllXMLMappers() {
+			if xm != nil && xm.FilePath != "" {
+				pathIcons[xm.FilePath] = "xml"
+			}
+		}
+		if len(pathIcons) > 0 {
+			mapperSVG, xmlSVG := assets.GutterIcons(style)
+			icons = map[string]pluginapi.FileIconSVG{
+				"mapper": {SVG: mapperSVG, SVGDark: mapperSVG},
+				"xml":    {SVG: xmlSVG, SVGDark: xmlSVG},
+			}
+		}
+	}
+
+	c.mu.Lock()
+	if !force && c.lastIconState.initialized &&
+		c.lastIconState.enabled == settings.EnableFileIcons &&
+		c.lastIconState.style == style &&
+		maps.Equal(c.lastIconState.pathIcons, pathIcons) {
+		c.mu.Unlock()
+		return
+	}
+	c.lastIconState = iconOverrideState{
+		initialized: true,
+		enabled:     settings.EnableFileIcons,
+		style:       style,
+		pathIcons:   maps.Clone(pathIcons),
+	}
+	c.mu.Unlock()
+
+	_, _ = c.client.SetFileIconOverrides(pluginapi.FileIconOverridesRequest{
+		Namespace: fileIconsNamespace,
+		Icons:     icons,
+		PathIcons: pathIcons,
+	})
 }
 
 func (c *mybatisxController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) error {
@@ -257,12 +469,14 @@ func (c *mybatisxController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) e
 			c.mu.Unlock()
 		}
 		c.refreshAllOpenFiles()
+		c.syncFileIconOverrides(true)
 
 	case pluginapi.WorkspaceEventProjectClosed:
 		c.store.Reset("", false)
 		c.mu.Lock()
 		clear(c.openFiles)
 		c.mu.Unlock()
+		c.syncFileIconOverrides(true)
 
 	case pluginapi.WorkspaceEventDocumentOpened,
 		pluginapi.WorkspaceEventDocumentChanged,
@@ -287,6 +501,7 @@ func (c *mybatisxController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) e
 		}
 		c.store.UpdateFile(norm, text)
 		c.refreshFileAndCounterparts(norm)
+		c.syncFileIconOverrides(false)
 
 	case pluginapi.WorkspaceEventActiveChanged:
 		settingsChanged := c.loadSettings()
@@ -297,11 +512,15 @@ func (c *mybatisxController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) e
 			c.mu.Unlock()
 			if settingsChanged {
 				c.refreshAllOpenFiles()
+				c.syncFileIconOverrides(false)
+				c.refreshSQLLogView()
 			} else {
 				c.refreshFile(norm)
 			}
 		} else if settingsChanged {
 			c.refreshAllOpenFiles()
+			c.syncFileIconOverrides(false)
+			c.refreshSQLLogView()
 		}
 
 	case pluginapi.WorkspaceEventDocumentClosed:
@@ -325,6 +544,7 @@ func (c *mybatisxController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) e
 				c.refreshFile(cp)
 			}
 			c.refreshCounterparts(norm)
+			c.syncFileIconOverrides(false)
 		}
 	}
 	return nil
@@ -403,12 +623,27 @@ func (c *mybatisxController) refreshFile(relPath string) {
 	})
 }
 
+func (c *mybatisxController) refreshSQLLogView() {
+	settings := c.currentSettings()
+	_ = c.client.UpdateToolWindow(pluginapi.UpdateToolWindowRequest{
+		ID:    sqllog.ToolWindowID,
+		Title: i18n.New(settings.Locale).SQLLogTitle(),
+		Root:  c.sqlLog.BuildToolWindowRoot(settings.Locale),
+	})
+}
+
+// --- Language Provider Handlers ---
+
 func (c *mybatisxController) handleDefinition(req pluginapi.DefinitionProviderRequest) (pluginapi.DefinitionProviderResponse, error) {
 	return navigation.Definition(c.store, req), nil
 }
 
 func (c *mybatisxController) handleCompletion(req pluginapi.CompletionProviderRequest) (pluginapi.CompletionProviderResponse, error) {
-	return completion.Complete(c.store, req), nil
+	norm := strings.ToLower(index.NormalizePath(req.Path))
+	if strings.HasSuffix(norm, ".xml") || req.LanguageID == "xml" {
+		return completion.Complete(c.store, req), nil
+	}
+	return smartjpa.Complete(c.store, req, c.currentSettings()), nil
 }
 
 func (c *mybatisxController) handleCodeAction(req pluginapi.CodeActionProviderRequest) (pluginapi.CodeActionProviderResponse, error) {
@@ -418,6 +653,165 @@ func (c *mybatisxController) handleCodeAction(req pluginapi.CodeActionProviderRe
 func (c *mybatisxController) handleRename(req pluginapi.RenameProviderRequest) (pluginapi.RenameProviderResponse, error) {
 	return rename.Rename(c.store, req), nil
 }
+
+func (c *mybatisxController) handleHover(req pluginapi.HoverProviderRequest) (pluginapi.HoverProviderResponse, error) {
+	return hover.Hover(c.store, req), nil
+}
+
+func (c *mybatisxController) handleFormatting(req pluginapi.FormattingProviderRequest) (pluginapi.FormattingProviderResponse, error) {
+	settings := c.currentSettings()
+	if !settings.EnableSQLFormatter {
+		return pluginapi.FormattingProviderResponse{}, nil
+	}
+	baseCfg := formatter.DefaultConfig(settings, req.TabSize, req.InsertSpaces)
+	cfg := formatter.LoadProjectConfig(c.client, baseCfg)
+	return formatter.Format(req, cfg, settings), nil
+}
+
+// --- SQL Log Run Output & Tool Window Handlers ---
+
+func (c *mybatisxController) handleRunOutput(ev pluginapi.RunOutputEvent) error {
+	if !c.currentSettings().EnableSQLLog {
+		return nil
+	}
+	if c.sqlLog.FeedOutput(ev) {
+		c.refreshSQLLogView()
+	}
+	return nil
+}
+
+func (c *mybatisxController) handleSQLLogViewEvent(ev pluginapi.ViewEvent) error {
+	settings := c.currentSettings()
+	msg := i18n.New(settings.Locale)
+	switch ev.ActionID {
+	case sqllog.ViewActionClear:
+		c.sqlLog.Clear()
+		c.refreshSQLLogView()
+	case sqllog.ViewActionClearFilter:
+		c.sqlLog.SetFilter("")
+		c.refreshSQLLogView()
+	case sqllog.ViewActionFilter:
+		_, err := c.client.ShowModalDialog(pluginapi.ShowModalDialogRequest{
+			ID:    "nativeidea.mybatisx.sqllog.filterDialog",
+			Title: msg.SQLLogFilterDialogTitle(),
+			Width: 440,
+			Fields: []pluginapi.SettingsField{
+				{Key: "keyword", Type: pluginapi.FieldString, Label: "Keyword", Default: c.sqlLog.Filter(), Placeholder: "e.g. t_user, UserMapper, SELECT"},
+			},
+			Buttons: []pluginapi.ModalDialogButton{
+				{ID: "cancel", Label: "Cancel"},
+				{ID: "apply", Label: "Apply", Primary: true},
+			},
+		}, func(res pluginapi.ModalDialogResult) error {
+			if res.Cancelled || res.ButtonID != "apply" {
+				return nil
+			}
+			kw, _ := res.Values["keyword"].(string)
+			c.sqlLog.SetFilter(kw)
+			c.refreshSQLLogView()
+			return nil
+		})
+		return err
+	case sqllog.ViewActionPaste:
+		return c.openPasteSQLLogDialog()
+	case sqllog.ViewActionFromClipboard:
+		_, err := c.restoreSQLFromClipboard()
+		return err
+	case sqllog.ViewActionCopyLatest:
+		if entry, ok := c.sqlLog.LatestVisible(); ok {
+			if err := c.client.WriteClipboard(entry.RestoredSQL); err != nil {
+				return err
+			}
+			_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
+				Title:    mybatisxPluginName,
+				Body:     msg.SQLLogCopied(),
+				Severity: pluginapi.SeveritySuccess,
+			})
+		}
+	case sqllog.ViewActionCopyEntry:
+		id := ev.Payload
+		if id == "" {
+			id = ev.ItemID
+		}
+		if entry, ok := c.sqlLog.EntryByID(id); ok {
+			if err := c.client.WriteClipboard(entry.RestoredSQL); err != nil {
+				return err
+			}
+			_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
+				Title:    mybatisxPluginName,
+				Body:     msg.SQLLogCopied(),
+				Severity: pluginapi.SeveritySuccess,
+			})
+		}
+	}
+	return nil
+}
+
+func (c *mybatisxController) openPasteSQLLogDialog() error {
+	settings := c.currentSettings()
+	msg := i18n.New(settings.Locale)
+	_, err := c.client.ShowModalDialog(pluginapi.ShowModalDialogRequest{
+		ID:    "nativeidea.mybatisx.sqllog.pasteDialog",
+		Title: msg.SQLLogDialogTitle(),
+		Width: 640,
+		Fields: []pluginapi.SettingsField{
+			{
+				Key:         "log_text",
+				Type:        pluginapi.FieldMultiline,
+				Label:       "MyBatis Log Lines",
+				Placeholder: "==>  Preparing: SELECT * FROM t_user WHERE id = ?\n==> Parameters: 1(Long)",
+			},
+		},
+		Buttons: []pluginapi.ModalDialogButton{
+			{ID: "cancel", Label: "Cancel"},
+			{ID: "restore", Label: "Restore SQL", Primary: true},
+		},
+	}, func(res pluginapi.ModalDialogResult) error {
+		if res.Cancelled || res.ButtonID != "restore" {
+			return nil
+		}
+		raw, _ := res.Values["log_text"].(string)
+		c.restoreAndNotify("paste", raw)
+		return nil
+	})
+	return err
+}
+
+func (c *mybatisxController) restoreSQLFromClipboard() (int, error) {
+	text, err := c.client.ReadClipboard()
+	if err != nil {
+		return 0, err
+	}
+	return c.restoreAndNotify("clipboard", text), nil
+}
+
+func (c *mybatisxController) restoreAndNotify(source, text string) int {
+	msg := i18n.New(c.currentSettings().Locale)
+	added := c.sqlLog.IngestText(source, text)
+	if len(added) == 0 {
+		_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
+			Title:    mybatisxPluginName,
+			Body:     msg.SQLLogNoMatch(),
+			Severity: pluginapi.SeverityWarning,
+		})
+		return 0
+	}
+	sqls := make([]string, 0, len(added))
+	for _, e := range added {
+		sqls = append(sqls, e.RestoredSQL)
+	}
+	_ = c.client.WriteClipboard(strings.Join(sqls, "\n\n"))
+	c.refreshSQLLogView()
+	_ = c.client.ShowToolWindow(sqllog.ToolWindowID, false)
+	_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
+		Title:    mybatisxPluginName,
+		Body:     msg.SQLLogRestoredCount(len(added)),
+		Severity: pluginapi.SeveritySuccess,
+	})
+	return len(added)
+}
+
+// --- Workbench Action Handlers ---
 
 func (c *mybatisxController) handleJumpAction(_ pluginapi.ActionInvokeEvent) (pluginapi.ActionInvokeResult, error) {
 	settings := c.currentSettings()
@@ -486,6 +880,230 @@ func (c *mybatisxController) handleGenerateStatementAction(_ pluginapi.ActionInv
 	return pluginapi.ActionInvokeResult{OK: true, Message: title}, nil
 }
 
+func (c *mybatisxController) handleSmartJPAGenerateAction(_ pluginapi.ActionInvokeEvent) (pluginapi.ActionInvokeResult, error) {
+	settings := c.currentSettings()
+	msg := i18n.New(settings.Locale)
+	if !c.store.Trusted() {
+		_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
+			Title:    mybatisxPluginName,
+			Body:     msg.NotifyRestrictedMode(),
+			Severity: pluginapi.SeverityWarning,
+		})
+		return pluginapi.ActionInvokeResult{OK: false, Message: msg.NotifyRestrictedMode()}, nil
+	}
+	snap, err := c.client.ActiveDocument()
+	if err != nil || !snap.HasDocument || snap.Document == nil {
+		return pluginapi.ActionInvokeResult{OK: false, Message: msg.NotifySmartJPANoTarget()}, nil
+	}
+	editReq, title := smartjpa.BuildCommand(c.store, snap.Document, settings)
+	if editReq == nil {
+		_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
+			Title:    mybatisxPluginName,
+			Body:     msg.NotifySmartJPANoTarget(),
+			Severity: pluginapi.SeverityInfo,
+		})
+		return pluginapi.ActionInvokeResult{OK: false, Message: msg.NotifySmartJPANoTarget()}, nil
+	}
+	resp, err := c.client.ApplyWorkspaceEdit(*editReq)
+	if err != nil {
+		return pluginapi.ActionInvokeResult{OK: false, Message: err.Error()}, err
+	}
+	if !resp.Applied {
+		return pluginapi.ActionInvokeResult{OK: false, Message: resp.Error}, nil
+	}
+	return pluginapi.ActionInvokeResult{OK: true, Message: title}, nil
+}
+
+func (c *mybatisxController) handleOpenSQLLogAction(_ pluginapi.ActionInvokeEvent) (pluginapi.ActionInvokeResult, error) {
+	c.refreshSQLLogView()
+	if err := c.client.ShowToolWindow(sqllog.ToolWindowID, true); err != nil {
+		return pluginapi.ActionInvokeResult{OK: false, Message: err.Error()}, err
+	}
+	return pluginapi.ActionInvokeResult{OK: true}, nil
+}
+
+func (c *mybatisxController) handleRestoreSQLFromClipboardAction(_ pluginapi.ActionInvokeEvent) (pluginapi.ActionInvokeResult, error) {
+	n, err := c.restoreSQLFromClipboard()
+	if err != nil {
+		return pluginapi.ActionInvokeResult{OK: false, Message: err.Error()}, err
+	}
+	return pluginapi.ActionInvokeResult{OK: n > 0, Message: fmt.Sprintf("restored %d SQL statement(s)", n)}, nil
+}
+
+func (c *mybatisxController) handleRestoreSQLFromTextAction(_ pluginapi.ActionInvokeEvent) (pluginapi.ActionInvokeResult, error) {
+	if err := c.openPasteSQLLogDialog(); err != nil {
+		return pluginapi.ActionInvokeResult{OK: false, Message: err.Error()}, err
+	}
+	return pluginapi.ActionInvokeResult{OK: true}, nil
+}
+
+func (c *mybatisxController) handleGenerateFromDDLAction(_ pluginapi.ActionInvokeEvent) (pluginapi.ActionInvokeResult, error) {
+	settings := c.currentSettings()
+	msg := i18n.New(settings.Locale)
+	if !c.store.Trusted() {
+		_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
+			Title:    mybatisxPluginName,
+			Body:     msg.NotifyRestrictedMode(),
+			Severity: pluginapi.SeverityWarning,
+		})
+		return pluginapi.ActionInvokeResult{OK: false, Message: msg.NotifyRestrictedMode()}, nil
+	}
+
+	defaultPkg := c.inferDefaultBasePackage()
+	_, err := c.client.ShowModalDialog(generator.BuildDDLDialogRequest(settings, defaultPkg), func(res pluginapi.ModalDialogResult) error {
+		if res.Cancelled || res.ButtonID != "generate" {
+			return nil
+		}
+		ddlSQL, _ := res.Values["ddl_sql"].(string)
+		tables, parseErr := generator.ParseDDL(ddlSQL)
+		if parseErr != nil {
+			_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
+				Title:    mybatisxPluginName,
+				Body:     msg.GenInvalidDDL(parseErr.Error()),
+				Severity: pluginapi.SeverityError,
+			})
+			return nil
+		}
+		opts := generator.OptionsFromDialogValues(res.Values, false)
+		editReq, count, buildErr := generator.BuildWorkspaceEdit(tables, opts, c.store.Trusted())
+		if buildErr != nil {
+			_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
+				Title:    mybatisxPluginName,
+				Body:     msg.GenInvalidPath(buildErr.Error()),
+				Severity: pluginapi.SeverityError,
+			})
+			return nil
+		}
+		applyResp, applyErr := c.client.ApplyWorkspaceEdit(*editReq)
+		if applyErr != nil {
+			return applyErr
+		}
+		if !applyResp.Applied {
+			_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
+				Title:    mybatisxPluginName,
+				Body:     applyResp.Error,
+				Severity: pluginapi.SeverityError,
+			})
+			return nil
+		}
+		for _, cf := range editReq.CreateFiles {
+			c.store.UpdateFile(cf.Path, cf.Text)
+		}
+		c.syncFileIconOverrides(false)
+		_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
+			Title:    mybatisxPluginName,
+			Body:     msg.GenSuccess(count, tables[0].Name),
+			Severity: pluginapi.SeveritySuccess,
+		})
+		return nil
+	})
+	if err != nil {
+		return pluginapi.ActionInvokeResult{OK: false, Message: err.Error()}, err
+	}
+	return pluginapi.ActionInvokeResult{OK: true}, nil
+}
+
+func (c *mybatisxController) handleGenerateFromEntityAction(_ pluginapi.ActionInvokeEvent) (pluginapi.ActionInvokeResult, error) {
+	settings := c.currentSettings()
+	msg := i18n.New(settings.Locale)
+	if !c.store.Trusted() {
+		_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
+			Title:    mybatisxPluginName,
+			Body:     msg.NotifyRestrictedMode(),
+			Severity: pluginapi.SeverityWarning,
+		})
+		return pluginapi.ActionInvokeResult{OK: false, Message: msg.NotifyRestrictedMode()}, nil
+	}
+	snap, err := c.client.ActiveDocument()
+	if err != nil || !snap.HasDocument || snap.Document == nil {
+		return pluginapi.ActionInvokeResult{OK: false, Message: msg.GenNoEntityAtCursor()}, nil
+	}
+	norm := index.NormalizePath(snap.Document.Path)
+	jf := javaparser.Parse(norm, snap.Document.Text)
+	var entity *model.JavaType
+	for _, jt := range jf.Types {
+		if jt.Kind != "interface" {
+			entity = jt
+			if jt.DeclRange.Contains(snap.Document.Caret.Line, snap.Document.Caret.Column) {
+				break
+			}
+		}
+	}
+	if entity == nil {
+		_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
+			Title:    mybatisxPluginName,
+			Body:     msg.GenNoEntityAtCursor(),
+			Severity: pluginapi.SeverityInfo,
+		})
+		return pluginapi.ActionInvokeResult{OK: false, Message: msg.GenNoEntityAtCursor()}, nil
+	}
+
+	tableMeta, convErr := generator.FromJavaType(entity, c.store.ProjectConfig())
+	if convErr != nil {
+		_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
+			Title:    mybatisxPluginName,
+			Body:     convErr.Error(),
+			Severity: pluginapi.SeverityWarning,
+		})
+		return pluginapi.ActionInvokeResult{OK: false, Message: convErr.Error()}, nil
+	}
+
+	_, err = c.client.ShowModalDialog(generator.BuildEntityDialogRequest(entity, settings), func(res pluginapi.ModalDialogResult) error {
+		if res.Cancelled || res.ButtonID != "generate" {
+			return nil
+		}
+		opts := generator.OptionsFromDialogValues(res.Values, true)
+		editReq, count, buildErr := generator.BuildWorkspaceEdit([]generator.TableMeta{tableMeta}, opts, c.store.Trusted())
+		if buildErr != nil {
+			_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
+				Title:    mybatisxPluginName,
+				Body:     msg.GenInvalidPath(buildErr.Error()),
+				Severity: pluginapi.SeverityError,
+			})
+			return nil
+		}
+		applyResp, applyErr := c.client.ApplyWorkspaceEdit(*editReq)
+		if applyErr != nil {
+			return applyErr
+		}
+		if !applyResp.Applied {
+			_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
+				Title:    mybatisxPluginName,
+				Body:     applyResp.Error,
+				Severity: pluginapi.SeverityError,
+			})
+			return nil
+		}
+		for _, cf := range editReq.CreateFiles {
+			c.store.UpdateFile(cf.Path, cf.Text)
+		}
+		c.syncFileIconOverrides(false)
+		_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
+			Title:    mybatisxPluginName,
+			Body:     msg.GenSuccess(count, tableMeta.Name),
+			Severity: pluginapi.SeveritySuccess,
+		})
+		return nil
+	})
+	if err != nil {
+		return pluginapi.ActionInvokeResult{OK: false, Message: err.Error()}, err
+	}
+	return pluginapi.ActionInvokeResult{OK: true}, nil
+}
+
+func (c *mybatisxController) inferDefaultBasePackage() string {
+	for _, m := range c.store.AllMappers() {
+		if m != nil && m.Package != "" {
+			pkg := strings.TrimSuffix(m.Package, ".mapper")
+			pkg = strings.TrimSuffix(pkg, ".dao")
+			if pkg != "" {
+				return pkg
+			}
+		}
+	}
+	return "com.example"
+}
+
 func (c *mybatisxController) handleReindexAction(_ pluginapi.ActionInvokeEvent) (pluginapi.ActionInvokeResult, error) {
 	c.loadSettings()
 	if info, err := c.client.WorkspaceInfo(); err == nil && info.HasProject {
@@ -494,6 +1112,7 @@ func (c *mybatisxController) handleReindexAction(_ pluginapi.ActionInvokeEvent) 
 			return pluginapi.ActionInvokeResult{OK: false, Message: err.Error()}, err
 		}
 		c.refreshAllOpenFiles()
+		c.syncFileIconOverrides(true)
 	}
 	mappers, xmls := c.store.Stats()
 	msg := i18n.New(c.currentSettings().Locale).NotifyReindexed(mappers, xmls)
@@ -509,15 +1128,59 @@ func buildSettingsPage() pluginapi.RegisterSettingsPageRequest {
 	return pluginapi.RegisterSettingsPageRequest{
 		ID:          "mybatisx",
 		Title:       "Tools › MybatisX",
-		Description: "Configure MyBatis and MyBatis-Plus navigation, gutter icons, statement prefix rules, and diagnostics.",
+		Description: "Configure MyBatis and MyBatis-Plus navigation, SmartJPA, SQL Log, SQL formatter, gutter/file icons, statement prefix rules, and diagnostics.",
 		Fields: []pluginapi.SettingsField{
 			{
 				Key:         "icon_style",
 				Type:        pluginapi.FieldSelect,
-				Label:       "Gutter Icon Style",
-				Description: "Choose between classic MyBatisX bird icons and minimal arrow badges.",
+				Label:       "Icon Style",
+				Description: "Choose between classic MyBatisX bird icons and minimal classic badges for gutter and Project View icons.",
 				Default:     "bird",
 				Options:     []string{"bird", "classic"},
+			},
+			{
+				Key:         "enable_file_icons",
+				Type:        pluginapi.FieldBool,
+				Label:       "Enable Project View & Editor Tab Bird Icons",
+				Description: "Show custom MybatisX icons on recognized Mapper interfaces and Mapper XML files in Project View and Editor Tabs.",
+				Default:     true,
+			},
+			{
+				Key:         "sql_dialect",
+				Type:        pluginapi.FieldSelect,
+				Label:       "Default SQL Dialect",
+				Description: "SQL dialect used by SmartJPA SQL generation and the SQL formatter.",
+				Default:     "mysql",
+				Options:     []string{"mysql", "postgresql", "oracle"},
+			},
+			{
+				Key:         "smartjpa_mode",
+				Type:        pluginapi.FieldSelect,
+				Label:       "SmartJPA Generation Target",
+				Description: "Default target when generating SmartJPA SQL (Mapper XML statement or @Select/@Update/@Delete/@Insert annotation).",
+				Default:     "xml",
+				Options:     []string{"xml", "annotation"},
+			},
+			{
+				Key:         "jdk17_text_block",
+				Type:        pluginapi.FieldBool,
+				Label:       "Use JDK 17 Text Blocks for Annotation SQL",
+				Description: "Format multi-line Java @Select/@Update/@Delete/@Insert SQL using triple-quoted JDK 17 text blocks.",
+				Default:     false,
+			},
+			{
+				Key:         "enable_sql_log",
+				Type:        pluginapi.FieldBool,
+				Label:       "Enable Real-time SQL Log Capture",
+				Description: "Listen to Run/Test console output and automatically restore MyBatis Preparing/Parameters logs into executable SQL.",
+				Default:     true,
+			},
+			{
+				Key:         "enable_sql_formatter",
+				Type:        pluginapi.FieldBool,
+				Label:       "Enable MyBatis SQL Formatter",
+				Description: "Register the MyBatis dynamic tag-preserving SQL formatter for Mapper XML and annotation SQL.",
+				Default:     true,
 			},
 			{
 				Key:         "select_prefixes",
@@ -565,7 +1228,7 @@ func buildSettingsPage() pluginapi.RegisterSettingsPageRequest {
 				Key:         "locale",
 				Type:        pluginapi.FieldSelect,
 				Label:       "Message Language",
-				Description: "Language used for plugin diagnostics, tooltips, and quick-fix titles.",
+				Description: "Language used for plugin diagnostics, tooltips, tool windows, and quick-fix titles.",
 				Default:     "en",
 				Options:     []string{"en", "zh-Hans"},
 			},

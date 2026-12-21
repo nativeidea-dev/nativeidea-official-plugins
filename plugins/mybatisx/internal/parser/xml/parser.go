@@ -46,6 +46,7 @@ func Parse(filePath, text string) *model.XMLMapper {
 	}
 
 	var curStmt *model.XMLStatement
+	var curSQLFrag *model.XMLSqlFragment
 	var curResultMap *model.XMLResultMap
 	var foreachStack []int // indices into curStmt.ForeachBlocks
 
@@ -118,9 +119,16 @@ func Parse(filePath, text string) *model.XMLMapper {
 				m.CloseTagPos = li.OffsetToPos(i)
 			case "select", "insert", "update", "delete":
 				if curStmt != nil && curStmt.Tag == tagName {
+					curStmt.InnerEnd = i
 					curStmt.EndOffset = nextI
 					curStmt = nil
 					foreachStack = nil
+				}
+			case "sql":
+				if curSQLFrag != nil {
+					curSQLFrag.InnerEnd = i
+					curSQLFrag.EndOffset = nextI
+					curSQLFrag = nil
 				}
 			case "resultmap":
 				if curResultMap != nil {
@@ -166,6 +174,8 @@ func Parse(filePath, text string) *model.XMLMapper {
 				Tag:         tagName,
 				TagRange:    tagRange,
 				StartOffset: i,
+				InnerStart:  nextI,
+				InnerEnd:    n,
 				EndOffset:   n,
 			}
 			if a, ok := attrs["id"]; ok {
@@ -189,15 +199,29 @@ func Parse(filePath, text string) *model.XMLMapper {
 				curStmt = stmt
 				foreachStack = nil
 			} else {
+				stmt.InnerStart = nextI
+				stmt.InnerEnd = nextI
 				stmt.EndOffset = nextI
 			}
 		case "sql":
-			frag := &model.XMLSqlFragment{TagRange: tagRange}
+			frag := &model.XMLSqlFragment{
+				TagRange:    tagRange,
+				StartOffset: i,
+				InnerStart:  nextI,
+				InnerEnd:    n,
+				EndOffset:   n,
+			}
 			if a, ok := attrs["id"]; ok {
 				frag.ID = a.Value
 				frag.IDRange = a.ValueRange
 			}
 			m.SQLFragments = append(m.SQLFragments, frag)
+			if !selfClosing {
+				curSQLFrag = frag
+			} else {
+				frag.InnerEnd = nextI
+				frag.EndOffset = nextI
+			}
 		case "resultmap":
 			rm := &model.XMLResultMap{
 				TagRange:    tagRange,

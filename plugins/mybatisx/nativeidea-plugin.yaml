@@ -2,10 +2,10 @@ schema_version: 1
 id: nativeidea.mybatisx
 name: "MybatisX"
 publisher: nativeidea
-version: "0.1.0"
-min_ide_version: "0.2.0"
+version: "0.2.0"
+min_ide_version: "0.1.1"
 icon: "assets/icon.png"
-description: "Official MyBatis & MyBatis-Plus productivity plugin for NativeIDEA: bidirectional Mapper/XML navigation, completion, inspections, quick fixes, and rename augmentation."
+description: "Official MyBatis & MyBatis-Plus productivity plugin for NativeIDEA: bidirectional Mapper/XML navigation, SmartJPA method completion & SQL generation, real-time SQL log restoration, offline DDL/Entity code generator, MyBatis tag-preserving SQL formatter, hover type hints, diagnostics, quick fixes, rename augmentation, and Project View bird icons."
 category: "frameworks"
 homepage: "https://github.com/nativeidea-dev/nativeidea-official-plugins/tree/main/plugins/mybatisx"
 repository: "https://github.com/nativeidea-dev/nativeidea-official-plugins"
@@ -21,7 +21,14 @@ activation_events:
   - onWorkspaceContains:build.gradle.kts
   - onCommand:nativeidea.mybatisx.jumpBetweenMapperAndXml
   - onCommand:nativeidea.mybatisx.generateStatement
+  - onCommand:nativeidea.mybatisx.smartJpaGenerate
+  - onCommand:nativeidea.mybatisx.openSqlLog
+  - onCommand:nativeidea.mybatisx.restoreSqlFromClipboard
+  - onCommand:nativeidea.mybatisx.restoreSqlFromText
+  - onCommand:nativeidea.mybatisx.generateFromDdl
+  - onCommand:nativeidea.mybatisx.generateFromEntity
   - onCommand:nativeidea.mybatisx.reindex
+  - onView:nativeidea.mybatisx.sqlLog
 contributes:
   actions:
     - id: nativeidea.mybatisx.jumpBetweenMapperAndXml
@@ -49,6 +56,70 @@ contributes:
         - generate
         - statement
         - xml
+    - id: nativeidea.mybatisx.smartJpaGenerate
+      title: "MybatisX: SmartJPA Generate Method & SQL"
+      menu: Code
+      requires_project: true
+      editor_only: true
+      description: "Generate Java/Kotlin Mapper method signature and XML or annotation SQL from a SmartJPA method name"
+      keywords:
+        - mybatis
+        - mybatisx
+        - smartjpa
+        - jpa
+        - sql
+        - generate
+    - id: nativeidea.mybatisx.openSqlLog
+      title: "MybatisX: Open SQL Log"
+      menu: Tools
+      description: "Open the MybatisX SQL Log tool window for real-time executable SQL restoration"
+      keywords:
+        - mybatis
+        - mybatisx
+        - sql
+        - log
+    - id: nativeidea.mybatisx.restoreSqlFromClipboard
+      title: "MybatisX: Restore SQL from Clipboard"
+      menu: Tools
+      description: "Parse MyBatis Preparing/Parameters logs from the clipboard into executable SQL"
+      keywords:
+        - mybatis
+        - mybatisx
+        - sql
+        - log
+        - clipboard
+    - id: nativeidea.mybatisx.restoreSqlFromText
+      title: "MybatisX: Restore SQL from Log Text..."
+      menu: Tools
+      description: "Paste MyBatis Preparing/Parameters log lines to restore executable SQL"
+      keywords:
+        - mybatis
+        - mybatisx
+        - sql
+        - log
+        - paste
+    - id: nativeidea.mybatisx.generateFromDdl
+      title: "MybatisX: Generate Code from DDL SQL..."
+      menu: Tools
+      requires_project: true
+      description: "Generate Entity, Mapper, Mapper XML, Service, and ServiceImpl from CREATE TABLE DDL SQL"
+      keywords:
+        - mybatis
+        - mybatisx
+        - generator
+        - ddl
+        - sql
+    - id: nativeidea.mybatisx.generateFromEntity
+      title: "MybatisX: Generate Code from Entity..."
+      menu: Tools
+      requires_project: true
+      editor_only: true
+      description: "Generate Mapper, Mapper XML, Service, and ServiceImpl from the current Java/Kotlin Entity class"
+      keywords:
+        - mybatis
+        - mybatisx
+        - generator
+        - entity
     - id: nativeidea.mybatisx.reindex
       title: "MybatisX: Reindex Mappers"
       menu: Tools
@@ -58,19 +129,60 @@ contributes:
         - mybatis
         - mybatisx
         - reindex
+  tool_windows:
+    - id: nativeidea.mybatisx.sqlLog
+      title: "MybatisX SQL Log"
+      slot: bottom_left
   settings_schema:
     - id: mybatisx
       title: "Tools › MybatisX"
-      description: "Configure MyBatis and MyBatis-Plus navigation, gutter icons, statement prefix rules, and diagnostics."
+      description: "Configure MyBatis and MyBatis-Plus navigation, SmartJPA, SQL Log, SQL formatter, gutter/file icons, statement prefix rules, and diagnostics."
       fields:
         - key: icon_style
           type: select
-          label: "Gutter Icon Style"
-          description: "Choose between classic MyBatisX bird icons and minimal arrow badges."
+          label: "Icon Style"
+          description: "Choose between classic MyBatisX bird icons and minimal classic badges for gutter and Project View icons."
           default: bird
           options:
             - bird
             - classic
+        - key: enable_file_icons
+          type: bool
+          label: "Enable Project View & Editor Tab Bird Icons"
+          description: "Show custom MybatisX icons on recognized Mapper interfaces and Mapper XML files in Project View and Editor Tabs."
+          default: true
+        - key: sql_dialect
+          type: select
+          label: "Default SQL Dialect"
+          description: "SQL dialect used by SmartJPA SQL generation and the SQL formatter."
+          default: mysql
+          options:
+            - mysql
+            - postgresql
+            - oracle
+        - key: smartjpa_mode
+          type: select
+          label: "SmartJPA Generation Target"
+          description: "Default target when generating SmartJPA SQL (Mapper XML statement or @Select/@Update/@Delete/@Insert annotation)."
+          default: xml
+          options:
+            - xml
+            - annotation
+        - key: jdk17_text_block
+          type: bool
+          label: "Use JDK 17 Text Blocks for Annotation SQL"
+          description: "Format multi-line Java @Select/@Update/@Delete/@Insert SQL using triple-quoted JDK 17 text blocks."
+          default: false
+        - key: enable_sql_log
+          type: bool
+          label: "Enable Real-time SQL Log Capture"
+          description: "Listen to Run/Test console output and automatically restore MyBatis Preparing/Parameters logs into executable SQL."
+          default: true
+        - key: enable_sql_formatter
+          type: bool
+          label: "Enable MyBatis SQL Formatter"
+          description: "Register the MyBatis dynamic tag-preserving SQL formatter for Mapper XML and annotation SQL."
+          default: true
         - key: select_prefixes
           type: string
           label: "Select Method Prefixes"
@@ -104,7 +216,7 @@ contributes:
         - key: locale
           type: select
           label: "Message Language"
-          description: "Language used for plugin diagnostics, tooltips, and quick-fix titles."
+          description: "Language used for plugin diagnostics, tooltips, tool windows, and quick-fix titles."
           default: en
           options:
             - en

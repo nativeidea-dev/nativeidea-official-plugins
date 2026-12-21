@@ -461,6 +461,160 @@ func (s *Store) AllMappers() []*model.JavaType {
 	return out
 }
 
+// AllXMLMappers returns all indexed Mapper XML files sorted by file path.
+func (s *Store) AllXMLMappers() []*model.XMLMapper {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*model.XMLMapper, 0, len(s.xmlMappers))
+	for _, xm := range s.xmlMappers {
+		if xm != nil && xm.IsMapper {
+			out = append(out, xm)
+		}
+	}
+	slices.SortFunc(out, func(a, b *model.XMLMapper) int {
+		return strings.Compare(a.FilePath, b.FilePath)
+	})
+	return out
+}
+
+// ResolveEntityForMapper resolves the primary entity class associated with a Mapper or IService interface.
+// It inspects BaseMapper<Entity> / IService<Entity> / ServiceImpl<M, Entity>, then falls back to
+// associated XML <resultMap type="..."> or Mapper method return/parameter types.
+func (s *Store) ResolveEntityForMapper(mapper *model.JavaType) *model.JavaType {
+	if mapper == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	resolveName := func(fqn, simple string) *model.JavaType {
+		if fqn != "" {
+			if jt, ok := s.typesByFQN[fqn]; ok {
+				return jt
+			}
+		}
+		if simple != "" {
+			if jt, _, ok := s.resolveTypeOrAliasLocked(simple); ok && jt != nil {
+				return jt
+			}
+		}
+		return nil
+	}
+
+	if jt := resolveName(mapper.EntityTypeFQN, mapper.EntityType); jt != nil {
+		return jt
+	}
+	// Check XML resultMaps and resultTypes for this namespace.
+	for _, xm := range s.xmlByNamespace[mapper.FQN] {
+		for _, rm := range xm.ResultMaps {
+			if jt, _, ok := s.resolveTypeOrAliasLocked(rm.Type); ok && jt != nil && jt.Kind != "interface" {
+				return jt
+			}
+		}
+		for _, st := range xm.Statements {
+			if st.ResultType != "" {
+				if jt, _, ok := s.resolveTypeOrAliasLocked(st.ResultType); ok && jt != nil && jt.Kind != "interface" {
+					return jt
+				}
+			}
+		}
+	}
+	// Check Mapper method return types.
+	for _, m := range mapper.Methods {
+		cand := strings.TrimSpace(m.ReturnInnerType)
+		if cand == "" {
+			cand = strings.TrimSpace(m.ReturnType)
+		}
+		if cand == "" {
+			continue
+		}
+		fqn := javaparser.ResolveTypeFQN(cand, mapper.Imports, mapper.Package)
+		if jt := resolveName(fqn, cand); jt != nil && jt.Kind != "interface" {
+			return jt
+		}
+	}
+	// Naming convention fallback: UserMapper -> User / UserEntity / UserDO / UserPO.
+	base := mapper.Name
+	for _, suffix := range []string{"Mapper", "Dao", "DAO", "Repository", "Service"} {
+		if strings.HasSuffix(base, suffix) && len(base) > len(suffix) {
+			stem := strings.TrimSuffix(base, suffix)
+			for _, candidate := range []string{stem, stem + "Entity", stem + "DO", stem + "PO"} {
+				if list := s.typesBySimple[candidate]; len(list) == 1 && list[0].Kind != "interface" {
+					return list[0]
+				}
+			}
+			break
+		}
+	}
+	return nil
+}
+
+// FindSQLFragment locates a <sql id="..."> fragment referenced by refID from cur.
+func (s *Store) FindSQLFragment(cur *model.XMLMapper, refID string) (*model.XMLMapper, *model.XMLSqlFragment) {
+	if cur == nil || refID == "" {
+		return nil, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, frag := range cur.SQLFragments {
+		if frag.ID == refID {
+			return cur, frag
+		}
+	}
+	if dot := strings.LastIndexByte(refID, '.'); dot > 0 {
+		ns := refID[:dot]
+		id := refID[dot+1:]
+		for _, xm := range s.xmlByNamespace[ns] {
+			for _, frag := range xm.SQLFragments {
+				if frag.ID == id {
+					return xm, frag
+				}
+			}
+		}
+	}
+	for _, xm := range s.xmlByNamespace[cur.Namespace] {
+		for _, frag := range xm.SQLFragments {
+			if frag.ID == refID {
+				return xm, frag
+			}
+		}
+	}
+	return nil, nil
+}
+
+// FindResultMap locates a <resultMap id="..."> referenced by rmID from cur.
+func (s *Store) FindResultMap(cur *model.XMLMapper, rmID string) (*model.XMLMapper, *model.XMLResultMap) {
+	if cur == nil || rmID == "" {
+		return nil, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, rm := range cur.ResultMaps {
+		if rm.ID == rmID {
+			return cur, rm
+		}
+	}
+	if dot := strings.LastIndexByte(rmID, '.'); dot > 0 {
+		ns := rmID[:dot]
+		id := rmID[dot+1:]
+		for _, xm := range s.xmlByNamespace[ns] {
+			for _, rm := range xm.ResultMaps {
+				if rm.ID == id {
+					return xm, rm
+				}
+			}
+		}
+	}
+	for _, xm := range s.xmlByNamespace[cur.Namespace] {
+		for _, rm := range xm.ResultMaps {
+			if rm.ID == rmID {
+				return xm, rm
+			}
+		}
+	}
+	return nil, nil
+}
+
 // XMLsForNamespace returns all Mapper XML files matching namespace.
 func (s *Store) XMLsForNamespace(namespace string) []*model.XMLMapper {
 	s.mu.RLock()

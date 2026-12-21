@@ -29,25 +29,38 @@ type mockHost struct {
 	compCB     pluginapi.CallbackHandler
 	codeActCB  pluginapi.CallbackHandler
 	renameCB   pluginapi.CallbackHandler
+	hoverCB    pluginapi.CallbackHandler
+	formatCB   pluginapi.CallbackHandler
 	wsEventCB  pluginapi.CallbackHandler
+	runOutCB   pluginapi.CallbackHandler
+	toolWinCB  map[string]pluginapi.CallbackHandler
+	dialogCB   map[string]pluginapi.CallbackHandler
 
-	gutters     map[string][]pluginapi.GutterMarker
-	diagnostics map[string][]pluginapi.EditorDiagnostic
-	openedLocs  []pluginapi.OpenLocationRequest
-	shownLocs   []pluginapi.ShowLocationsRequest
-	appliedEdit []pluginapi.ApplyWorkspaceEditRequest
-	balloons    []pluginapi.ShowBalloonRequest
+	gutters          map[string][]pluginapi.GutterMarker
+	diagnostics      map[string][]pluginapi.EditorDiagnostic
+	openedLocs       []pluginapi.OpenLocationRequest
+	shownLocs        []pluginapi.ShowLocationsRequest
+	appliedEdit      []pluginapi.ApplyWorkspaceEditRequest
+	balloons         []pluginapi.ShowBalloonRequest
+	fileIconCalls    []pluginapi.FileIconOverridesRequest
+	toolWindowRoots  map[string]pluginapi.ViewNode
+	shownToolWindows []string
+	modalDialogs     []pluginapi.ShowModalDialogRequest
+	clipboard        string
 }
 
 func newMockHost(projectRoot string, trusted bool, files map[string]string) *mockHost {
 	return &mockHost{
-		projectRoot: projectRoot,
-		trusted:     trusted,
-		files:       files,
-		settings:    make(map[string]any),
-		actions:     make(map[string]pluginapi.CallbackHandler),
-		gutters:     make(map[string][]pluginapi.GutterMarker),
-		diagnostics: make(map[string][]pluginapi.EditorDiagnostic),
+		projectRoot:     projectRoot,
+		trusted:         trusted,
+		files:           files,
+		settings:        make(map[string]any),
+		actions:         make(map[string]pluginapi.CallbackHandler),
+		toolWinCB:       make(map[string]pluginapi.CallbackHandler),
+		dialogCB:        make(map[string]pluginapi.CallbackHandler),
+		gutters:         make(map[string][]pluginapi.GutterMarker),
+		diagnostics:     make(map[string][]pluginapi.EditorDiagnostic),
+		toolWindowRoots: make(map[string]pluginapi.ViewNode),
 	}
 }
 
@@ -96,8 +109,55 @@ func (h *mockHost) InvokeHost(service, method string, payload []byte, cb plugina
 			h.codeActCB = cb
 		case pluginapi.MethodLanguagesRegisterRenameProvider:
 			h.renameCB = cb
+		case pluginapi.MethodLanguagesRegisterHoverProvider:
+			h.hoverCB = cb
+		case pluginapi.MethodLanguagesRegisterFormattingProvider:
+			h.formatCB = cb
 		}
 		return handle, nil, nil
+
+	case pluginapi.ServiceViews:
+		switch method {
+		case pluginapi.MethodViewRegisterToolWindow:
+			var req pluginapi.RegisterToolWindowRequest
+			_ = json.Unmarshal(payload, &req)
+			h.toolWindowRoots[req.ID] = req.Root
+			h.toolWinCB[req.ID] = cb
+			return handle, nil, nil
+		case pluginapi.MethodViewUpdateToolWindow:
+			var req pluginapi.UpdateToolWindowRequest
+			_ = json.Unmarshal(payload, &req)
+			h.toolWindowRoots[req.ID] = req.Root
+			return handle, nil, nil
+		case pluginapi.MethodViewShowToolWindow:
+			var req pluginapi.ShowToolWindowRequest
+			_ = json.Unmarshal(payload, &req)
+			h.shownToolWindows = append(h.shownToolWindows, req.ID)
+			return handle, nil, nil
+		}
+
+	case pluginapi.ServiceTasks:
+		if method == pluginapi.MethodTasksSubscribeRunOutput {
+			h.runOutCB = cb
+			return handle, nil, nil
+		}
+
+	case pluginapi.ServiceProjectView:
+		if method == pluginapi.MethodProjectViewSetFileIconOverrides {
+			var req pluginapi.FileIconOverridesRequest
+			_ = json.Unmarshal(payload, &req)
+			h.fileIconCalls = append(h.fileIconCalls, req)
+			return handle, nil, nil
+		}
+
+	case pluginapi.ServiceUI:
+		if method == pluginapi.MethodUIShowModalDialog {
+			var req pluginapi.ShowModalDialogRequest
+			_ = json.Unmarshal(payload, &req)
+			h.modalDialogs = append(h.modalDialogs, req)
+			h.dialogCB[req.ID] = cb
+			return handle, nil, nil
+		}
 
 	case pluginapi.ServiceWorkspace:
 		switch method {
@@ -168,6 +228,15 @@ func (h *mockHost) InvokeHost(service, method string, payload []byte, cb plugina
 			_ = json.Unmarshal(payload, &req)
 			h.shownLocs = append(h.shownLocs, req)
 			out, _ := json.Marshal(pluginapi.ShowLocationsResponse{Shown: true})
+			return handle, out, nil
+		case pluginapi.MethodEditorClipboard:
+			var req pluginapi.ClipboardRequest
+			_ = json.Unmarshal(payload, &req)
+			if req.Op == pluginapi.ClipboardOpWrite {
+				h.clipboard = req.Text
+				return handle, nil, nil
+			}
+			out, _ := json.Marshal(pluginapi.ClipboardResponse{Text: h.clipboard})
 			return handle, out, nil
 		}
 	}
