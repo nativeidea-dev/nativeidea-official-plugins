@@ -14,15 +14,21 @@ static nsgo_nativeext_status_t call_invoke_host(
 	return h->invoke_host(h->host_handle, req);
 }
 
-extern nsgo_nativeext_status_t go_init(
+#ifdef _WIN32
+#define NATIVEVIM_GO_EXPORT __declspec(dllexport)
+#else
+#define NATIVEVIM_GO_EXPORT
+#endif
+
+extern NATIVEVIM_GO_EXPORT nsgo_nativeext_status_t go_init(
 	nsgo_nativeext_host_v1 *host,
 	nsgo_nativeext_bytes_v1 *config,
 	nsgo_nativeext_handle_t *out_instance
 );
-extern nsgo_nativeext_status_t go_activate(nsgo_nativeext_handle_t instance);
-extern nsgo_nativeext_status_t go_deactivate(nsgo_nativeext_handle_t instance);
-extern nsgo_nativeext_status_t go_destroy(nsgo_nativeext_handle_t instance);
-extern nsgo_nativeext_status_t go_handler(
+extern NATIVEVIM_GO_EXPORT nsgo_nativeext_status_t go_activate(nsgo_nativeext_handle_t instance);
+extern NATIVEVIM_GO_EXPORT nsgo_nativeext_status_t go_deactivate(nsgo_nativeext_handle_t instance);
+extern NATIVEVIM_GO_EXPORT nsgo_nativeext_status_t go_destroy(nsgo_nativeext_handle_t instance);
+extern NATIVEVIM_GO_EXPORT nsgo_nativeext_status_t go_handler(
 	nsgo_nativeext_handle_t instance,
 	nsgo_nativeext_handle_t handle,
 	nsgo_nativeext_bytes_v1 *input,
