@@ -13,18 +13,19 @@ import (
 
 // Stateful Data Sources & Drivers modal dialog identifiers and button IDs.
 const (
-	DialogIDDataSource   = "nativeidea.database.datasource.dialog"
-	DialogBtnTestConn    = "test_connection"
-	DialogBtnPickFile    = "pick_file"
-	DialogBtnSave        = "save"
-	DialogBtnCancel      = "cancel"
-	DialogTabGeneral     = "general"
-	DialogTabSSHSSL      = "ssh_ssl"
-	DialogTabOptions     = "options"
-	DialogIDDMLPreview   = "nativeidea.database.dml_preview.dialog"
-	DialogIDConfirmDestr = "nativeidea.database.confirm_destructive.dialog"
-	DialogIDConfirmDelDS = "nativeidea.database.confirm_delete_ds.dialog"
-	DialogIDConfirmTrust = "nativeidea.database.confirm_restricted.dialog"
+	DialogIDDataSource     = "nativeidea.database.datasource.dialog"
+	DialogBtnTestConn      = "test_connection"
+	DialogBtnPickFile      = "pick_file"
+	DialogBtnSave          = "save"
+	DialogBtnCancel        = "cancel"
+	DialogTabGeneral       = "general"
+	DialogTabSSHSSL        = "ssh_ssl"
+	DialogTabOptions       = "options"
+	DialogIDDMLPreview     = "nativeidea.database.dml_preview.dialog"
+	DialogIDConfirmDestr   = "nativeidea.database.confirm_destructive.dialog"
+	DialogIDConfirmDelDS   = "nativeidea.database.confirm_delete_ds.dialog"
+	DialogIDConfirmTrust   = "nativeidea.database.confirm_restricted.dialog"
+	DialogIDConfirmDiscard = "nativeidea.database.confirm_discard_edits.dialog"
 )
 
 // BuildDataSourceDialog constructs the tabbed stateful Data Sources & Drivers modal dialog.
@@ -319,7 +320,7 @@ func BuildDataSourceDialog(
 			{ID: DialogBtnPickFile, Label: "Browse File...", KeepOpen: true},
 			{ID: DialogBtnTestConn, Label: msg.T(i18n.KeyDialogBtnTestConnection), KeepOpen: true},
 			{ID: DialogBtnCancel, Label: msg.T(i18n.KeyDialogBtnCancel)},
-			{ID: DialogBtnSave, Label: msg.T(i18n.KeyDialogBtnSave), Primary: true},
+			{ID: DialogBtnSave, Label: msg.T(i18n.KeyDialogBtnSave), Primary: true, KeepOpen: true},
 		},
 	}
 }

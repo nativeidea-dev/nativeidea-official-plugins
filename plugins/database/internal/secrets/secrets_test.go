@@ -153,3 +153,44 @@ func TestManagerClearAllSessions(t *testing.T) {
 		t.Fatal("expected secret b cleared")
 	}
 }
+
+func TestManagerRejectsColonDSIDAndPurgesSSLPassphraseOnDisableSave(t *testing.T) {
+	host := newMockSecretHost(true)
+	mgr := NewManager(pluginapi.NewClient(host))
+
+	if err := mgr.SetSecret("bad:id", FieldPassword, "x", true); err == nil {
+		t.Fatal("expected error for dsID containing ':'")
+	}
+	if _, _, err := mgr.GetSecret("bad:id", FieldPassword, true); err == nil {
+		t.Fatal("expected error for GetSecret with dsID containing ':'")
+	}
+	if err := mgr.SaveCredentials("bad:id", model.Credentials{Password: "x"}, true); err == nil {
+		t.Fatal("expected error for SaveCredentials with dsID containing ':'")
+	}
+
+	// Persist password + ssl_key_passphrase, then disable SavePassword -> both must be purged from Keychain.
+	if err := mgr.SaveCredentials("ds-tls", model.Credentials{Password: "dbpw"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.SetSecret("ds-tls", FieldSSLKeyPassphrase, "keypw", true); err != nil {
+		t.Fatal(err)
+	}
+	if host.store["ds-tls:ssl_key_passphrase"] != "keypw" {
+		t.Fatal("expected ssl_key_passphrase in keychain")
+	}
+
+	if err := mgr.SaveCredentials("ds-tls", model.Credentials{Password: "ephemeral-pw"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := host.store["ds-tls:password"]; ok {
+		t.Fatal("expected password deleted from keychain when SavePassword == false")
+	}
+	if _, ok := host.store["ds-tls:ssl_key_passphrase"]; ok {
+		t.Fatal("expected ssl_key_passphrase deleted from keychain when SavePassword == false")
+	}
+	// Session cache still holds the new ephemeral password.
+	creds, err := mgr.LoadCredentials("ds-tls", false)
+	if err != nil || creds.Password != "ephemeral-pw" {
+		t.Fatalf("expected session-cached ephemeral password, got %+v, err=%v", creds, err)
+	}
+}

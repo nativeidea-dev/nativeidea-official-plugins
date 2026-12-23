@@ -22,7 +22,10 @@ import (
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/model"
 )
 
-const defaultSSHDialTimeout = 15 * time.Second
+const (
+	defaultSSHDialTimeout = 15 * time.Second
+	maxSSHPrivateKeyBytes = 1 << 20 // 1 MiB cap on SSH private key files
+)
 
 // OpenOptions configures opening an SSH tunnel in either ide_profile or standalone mode.
 type OpenOptions struct {
@@ -50,6 +53,7 @@ type Tunnel struct {
 	listener  net.Listener
 	agentConn net.Conn
 	connMu    sync.Mutex
+	closed    bool
 	conns     map[net.Conn]struct{}
 	wg        sync.WaitGroup
 
@@ -178,7 +182,8 @@ func openStandaloneTunnel(ctx context.Context, opts OpenOptions, remoteHost stri
 		return nil, fmt.Errorf("dial ssh server %s: %w", sshAddr, err)
 	}
 
-	// Bound the SSH handshake by context cancellation.
+	// Bound the SSH handshake by both wall-clock deadline and context cancellation.
+	_ = rawConn.SetDeadline(time.Now().Add(timeout))
 	done := make(chan struct{})
 	go func() {
 		select {
@@ -194,6 +199,7 @@ func openStandaloneTunnel(ctx context.Context, opts OpenOptions, remoteHost stri
 		closeAgent()
 		return nil, fmt.Errorf("ssh handshake with %s failed: %w", sshAddr, err)
 	}
+	_ = rawConn.SetDeadline(time.Time{})
 	sshClient := ssh.NewClient(c, chans, reqs)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -265,7 +271,7 @@ func buildAuthMethods(cfg model.SSHConfig, creds model.Credentials) ([]ssh.AuthM
 		if keyPath == "" {
 			return nil, nil, errors.New("ssh private key path is required for key authentication")
 		}
-		keyBytes, err := os.ReadFile(keyPath)
+		keyBytes, err := readRegularBoundedFile(keyPath, maxSSHPrivateKeyBytes)
 		if err != nil {
 			return nil, nil, fmt.Errorf("read ssh private key %q: %w", keyPath, err)
 		}
@@ -308,7 +314,9 @@ func (t *Tunnel) acceptLoop(remoteTarget string) {
 		if err != nil {
 			return
 		}
-		t.trackConn(localConn)
+		if !t.trackConn(localConn) {
+			return
+		}
 		t.wg.Add(1)
 		go t.forwardConn(localConn, remoteTarget)
 	}
@@ -322,7 +330,9 @@ func (t *Tunnel) forwardConn(localConn net.Conn, remoteTarget string) {
 	if err != nil {
 		return
 	}
-	t.trackConn(remoteConn)
+	if !t.trackConn(remoteConn) {
+		return
+	}
 	defer t.untrackAndClose(remoteConn)
 
 	var copyWG sync.WaitGroup
@@ -346,10 +356,16 @@ func (t *Tunnel) forwardConn(localConn net.Conn, remoteTarget string) {
 	copyWG.Wait()
 }
 
-func (t *Tunnel) trackConn(c net.Conn) {
+func (t *Tunnel) trackConn(c net.Conn) bool {
 	t.connMu.Lock()
+	if t.closed {
+		t.connMu.Unlock()
+		_ = c.Close()
+		return false
+	}
 	t.conns[c] = struct{}{}
 	t.connMu.Unlock()
+	return true
 }
 
 func (t *Tunnel) untrackAndClose(c net.Conn) {
@@ -357,6 +373,30 @@ func (t *Tunnel) untrackAndClose(c net.Conn) {
 	delete(t.conns, c)
 	t.connMu.Unlock()
 	_ = c.Close()
+}
+
+func readRegularBoundedFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file exceeds maximum size of %d bytes", maxBytes)
+	}
+	return data, nil
 }
 
 // Mode returns the tunnel mode ("ide_profile" or "standalone").
@@ -396,9 +436,11 @@ func (t *Tunnel) Close() error {
 			_ = t.listener.Close()
 		}
 		t.connMu.Lock()
+		t.closed = true
 		active := make([]net.Conn, 0, len(t.conns))
 		for c := range t.conns {
 			active = append(active, c)
+			delete(t.conns, c)
 		}
 		t.connMu.Unlock()
 		for _, c := range active {

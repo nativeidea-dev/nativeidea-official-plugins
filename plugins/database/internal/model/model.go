@@ -268,13 +268,32 @@ func (c *DataSourceConfig) ApplyDefaults() {
 	}
 }
 
+// ValidateDataSourceID enforces a strict safe character set ([A-Za-z0-9._-]) and rejects
+// empty strings, ".", "..", colons, path separators, whitespace, and control characters.
+func ValidateDataSourceID(id string) error {
+	if id == "" || strings.TrimSpace(id) != id {
+		return errors.New("data source id is required and must not contain surrounding whitespace")
+	}
+	if id == "." || id == ".." {
+		return fmt.Errorf("invalid data source id %q", id)
+	}
+	for i := 0; i < len(id); i++ {
+		b := id[i]
+		ok := (b >= 'a' && b <= 'z') ||
+			(b >= 'A' && b <= 'Z') ||
+			(b >= '0' && b <= '9') ||
+			b == '.' || b == '_' || b == '-'
+		if !ok {
+			return fmt.Errorf("invalid data source id %q: only [A-Za-z0-9._-] allowed", id)
+		}
+	}
+	return nil
+}
+
 // Validate checks that c has valid required fields and option values.
 func (c DataSourceConfig) Validate() error {
-	if strings.TrimSpace(c.ID) == "" {
-		return errors.New("data source id is required")
-	}
-	if strings.ContainsAny(c.ID, "/\\:\x00") {
-		return fmt.Errorf("invalid data source id %q", c.ID)
+	if err := ValidateDataSourceID(c.ID); err != nil {
+		return err
 	}
 	if strings.TrimSpace(c.Name) == "" {
 		return errors.New("data source name is required")

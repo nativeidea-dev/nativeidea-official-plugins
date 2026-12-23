@@ -214,29 +214,49 @@ func (c *databaseController) handleDialogSave(existingID string, values map[stri
 
 	cfg, creds, sslKeyPass, err := ui.ParseDataSourceDialogValues(id, values)
 	if err != nil {
-		c.showErrorBalloon(msg.T(i18n.KeyErrInvalidConfig, err.Error()))
+		_ = c.client.UpdateModalDialog(pluginapi.UpdateModalDialogRequest{
+			ID: ui.DialogIDDataSource,
+			StatusBanner: &pluginapi.ModalStatusBanner{
+				Severity: pluginapi.SeverityError,
+				Text:     msg.T(i18n.KeyErrInvalidConfig, err.Error()),
+			},
+		})
 		return
 	}
 
 	if c.store != nil {
 		if err := c.store.UpsertDataSource(cfg); err != nil {
-			c.showErrorBalloon(err.Error())
+			_ = c.client.UpdateModalDialog(pluginapi.UpdateModalDialogRequest{
+				ID: ui.DialogIDDataSource,
+				StatusBanner: &pluginapi.ModalStatusBanner{
+					Severity: pluginapi.SeverityError,
+					Text:     err.Error(),
+				},
+			})
 			return
 		}
+	}
+
+	// Synchronously detach any previous active connection before updating credentials/config,
+	// then close only the detached handle in the background without clearing newly saved session secrets.
+	var detachedConn *activeConnection
+	if existingID != "" {
+		detachedConn = c.detachConnection(existingID)
+	}
+	if detachedConn != nil {
+		oldConn := detachedConn
+		c.goAsync(func(_ context.Context) {
+			closeActiveConnection(oldConn)
+		})
 	}
 
 	if err := c.secrets.SaveCredentials(cfg.ID, creds, cfg.SavePassword); err != nil {
 		c.showErrorBalloon(err.Error())
 	}
 	if sslKeyPass != "" {
-		_ = c.secrets.SetSecret(cfg.ID, secrets.FieldSSLKeyPassphrase, sslKeyPass, cfg.SavePassword)
-	}
-
-	// Disconnect existing session if config changed so next query reconnects with new settings.
-	if existingID != "" {
-		c.goAsync(func(_ context.Context) {
-			c.disconnectDataSource(existingID)
-		})
+		if err := c.secrets.SetSecret(cfg.ID, secrets.FieldSSLKeyPassphrase, sslKeyPass, cfg.SavePassword); err != nil {
+			c.showErrorBalloon(err.Error())
+		}
 	}
 
 	c.mu.Lock()
@@ -258,6 +278,7 @@ func (c *databaseController) handleDialogSave(existingID string, values map[stri
 	})
 	c.mu.Unlock()
 
+	_ = c.client.CloseModalDialog(ui.DialogIDDataSource)
 	c.refreshExplorer()
 	c.refreshStatusBar()
 	c.refreshSQLToolbar("")

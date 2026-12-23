@@ -27,7 +27,7 @@ permissions:
 env:
   OFFICIAL_PUBLIC_KEY: "Kov9uDxzwjU+kR2Bt5HGTYNRphFP3t7RRSq3VbUeC0A="
   OFFICIAL_KEY_ID: "nativeidea-official-2026"
-  SDK_CLI_VERSION: "v0.2.0"
+  SDK_CLI_VERSION: "v0.4.0"
   GONOPROXY: "github.com/nativeidea-dev/*"
   GONOSUMDB: "github.com/nativeidea-dev/*"
 

@@ -81,6 +81,11 @@ type activeConnection struct {
 	tun     *tunnel.Tunnel
 }
 
+type activeQueryEntry struct {
+	id     uint64
+	cancel context.CancelFunc
+}
+
 type consoleBinding struct {
 	DocumentID   string
 	Path         string
@@ -107,16 +112,21 @@ type databaseController struct {
 	store    *store.Store
 	secrets  *secrets.Manager
 
-	rootCtx    context.Context
-	rootCancel context.CancelFunc
-	wg         sync.WaitGroup
+	rootCtx     context.Context
+	rootCancel  context.CancelFunc
+	lifecycleMu sync.Mutex // guards deactivated flag + wg.Add(1); never held across I/O or mu
+	deactivated bool
+	wg          sync.WaitGroup
+
+	queryMu     sync.Mutex // lightweight lock solely for activeQuery cancellation tracking
+	querySeq    atomic.Uint64
+	activeQuery map[string]activeQueryEntry
 
 	// mu protects all in-memory controller state.
-	// INVARIANT: NEVER hold mu across any c.client.* (invoke_host) call or blocking I/O.
+	// INVARIANT: NEVER hold mu across any c.client.* (invoke_host) call, blocking I/O, or driver.Session call.
 	mu sync.RWMutex
 
 	active             bool
-	deactivated        bool
 	settings           pluginSettings
 	projectRoot        string
 	workspaceTrusted   bool
@@ -128,7 +138,6 @@ type databaseController struct {
 	catalogs    map[string]*model.SchemaCatalog
 	conns       map[string]*activeConnection
 	activeDSID  string
-	activeQuery map[string]context.CancelFunc // dsID -> cancel func of currently executing query
 
 	explorerExpanded map[string]bool
 	explorerSelected string
@@ -177,7 +186,7 @@ func newDatabaseController(client *pluginapi.Client, initCfg pluginapi.InitConfi
 		statuses:         make(map[string]ui.DataSourceStatus),
 		catalogs:         make(map[string]*model.SchemaCatalog),
 		conns:            make(map[string]*activeConnection),
-		activeQuery:      make(map[string]context.CancelFunc),
+		activeQuery:      make(map[string]activeQueryEntry),
 		explorerExpanded: make(map[string]bool),
 		showFilter:       true,
 		tableTabs:        make(map[string]*tableTabState),
@@ -186,19 +195,33 @@ func newDatabaseController(client *pluginapi.Client, initCfg pluginapi.InitConfi
 }
 
 func (c *databaseController) goAsync(fn func(ctx context.Context)) {
-	c.mu.RLock()
+	c.lifecycleMu.Lock()
 	if c.deactivated || c.rootCtx.Err() != nil {
-		c.mu.RUnlock()
+		c.lifecycleMu.Unlock()
 		return
 	}
 	ctx := c.rootCtx
 	c.wg.Add(1)
-	c.mu.RUnlock()
+	c.lifecycleMu.Unlock()
 
 	go func() {
 		defer c.wg.Done()
 		fn(ctx)
 	}()
+}
+
+func (c *databaseController) isDeactivated() bool {
+	c.lifecycleMu.Lock()
+	d := c.deactivated
+	c.lifecycleMu.Unlock()
+	return d
+}
+
+func (c *databaseController) isQueryRunning(dsID string) bool {
+	c.queryMu.Lock()
+	_, running := c.activeQuery[dsID]
+	c.queryMu.Unlock()
+	return running
 }
 
 // waitAsync waits for all currently dispatched background goroutines (used in tests and deactivate).
@@ -321,32 +344,40 @@ func (c *databaseController) activate() error {
 }
 
 func (c *databaseController) deactivate() {
-	c.mu.Lock()
+	c.lifecycleMu.Lock()
 	if c.deactivated {
-		c.mu.Unlock()
+		c.lifecycleMu.Unlock()
 		return
 	}
 	c.deactivated = true
-	c.active = false
 	cancelRoot := c.rootCancel
-	queryCancels := make([]context.CancelFunc, 0, len(c.activeQuery))
-	for _, fn := range c.activeQuery {
-		queryCancels = append(queryCancels, fn)
-	}
-	clear(c.activeQuery)
-	c.mu.Unlock()
+	c.lifecycleMu.Unlock()
 
-	for _, fn := range queryCancels {
-		fn()
-	}
+	// Cancel root context and all active queries BEFORE acquiring c.mu.Lock()
+	// so Go's write-preferring RWMutex can never deadlock against in-flight goroutines.
 	if cancelRoot != nil {
 		cancelRoot()
 	}
 
-	// Wait for all in-flight background goroutines before closing sessions & tunnels.
+	c.queryMu.Lock()
+	queryCancels := make([]context.CancelFunc, 0, len(c.activeQuery))
+	for _, entry := range c.activeQuery {
+		if entry.cancel != nil {
+			queryCancels = append(queryCancels, entry.cancel)
+		}
+	}
+	clear(c.activeQuery)
+	c.queryMu.Unlock()
+
+	for _, fn := range queryCancels {
+		fn()
+	}
+
+	// Wait for all in-flight background goroutines while c.mu is NOT write-locked.
 	c.wg.Wait()
 
 	c.mu.Lock()
+	c.active = false
 	conns := make([]*activeConnection, 0, len(c.conns))
 	for _, ac := range c.conns {
 		conns = append(conns, ac)
@@ -786,8 +817,8 @@ func (c *databaseController) buildStatusBarItem() pluginapi.SetStatusBarItemRequ
 		}
 	}
 	st := c.statuses[activeID]
-	running := c.activeQuery[activeID] != nil
 	c.mu.RUnlock()
+	running := activeID != "" && c.isQueryRunning(activeID)
 
 	if ds == nil {
 		return pluginapi.SetStatusBarItemRequest{
@@ -902,11 +933,12 @@ func (c *databaseController) ensureSession(ctx context.Context, dsID string) (dr
 		return nil, ds, err
 	}
 
-	// Store connection (if another goroutine won the race, close ours cleanly).
+	// Store connection (if another goroutine won the race or controller deactivated, close ours cleanly).
 	var discardSess driver.Session
 	var discardTun *tunnel.Tunnel
+	deact := c.isDeactivated()
 	c.mu.Lock()
-	if c.deactivated {
+	if deact {
 		discardSess = sess
 		discardTun = tun
 	} else if existing, exists := c.conns[dsID]; exists && existing.session != nil {
@@ -928,7 +960,7 @@ func (c *databaseController) ensureSession(ctx context.Context, dsID string) (dr
 	if discardTun != nil {
 		_ = discardTun.Close()
 	}
-	if c.isDeactivated() {
+	if deact || c.isDeactivated() {
 		return nil, ds, context.Canceled
 	}
 
@@ -936,13 +968,6 @@ func (c *databaseController) ensureSession(ctx context.Context, dsID string) (dr
 	c.refreshStatusBar()
 	c.refreshSQLToolbar("")
 	return sess, ds, nil
-}
-
-func (c *databaseController) isDeactivated() bool {
-	c.mu.RLock()
-	d := c.deactivated
-	c.mu.RUnlock()
-	return d
 }
 
 func (c *databaseController) setDataSourceError(dsID string, err error) {
@@ -953,23 +978,35 @@ func (c *databaseController) setDataSourceError(dsID string, err error) {
 	c.refreshStatusBar()
 }
 
-func (c *databaseController) disconnectDataSource(dsID string) {
-	c.cancelRunningQuery(dsID)
+// detachConnection synchronously removes the active connection for dsID from controller state
+// and cancels any in-flight query without touching session secrets. The caller is responsible
+// for closing the returned *activeConnection (typically asynchronously).
+func (c *databaseController) detachConnection(dsID string) *activeConnection {
+	c.cancelRunningQuerySilent(dsID)
 
 	c.mu.Lock()
 	ac := c.conns[dsID]
 	delete(c.conns, dsID)
 	delete(c.statuses, dsID)
 	c.mu.Unlock()
+	return ac
+}
 
-	if ac != nil {
-		if ac.session != nil {
-			_ = ac.session.Close()
-		}
-		if ac.tun != nil {
-			_ = ac.tun.Close()
-		}
+func closeActiveConnection(ac *activeConnection) {
+	if ac == nil {
+		return
 	}
+	if ac.session != nil {
+		_ = ac.session.Close()
+	}
+	if ac.tun != nil {
+		_ = ac.tun.Close()
+	}
+}
+
+func (c *databaseController) disconnectDataSource(dsID string) {
+	ac := c.detachConnection(dsID)
+	closeActiveConnection(ac)
 	c.secrets.ClearSession(dsID)
 	c.refreshExplorer()
 	c.refreshStatusBar()
@@ -1257,7 +1294,9 @@ func (c *databaseController) handleExplorerAction(act string, ref ui.ExplorerNod
 
 	case ui.ExplorerActExportTable:
 		if ref.DataSourceID != "" && ref.Object != "" {
-			c.triggerExportTable(ref.DataSourceID, ref.Schema, ref.Object, export.FormatCSV)
+			c.runWithTrustCheck(ref.DataSourceID, func() {
+				c.triggerExportTable(ref.DataSourceID, ref.Schema, ref.Object, export.FormatCSV)
+			})
 		}
 
 	case ui.ExplorerActMybatisXGen:

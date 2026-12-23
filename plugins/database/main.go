@@ -99,11 +99,21 @@ const (
 	maxInvokeBufCap     = 32 << 20 // 32 MiB safety cap
 )
 
+type callbackEntry struct {
+	handler         pluginapi.CallbackHandler
+	oneShot         bool
+	isModal         bool
+	modalID         string
+	keepOpenButtons map[string]bool
+}
+
 var (
 	pluginMu     sync.Mutex
 	hostTable    C.nsgo_nativeext_host_v1
+	hostReady    bool
 	ctrl         *databaseController
-	callbacks            = map[uintptr]pluginapi.CallbackHandler{}
+	callbacks            = map[uintptr]callbackEntry{}
+	modalCBByID          = map[string]uintptr{}
 	nextCallback uintptr = 1
 
 	cPluginID      = C.CString(databasePluginID)
@@ -113,7 +123,40 @@ var (
 
 type cHostCaller struct{}
 
+func buildCallbackEntry(service, method string, payload []byte, cb pluginapi.CallbackHandler) callbackEntry {
+	entry := callbackEntry{handler: cb}
+	if service == pluginapi.ServiceUI {
+		switch method {
+		case pluginapi.MethodUIPickFiles, pluginapi.MethodUIChooseSaveDestination:
+			entry.oneShot = true
+		case pluginapi.MethodUIShowModalDialog:
+			entry.isModal = true
+			var req pluginapi.ShowModalDialogRequest
+			if err := json.Unmarshal(payload, &req); err == nil {
+				entry.modalID = req.ID
+				if len(req.Buttons) > 0 {
+					entry.keepOpenButtons = make(map[string]bool, len(req.Buttons))
+					for _, b := range req.Buttons {
+						if b.KeepOpen {
+							entry.keepOpenButtons[b.ID] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	return entry
+}
+
 func (cHostCaller) InvokeHost(service, method string, payload []byte, cb pluginapi.CallbackHandler) (pluginapi.Handle, []byte, error) {
+	pluginMu.Lock()
+	ht := hostTable
+	ready := hostReady
+	pluginMu.Unlock()
+	if !ready {
+		return 0, nil, fmt.Errorf("invoke_host %s.%s failed: host not initialized", service, method)
+	}
+
 	cSvc := C.CBytes([]byte(service))
 	defer C.free(cSvc)
 	cMeth := C.CBytes([]byte(method))
@@ -124,18 +167,42 @@ func (cHostCaller) InvokeHost(service, method string, payload []byte, cb plugina
 		defer C.free(cPay)
 	}
 
+	// Evict any stored modal callback when programmatically closing a modal dialog.
+	if service == pluginapi.ServiceUI && method == pluginapi.MethodUICloseModalDialog && len(payload) > 0 {
+		var closeReq pluginapi.CloseModalDialogRequest
+		if err := json.Unmarshal(payload, &closeReq); err == nil && closeReq.ID != "" {
+			pluginMu.Lock()
+			if oldID, ok := modalCBByID[closeReq.ID]; ok {
+				delete(callbacks, oldID)
+				delete(modalCBByID, closeReq.ID)
+			}
+			pluginMu.Unlock()
+		}
+	}
+
 	var cbID uintptr
+	var entry callbackEntry
 	if cb != nil {
+		entry = buildCallbackEntry(service, method, payload, cb)
 		pluginMu.Lock()
 		cbID = nextCallback
 		nextCallback++
-		callbacks[cbID] = cb
+		callbacks[cbID] = entry
+		if entry.isModal && entry.modalID != "" {
+			if prevID, exists := modalCBByID[entry.modalID]; exists {
+				delete(callbacks, prevID)
+			}
+			modalCBByID[entry.modalID] = cbID
+		}
 		pluginMu.Unlock()
 	}
 	cleanupCallback := func() {
 		if cb != nil {
 			pluginMu.Lock()
 			delete(callbacks, cbID)
+			if entry.isModal && entry.modalID != "" && modalCBByID[entry.modalID] == cbID {
+				delete(modalCBByID, entry.modalID)
+			}
 			pluginMu.Unlock()
 		}
 	}
@@ -160,7 +227,7 @@ func (cHostCaller) InvokeHost(service, method string, payload []byte, cb plugina
 			req.user_data = C.uintptr_t(cbID)
 		}
 
-		st := C.call_invoke_host(&hostTable, &req)
+		st := C.call_invoke_host(&ht, &req)
 		needed := uint64(cOut.len)
 		if st == C.NSGO_NATIVEEXT_OK {
 			var outCopy []byte
@@ -185,19 +252,31 @@ func (cHostCaller) InvokeHost(service, method string, payload []byte, cb plugina
 	return 0, nil, fmt.Errorf("invoke_host %s.%s exceeded buffer retry", service, method)
 }
 
+func clearCallbacksLocked() {
+	clear(callbacks)
+	clear(modalCBByID)
+}
+
 //export go_init
 func go_init(host *C.nsgo_nativeext_host_v1, config *C.nsgo_nativeext_bytes_v1, outInstance *C.nsgo_nativeext_handle_t) C.nsgo_nativeext_status_t {
 	if host == nil || outInstance == nil {
 		return C.NSGO_NATIVEEXT_ERR_INVALID_ARG
 	}
-	hostTable = *host
 
 	var initCfg pluginapi.InitConfig
 	if config != nil && config.ptr != nil && config.len > 0 {
 		raw := C.GoBytes(unsafe.Pointer(config.ptr), C.int(config.len))
 		_ = json.Unmarshal(raw, &initCfg)
 	}
-	ctrl = newDatabaseController(pluginapi.NewClient(cHostCaller{}), initCfg)
+
+	newCtrl := newDatabaseController(pluginapi.NewClient(cHostCaller{}), initCfg)
+	pluginMu.Lock()
+	hostTable = *host
+	hostReady = true
+	ctrl = newCtrl
+	clearCallbacksLocked()
+	pluginMu.Unlock()
+
 	*outInstance = 1
 	return C.NSGO_NATIVEEXT_OK
 }
@@ -205,10 +284,13 @@ func go_init(host *C.nsgo_nativeext_host_v1, config *C.nsgo_nativeext_bytes_v1, 
 //export go_activate
 func go_activate(instance C.nsgo_nativeext_handle_t) C.nsgo_nativeext_status_t {
 	_ = instance
-	if ctrl == nil {
+	pluginMu.Lock()
+	c := ctrl
+	pluginMu.Unlock()
+	if c == nil {
 		return C.NSGO_NATIVEEXT_ERR_INVALID_STATE
 	}
-	if err := ctrl.activate(); err != nil {
+	if err := c.activate(); err != nil {
 		return C.NSGO_NATIVEEXT_ERR_EXTENSION
 	}
 	return C.NSGO_NATIVEEXT_OK
@@ -217,11 +299,14 @@ func go_activate(instance C.nsgo_nativeext_handle_t) C.nsgo_nativeext_status_t {
 //export go_deactivate
 func go_deactivate(instance C.nsgo_nativeext_handle_t) C.nsgo_nativeext_status_t {
 	_ = instance
-	if ctrl != nil {
-		ctrl.deactivate()
+	pluginMu.Lock()
+	c := ctrl
+	pluginMu.Unlock()
+	if c != nil {
+		c.deactivate()
 	}
 	pluginMu.Lock()
-	clear(callbacks)
+	clearCallbacksLocked()
 	pluginMu.Unlock()
 	return C.NSGO_NATIVEEXT_OK
 }
@@ -229,9 +314,14 @@ func go_deactivate(instance C.nsgo_nativeext_handle_t) C.nsgo_nativeext_status_t
 //export go_destroy
 func go_destroy(instance C.nsgo_nativeext_handle_t) C.nsgo_nativeext_status_t {
 	_ = instance
-	if ctrl != nil {
-		ctrl.deactivate()
-		ctrl = nil
+	pluginMu.Lock()
+	c := ctrl
+	ctrl = nil
+	hostReady = false
+	clearCallbacksLocked()
+	pluginMu.Unlock()
+	if c != nil {
+		c.deactivate()
 	}
 	return C.NSGO_NATIVEEXT_OK
 }
@@ -239,17 +329,39 @@ func go_destroy(instance C.nsgo_nativeext_handle_t) C.nsgo_nativeext_status_t {
 //export go_handler
 func go_handler(instance C.nsgo_nativeext_handle_t, resHandle C.nsgo_nativeext_handle_t, input *C.nsgo_nativeext_bytes_v1, output *C.nsgo_nativeext_buffer_v1, userData C.uintptr_t) C.nsgo_nativeext_status_t {
 	_, _ = instance, resHandle
-	pluginMu.Lock()
-	cb := callbacks[uintptr(userData)]
-	pluginMu.Unlock()
-	if cb == nil {
-		return C.NSGO_NATIVEEXT_ERR_NOT_FOUND
-	}
+	cbID := uintptr(userData)
+
 	var inBytes []byte
 	if input != nil && input.ptr != nil && input.len > 0 {
 		inBytes = C.GoBytes(unsafe.Pointer(input.ptr), C.int(input.len))
 	}
-	res, err := cb(inBytes)
+
+	pluginMu.Lock()
+	entry, ok := callbacks[cbID]
+	if ok {
+		evict := entry.oneShot
+		if entry.isModal {
+			var mres pluginapi.ModalDialogResult
+			if err := json.Unmarshal(inBytes, &mres); err == nil {
+				if mres.Cancelled || !entry.keepOpenButtons[mres.ButtonID] {
+					evict = true
+				}
+			}
+		}
+		if evict {
+			delete(callbacks, cbID)
+			if entry.isModal && entry.modalID != "" && modalCBByID[entry.modalID] == cbID {
+				delete(modalCBByID, entry.modalID)
+			}
+		}
+	}
+	pluginMu.Unlock()
+
+	if !ok || entry.handler == nil {
+		return C.NSGO_NATIVEEXT_ERR_NOT_FOUND
+	}
+
+	res, err := entry.handler(inBytes)
 	if err != nil {
 		return C.NSGO_NATIVEEXT_ERR_EXTENSION
 	}

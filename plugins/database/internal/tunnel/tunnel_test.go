@@ -265,6 +265,137 @@ func TestStandaloneSSHTunnelPasswordAndEncryptedKeyAndStrictKnownHosts(t *testin
 	}
 }
 
+func TestStandaloneTunnelKeySizeLimitHandshakeDeadlineAndConcurrentClose(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// 1. Oversized (>1 MiB) private key file and directory path must be rejected cleanly.
+	bigKey := filepath.Join(tmpDir, "huge_key")
+	if err := os.WriteFile(bigKey, bytes.Repeat([]byte("A"), maxSSHPrivateKeyBytes+16), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := buildAuthMethods(model.SSHConfig{AuthType: model.SSHAuthKey, KeyPath: bigKey}, model.Credentials{}); err == nil {
+		t.Fatal("expected oversized private key to be rejected")
+	}
+	if _, _, err := buildAuthMethods(model.SSHConfig{AuthType: model.SSHAuthKey, KeyPath: tmpDir}, model.Credentials{}); err == nil {
+		t.Fatal("expected non-regular directory key path to be rejected")
+	}
+
+	// 2. Stalled TCP server that never speaks SSH banner must time out within handshake deadline.
+	stallLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stallLn.Close()
+	go func() {
+		conn, err := stallLn.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		time.Sleep(3 * time.Second)
+	}()
+	stallHost, stallPortStr, _ := net.SplitHostPort(stallLn.Addr().String())
+	stallPort, _ := strconv.Atoi(stallPortStr)
+
+	start := time.Now()
+	_, err = Open(context.Background(), OpenOptions{
+		Config: model.SSHConfig{
+			Enabled:  true,
+			Mode:     model.SSHModeStandalone,
+			Host:     stallHost,
+			Port:     stallPort,
+			User:     "u",
+			AuthType: model.SSHAuthPassword,
+		},
+		Credentials:     model.Credentials{SSHPassword: "pw"},
+		RemoteHost:      "127.0.0.1",
+		RemotePort:      5432,
+		Timeout:         200 * time.Millisecond,
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+	})
+	if err == nil {
+		t.Fatal("expected stalled handshake to fail")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("handshake deadline did not bound stalled server: took %v", elapsed)
+	}
+
+	// 3. Concurrent DialContext + Close stress test under -race (verifies no Accept/Close wg.Wait hang).
+	echoLn := startEchoServer(t)
+	defer echoLn.Close()
+	echoAddr := echoLn.Addr().(*net.TCPAddr)
+
+	_, serverPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverSigner, err := ssh.NewSignerFromKey(serverPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshAddr, stopSSH := startTestSSHServer(t, serverSigner, "dbuser", "ssh-pw", serverSigner.PublicKey())
+	defer stopSSH()
+	sshHost, sshPortStr, _ := net.SplitHostPort(sshAddr)
+	sshPort, _ := strconv.Atoi(sshPortStr)
+
+	khLine := knownhosts.Line([]string{knownhosts.Normalize(sshAddr)}, serverSigner.PublicKey())
+	validKH := filepath.Join(tmpDir, "kh_stress")
+	if err := os.WriteFile(validKH, []byte(khLine+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tun, err := Open(context.Background(), OpenOptions{
+		Config: model.SSHConfig{
+			Enabled:        true,
+			Mode:           model.SSHModeStandalone,
+			Host:           sshHost,
+			Port:           sshPort,
+			User:           "dbuser",
+			AuthType:       model.SSHAuthPassword,
+			KnownHostsPath: validKH,
+		},
+		Credentials: model.Credentials{SSHPassword: "ssh-pw"},
+		RemoteHost:  "127.0.0.1",
+		RemotePort:  echoAddr.Port,
+	})
+	if err != nil {
+		t.Fatalf("Open stress tunnel: %v", err)
+	}
+
+	var dialWG sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		dialWG.Add(1)
+		go func() {
+			defer dialWG.Done()
+			for j := 0; j < 4; j++ {
+				ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+				c, err := tun.DialContext()(ctx, "tcp", "db.internal:5432")
+				cancel()
+				if err == nil {
+					_, _ = c.Write([]byte("x"))
+					_ = c.Close()
+				}
+			}
+		}()
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		closeDone <- tun.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close during concurrent dials: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Tunnel.Close() deadlocked under concurrent Accept/Close load")
+	}
+	dialWG.Wait()
+}
+
 func startEchoServer(t *testing.T) net.Listener {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

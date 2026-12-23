@@ -29,7 +29,9 @@ type openConsoleWithSQLArgs struct {
 func (c *databaseController) handleOpenConsoleWithSQL(ev pluginapi.ActionInvokeEvent) (pluginapi.ActionInvokeResult, error) {
 	var args openConsoleWithSQLArgs
 	if len(ev.Args) > 0 {
-		_ = json.Unmarshal(ev.Args, &args)
+		if err := json.Unmarshal(ev.Args, &args); err != nil {
+			return pluginapi.ActionInvokeResult{OK: false, Message: fmt.Sprintf("invalid openConsoleWithSql args: %v", err)}, nil
+		}
 	}
 	dsID := strings.TrimSpace(args.DataSourceID)
 	if dsID == "" {
@@ -44,21 +46,49 @@ func (c *databaseController) handleOpenConsoleWithSQL(ev pluginapi.ActionInvokeE
 	return pluginapi.ActionInvokeResult{OK: true}, nil
 }
 
+func (c *databaseController) nextConsoleSeq(dsID string) int64 {
+	var maxExisting int64
+	if c.store != nil {
+		consoleDir := filepath.Join(c.store.DataDir(), "consoles", dsID)
+		if entries, err := os.ReadDir(consoleDir); err == nil {
+			for _, ent := range entries {
+				name := ent.Name()
+				if strings.HasPrefix(name, "console_") && strings.HasSuffix(name, ".sql") {
+					numStr := strings.TrimSuffix(strings.TrimPrefix(name, "console_"), ".sql")
+					if n, err := strconv.ParseInt(numStr, 10, 64); err == nil && n > maxExisting {
+						maxExisting = n
+					}
+				}
+			}
+		}
+	}
+	for {
+		cur := c.consoleSeq.Load()
+		next := cur + 1
+		if maxExisting >= next {
+			next = maxExisting + 1
+		}
+		if c.consoleSeq.CompareAndSwap(cur, next) {
+			return next
+		}
+	}
+}
+
 func (c *databaseController) openQueryConsole(dsID, initialSQL string) error {
 	ds, ok := c.getDataSource(dsID)
 	if !ok {
 		return fmt.Errorf("data source %q not found", dsID)
 	}
+	if err := model.ValidateDataSourceID(ds.ID); err != nil {
+		return fmt.Errorf("unsafe data source id: %w", err)
+	}
 
-	seq := c.consoleSeq.Add(1)
-	var persistPath string
+	seq := c.nextConsoleSeq(ds.ID)
+	relPersistPath := filepath.ToSlash(filepath.Join("consoles", ds.ID, fmt.Sprintf("console_%d.sql", seq)))
 	if c.store != nil {
-		consoleDir := filepath.Join(c.store.DataDir(), "consoles", ds.ID)
-		if err := os.MkdirAll(consoleDir, store.DirPerm); err == nil {
-			persistPath = filepath.Join(consoleDir, fmt.Sprintf("console_%d.sql", seq))
-			if initialSQL != "" {
-				_ = os.WriteFile(persistPath, []byte(initialSQL), store.FilePerm)
-			}
+		absPath := filepath.Join(c.store.DataDir(), filepath.FromSlash(relPersistPath))
+		if err := os.MkdirAll(filepath.Dir(absPath), store.DirPerm); err == nil && initialSQL != "" {
+			_ = os.WriteFile(absPath, []byte(initialSQL), store.FilePerm)
 		}
 	}
 
@@ -71,7 +101,7 @@ func (c *databaseController) openQueryConsole(dsID, initialSQL string) error {
 		LanguageID:  "sql",
 		Content:     initialSQL,
 		ReadOnly:    false,
-		PersistPath: persistPath,
+		PersistPath: relPersistPath,
 		Focus:       true,
 	})
 	if err != nil {
@@ -84,7 +114,7 @@ func (c *databaseController) openQueryConsole(dsID, initialSQL string) error {
 	}
 	resolvedPath := resp.Path
 	if resolvedPath == "" {
-		resolvedPath = persistPath
+		resolvedPath = relPersistPath
 	}
 
 	defaultSchema := c.defaultSchemaForDS(ds.ID)
@@ -195,12 +225,18 @@ func (c *databaseController) buildSQLToolbarItems(docID string) []pluginapi.View
 		}
 	}
 
-	inTx := false
-	if ac := c.conns[dsID]; ac != nil && ac.session != nil {
-		inTx = ac.session.InTransaction()
+	var sess driver.Session
+	if ac := c.conns[dsID]; ac != nil {
+		sess = ac.session
 	}
-	running := c.activeQuery[dsID] != nil
 	c.mu.RUnlock()
+
+	// Never call driver.Session methods or acquire queryMu while holding c.mu.
+	inTx := false
+	if sess != nil {
+		inTx = sess.InTransaction()
+	}
+	running := dsID != "" && c.isQueryRunning(dsID)
 
 	activeName := ""
 	readOnly := false
@@ -256,8 +292,21 @@ func (c *databaseController) handleConsoleToolbarEvent(ev pluginapi.ViewEvent) e
 		for _, ds := range c.dataSources {
 			if ds.Name == ev.Value || ds.ID == ev.Value {
 				c.activeDSID = ds.ID
+				defSchema := ""
+				if cat := c.catalogs[ds.ID]; cat != nil {
+					for _, sc := range cat.Schemas {
+						if sc.IsDefault {
+							defSchema = sc.Name
+							break
+						}
+					}
+					if defSchema == "" && len(cat.Schemas) > 0 {
+						defSchema = cat.Schemas[0].Name
+					}
+				}
 				if b, ok := c.consoles[docID]; ok {
 					b.DataSourceID = ds.ID
+					b.Schema = defSchema
 					b.TxMode = ds.TxMode
 				}
 				break
@@ -571,20 +620,24 @@ func (c *databaseController) dispatchSQLAsync(ds model.DataSourceConfig, docID, 
 		queryCtx, cancel := context.WithTimeout(rootCtx, time.Duration(timeoutSec)*time.Second)
 		defer cancel()
 
-		c.mu.Lock()
-		if prev := c.activeQuery[ds.ID]; prev != nil {
-			prev()
+		queryID := c.querySeq.Add(1)
+		c.queryMu.Lock()
+		prev := c.activeQuery[ds.ID]
+		c.activeQuery[ds.ID] = activeQueryEntry{id: queryID, cancel: cancel}
+		c.queryMu.Unlock()
+		if prev.cancel != nil {
+			prev.cancel()
 		}
-		c.activeQuery[ds.ID] = cancel
-		c.mu.Unlock()
 
 		c.refreshStatusBar()
 		c.refreshSQLToolbar(docID)
 
 		defer func() {
-			c.mu.Lock()
-			delete(c.activeQuery, ds.ID)
-			c.mu.Unlock()
+			c.queryMu.Lock()
+			if cur, ok := c.activeQuery[ds.ID]; ok && cur.id == queryID {
+				delete(c.activeQuery, ds.ID)
+			}
+			c.queryMu.Unlock()
 			c.refreshStatusBar()
 			c.refreshSQLToolbar(docID)
 		}()
@@ -719,22 +772,33 @@ func (c *databaseController) dispatchSQLAsync(ds model.DataSourceConfig, docID, 
 	})
 }
 
-func (c *databaseController) cancelRunningQuery(dsID string) {
+func (c *databaseController) cancelRunningQuerySilent(dsID string) {
+	c.queryMu.Lock()
+	entry, ok := c.activeQuery[dsID]
+	if ok {
+		delete(c.activeQuery, dsID)
+	}
+	c.queryMu.Unlock()
+
+	if entry.cancel != nil {
+		entry.cancel()
+	}
+
 	c.mu.RLock()
-	cancel := c.activeQuery[dsID]
 	ac := c.conns[dsID]
 	c.mu.RUnlock()
-
-	if cancel != nil {
-		cancel()
-	}
 	if ac != nil && ac.session != nil {
+		sess := ac.session
 		c.goAsync(func(_ context.Context) {
 			ctx, stop := context.WithTimeout(context.Background(), 3*time.Second)
 			defer stop()
-			_ = ac.session.Cancel(ctx)
+			_ = sess.Cancel(ctx)
 		})
 	}
+}
+
+func (c *databaseController) cancelRunningQuery(dsID string) {
+	c.cancelRunningQuerySilent(dsID)
 	c.showInfoBalloon(c.messages().T(i18n.KeyConsoleCancelled), pluginapi.SeverityInfo)
 }
 

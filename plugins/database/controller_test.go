@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nativeidea-dev/nativeidea-plugin-sdk/pkg/pluginapi"
 
@@ -39,6 +41,7 @@ type mockHost struct {
 	modalCallbacks  map[string]pluginapi.CallbackHandler
 	modalRequests   []pluginapi.ShowModalDialogRequest
 	modalUpdates    []pluginapi.UpdateModalDialogRequest
+	closedModals    []string
 	toolWindows     map[string]pluginapi.UpdateToolWindowRequest
 	openedTabs      map[string]pluginapi.OpenEditorTabRequest
 	closedTabs      []string
@@ -312,6 +315,9 @@ func (h *mockHost) InvokeHost(service, method string, payload []byte, cb plugina
 			h.modalUpdates = append(h.modalUpdates, req)
 			return 0, nil, nil
 		case pluginapi.MethodUICloseModalDialog:
+			var req pluginapi.CloseModalDialogRequest
+			_ = json.Unmarshal(payload, &req)
+			h.closedModals = append(h.closedModals, req.ID)
 			return 0, nil, nil
 		case pluginapi.MethodUIPickFiles:
 			paths := append([]string(nil), h.pickFilesPaths...)
@@ -667,8 +673,8 @@ func TestControllerEndToEndSQLiteLifecycle(t *testing.T) {
 	if !res.OK {
 		t.Fatalf("openConsoleWithSql failed: %+v", res)
 	}
-	if len(host.virtualDocs) == 0 || !strings.Contains(host.virtualDocs[len(host.virtualDocs)-1].PersistPath, "consoles") {
-		t.Fatalf("expected persistent console virtual document, got %+v", host.virtualDocs)
+	if len(host.virtualDocs) == 0 || filepath.IsAbs(host.virtualDocs[len(host.virtualDocs)-1].PersistPath) || !strings.HasPrefix(host.virtualDocs[len(host.virtualDocs)-1].PersistPath, "consoles/") {
+		t.Fatalf("expected relative persistent console virtual document path, got %+v", host.virtualDocs)
 	}
 	consolePath := host.virtualDocs[len(host.virtualDocs)-1].PersistPath
 	if len(host.gutterMarkers[consolePath]) != 2 {
@@ -928,4 +934,428 @@ func TestRestrictedModeAndReadOnlyAndDestructiveGuards(t *testing.T) {
 	if len(out.ResultTabs) == 0 || out.ResultTabs[0].Grid.Result.Rows[0][0].Display != "3" {
 		t.Fatalf("expected 3 rows preserved after cancelled destructive query, got %+v", out.ResultTabs)
 	}
+}
+
+// --- Regression Tests for P0-1, P1-1..P1-7, and P2-2..P2-5 ---
+
+type slowMockSession struct {
+	opMu    sync.Mutex
+	inTx    atomic.Bool
+	started chan struct{}
+	closed  atomic.Bool
+}
+
+func (s *slowMockSession) Engine() model.Engine { return model.EnginePostgres }
+func (s *slowMockSession) TestConnection(context.Context) (*driver.ServerInfo, error) {
+	return &driver.ServerInfo{Engine: model.EnginePostgres, Version: "16"}, nil
+}
+func (s *slowMockSession) IntrospectSchemas(context.Context) ([]model.SchemaInfo, error) {
+	return nil, nil
+}
+func (s *slowMockSession) IntrospectTables(context.Context, string) ([]model.TableInfo, error) {
+	return nil, nil
+}
+func (s *slowMockSession) IntrospectTableDetails(context.Context, string, string) (*model.TableInfo, error) {
+	return nil, nil
+}
+func (s *slowMockSession) TableDDL(context.Context, string, string) (string, error) { return "", nil }
+func (s *slowMockSession) Query(ctx context.Context, _ string, _ driver.QueryOptions) (*model.QueryResult, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	select {
+	case s.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+func (s *slowMockSession) QueryTablePage(context.Context, driver.TablePageRequest) (*model.QueryResult, error) {
+	return &model.QueryResult{}, nil
+}
+func (s *slowMockSession) Explain(context.Context, string) (*driver.ExplainPlan, error) {
+	return &driver.ExplainPlan{}, nil
+}
+func (s *slowMockSession) ExecDMLBatch(context.Context, []driver.ParameterizedStmt) (int64, error) {
+	return 0, nil
+}
+func (s *slowMockSession) Begin(context.Context) error    { s.inTx.Store(true); return nil }
+func (s *slowMockSession) Commit(context.Context) error   { s.inTx.Store(false); return nil }
+func (s *slowMockSession) Rollback(context.Context) error { s.inTx.Store(false); return nil }
+func (s *slowMockSession) InTransaction() bool            { return s.inTx.Load() }
+func (s *slowMockSession) Cancel(context.Context) error   { return nil }
+func (s *slowMockSession) Close() error                   { s.closed.Store(true); return nil }
+
+func TestP0SlowQueryToolbarRefreshAndDeactivateNoDeadlock(t *testing.T) {
+	tmp := t.TempDir()
+	host := newMockHost(true, tmp)
+	ctrl := newDatabaseController(pluginapi.NewClient(host), pluginapi.InitConfig{
+		PluginID: databasePluginID,
+		Version:  databasePluginVersion,
+		DataDir:  filepath.Join(tmp, "data"),
+		CacheDir: filepath.Join(tmp, "cache"),
+	})
+	if err := ctrl.activate(); err != nil {
+		t.Fatal(err)
+	}
+
+	ds := model.DataSourceConfig{ID: "slow-ds", Name: "Slow PG", Engine: model.EnginePostgres, Host: "127.0.0.1", Port: 5432}
+	sess := &slowMockSession{started: make(chan struct{}, 1)}
+	ctrl.mu.Lock()
+	ctrl.dataSources = []model.DataSourceConfig{ds}
+	ctrl.activeDSID = ds.ID
+	ctrl.conns[ds.ID] = &activeConnection{session: sess}
+	ctrl.statuses[ds.ID] = ui.DataSourceStatus{Connected: true}
+	ctrl.mu.Unlock()
+
+	// Start a slow query holding sess.opMu.
+	ctrl.dispatchSQLAsync(ds, "doc-1", "q.sql", []string{"SELECT pg_sleep(60)"}, false)
+	select {
+	case <-sess.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow query did not start")
+	}
+
+	// Hammer refreshSQLToolbar + refreshStatusBar concurrently while slow query runs,
+	// then call deactivate() under a strict 3s deadline.
+	stopHammer := make(chan struct{})
+	var hammerWG sync.WaitGroup
+	hammerWG.Add(1)
+	go func() {
+		defer hammerWG.Done()
+		for {
+			select {
+			case <-stopHammer:
+				return
+			default:
+				ctrl.refreshSQLToolbar("doc-1")
+				ctrl.refreshStatusBar()
+			}
+		}
+	}()
+
+	deactDone := make(chan struct{})
+	go func() {
+		ctrl.deactivate()
+		close(deactDone)
+	}()
+
+	select {
+	case <-deactDone:
+	case <-time.After(3 * time.Second):
+		close(stopHammer)
+		t.Fatal("P0-1 regression: deactivate() deadlocked during slow query + toolbar refresh")
+	}
+	close(stopHammer)
+	hammerWG.Wait()
+
+	if !sess.closed.Load() {
+		t.Fatal("expected slow session to be closed on deactivate")
+	}
+}
+
+func TestP1P2EditSaveKeepsSessionPasswordAndKeepOpenValidationAndConsoleRestartSeq(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := createTestSQLiteDB(t)
+	host := newMockHost(true, tmp)
+	dataDir := filepath.Join(tmp, "data")
+
+	ctrl := newDatabaseController(pluginapi.NewClient(host), pluginapi.InitConfig{
+		PluginID: databasePluginID,
+		Version:  databasePluginVersion,
+		DataDir:  dataDir,
+		CacheDir: filepath.Join(tmp, "cache"),
+	})
+	if err := ctrl.activate(); err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.deactivate()
+
+	// P2-4: Save button has KeepOpen: true; invalid config shows inline error banner without closing modal.
+	host.invokeAction(t, actionNewDataSource, nil)
+	host.invokeModal(t, ui.DialogIDDataSource, pluginapi.ModalDialogResult{
+		ButtonID: ui.DialogBtnSave,
+		Values:   map[string]any{"name": "", "engine": "sqlite"},
+	})
+	if len(host.closedModals) != 0 {
+		t.Fatalf("expected invalid save to keep dialog open, got closedModals=%+v", host.closedModals)
+	}
+	lastUpd := host.modalUpdates[len(host.modalUpdates)-1]
+	if lastUpd.StatusBanner == nil || lastUpd.StatusBanner.Severity != pluginapi.SeverityError {
+		t.Fatalf("expected error StatusBanner on invalid save, got %+v", lastUpd)
+	}
+
+	// Valid save closes dialog via CloseModalDialog.
+	host.invokeModal(t, ui.DialogIDDataSource, pluginapi.ModalDialogResult{
+		ButtonID: ui.DialogBtnSave,
+		Values: map[string]any{
+			"name":          "AppDB",
+			"engine":        "sqlite",
+			"file_path":     dbPath,
+			"save_password": false,
+			"password":      "initial-ephem-pw",
+		},
+	})
+	ctrl.waitAsync()
+	if len(host.closedModals) != 1 || host.closedModals[0] != ui.DialogIDDataSource {
+		t.Fatalf("expected CloseModalDialog after valid save, got %+v", host.closedModals)
+	}
+
+	dsID := ctrl.resolveDefaultDataSourceID()
+	// Open a live connection, then edit the existing DS with SavePassword == false and a new password (P1-3).
+	if _, _, err := ctrl.ensureSession(context.Background(), dsID); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.openDataSourceDialog(dsID)
+	host.invokeModal(t, ui.DialogIDDataSource, pluginapi.ModalDialogResult{
+		ButtonID: ui.DialogBtnSave,
+		Values: map[string]any{
+			"name":          "AppDB Renamed",
+			"engine":        "sqlite",
+			"file_path":     dbPath,
+			"save_password": false,
+			"password":      "updated-ephem-pw",
+		},
+	})
+	ctrl.waitAsync()
+
+	// Newly saved ephemeral password MUST NOT be cleared by closing the old connection!
+	creds, err := ctrl.secrets.LoadCredentials(dsID, false)
+	if err != nil || creds.Password != "updated-ephem-pw" {
+		t.Fatalf("P1-3 regression: expected updated ephemeral password retained, got %+v err=%v", creds, err)
+	}
+
+	// P1-1 & P2-2: openQueryConsole uses relative PersistPath and skips existing console_N.sql across restarts.
+	if err := ctrl.openQueryConsole(dsID, "SELECT 1;"); err != nil {
+		t.Fatal(err)
+	}
+	firstRel := host.virtualDocs[len(host.virtualDocs)-1].PersistPath
+	if filepath.IsAbs(firstRel) || firstRel != "consoles/"+dsID+"/console_1.sql" {
+		t.Fatalf("P1-1 regression: PersistPath = %q, want relative consoles/%s/console_1.sql", firstRel, dsID)
+	}
+
+	// Simulate plugin restart with a fresh controller pointing at the same dataDir.
+	ctrl2 := newDatabaseController(pluginapi.NewClient(host), pluginapi.InitConfig{
+		PluginID: databasePluginID,
+		Version:  databasePluginVersion,
+		DataDir:  dataDir,
+		CacheDir: filepath.Join(tmp, "cache"),
+	})
+	if err := ctrl2.activate(); err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl2.deactivate()
+
+	if err := ctrl2.openQueryConsole(dsID, "SELECT 2;"); err != nil {
+		t.Fatal(err)
+	}
+	secondRel := host.virtualDocs[len(host.virtualDocs)-1].PersistPath
+	if secondRel != "consoles/"+dsID+"/console_2.sql" {
+		t.Fatalf("P2-2 regression: expected restart to advance to console_2.sql, got %q", secondRel)
+	}
+
+	// P2-5: malformed JSON Args to openConsoleWithSql returns OK: false.
+	hCB := host.actionHandlers[actionOpenConsoleWithSQL]
+	rawEv := []byte(`{"action_id":"nativeidea.database.openConsoleWithSql","args":"not-an-object"}`)
+	outRaw, err := hCB(rawEv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsedRes pluginapi.ActionInvokeResult
+	_ = json.Unmarshal(outRaw, &parsedRes)
+	if parsedRes.OK {
+		t.Fatalf("P2-5 regression: expected malformed JSON args to return OK=false")
+	}
+}
+
+func TestP1DirtyEditGuardAtomicExportAndRestrictedExportGuard(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := createTestSQLiteDB(t)
+	host := newMockHost(true, tmp)
+
+	ctrl := newDatabaseController(pluginapi.NewClient(host), pluginapi.InitConfig{
+		PluginID: databasePluginID,
+		Version:  databasePluginVersion,
+		DataDir:  filepath.Join(tmp, "data"),
+		CacheDir: filepath.Join(tmp, "cache"),
+	})
+	if err := ctrl.store.SaveDataSources([]model.DataSourceConfig{
+		{ID: "app-db", Name: "App DB", Engine: model.EngineSQLite, FilePath: dbPath, DefaultPageSize: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.activate(); err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.deactivate()
+
+	// Open table editor tab and make an uncommitted inline edit.
+	ctrl.openTableEditorTab("app-db", "main", "users")
+	ctrl.waitAsync()
+	tabID := tableEditorTabID("app-db", "main", "users")
+
+	host.sendTabEvent(t, tabID, pluginapi.ViewEvent{
+		EventType: pluginapi.ViewEventEditCell,
+		Row:       intPtr(0),
+		Column:    intPtr(1),
+		Value:     "Unsaved Name",
+	})
+
+	// P1-4: Clicking Next Page while dirty MUST prompt DialogIDConfirmDiscard; cancelling preserves edits.
+	host.sendTabEvent(t, tabID, pluginapi.ViewEvent{
+		EventType: pluginapi.ViewEventToolbar,
+		ActionID:  ui.GridActNextPage,
+	})
+	if _, prompted := host.modalCallbacks[ui.DialogIDConfirmDiscard]; !prompted {
+		t.Fatal("P1-4 regression: expected dirty-edit confirmation modal before paging")
+	}
+	host.invokeModal(t, ui.DialogIDConfirmDiscard, pluginapi.ModalDialogResult{Cancelled: true})
+	ctrl.waitAsync()
+
+	ctrl.mu.RLock()
+	stillDirty := !ctrl.tableTabs[tabID].Grid.Delta.IsEmpty()
+	pageOff := ctrl.tableTabs[tabID].PageOffset
+	ctrl.mu.RUnlock()
+	if !stillDirty || pageOff != 0 {
+		t.Fatalf("expected cancelled discard to preserve dirty edits and page 0, dirty=%v offset=%d", stillDirty, pageOff)
+	}
+
+	// Confirm discard -> advances to page 2 and clears Delta.
+	host.sendTabEvent(t, tabID, pluginapi.ViewEvent{
+		EventType: pluginapi.ViewEventToolbar,
+		ActionID:  ui.GridActNextPage,
+	})
+	host.invokeModal(t, ui.DialogIDConfirmDiscard, pluginapi.ModalDialogResult{ButtonID: "discard"})
+	ctrl.waitAsync()
+
+	ctrl.mu.RLock()
+	afterDirty := !ctrl.tableTabs[tabID].Grid.Delta.IsEmpty()
+	afterOff := ctrl.tableTabs[tabID].PageOffset
+	ctrl.mu.RUnlock()
+	if afterDirty || afterOff != 2 {
+		t.Fatalf("expected confirmed discard to clear edits and move to offset 2, dirty=%v offset=%d", afterDirty, afterOff)
+	}
+
+	// P2-5: Next page on last page is clamped and does not advance past total rows.
+	host.sendTabEvent(t, tabID, pluginapi.ViewEvent{
+		EventType: pluginapi.ViewEventToolbar,
+		ActionID:  ui.GridActNextPage,
+	})
+	ctrl.waitAsync()
+	ctrl.mu.RLock()
+	clampedOff := ctrl.tableTabs[tabID].PageOffset
+	ctrl.mu.RUnlock()
+	if clampedOff != 2 {
+		t.Fatalf("P2-5 regression: expected page offset clamped at 2, got %d", clampedOff)
+	}
+
+	// P1-5: Atomic export leaves target intact on write error and cleans temp files.
+	destFile := filepath.Join(tmp, "existing.csv")
+	if err := os.WriteFile(destFile, []byte("original-content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.writeExportFile(destFile, model.EngineSQLite, "main", "users", &model.QueryResult{}, "unsupported_fmt", false)
+	gotRaw, err := os.ReadFile(destFile)
+	if err != nil || string(gotRaw) != "original-content" {
+		t.Fatalf("P1-5 regression: failed export corrupted existing file: %q", string(gotRaw))
+	}
+	entries, _ := os.ReadDir(tmp)
+	for _, ent := range entries {
+		if strings.HasPrefix(ent.Name(), ".export-") {
+			t.Fatalf("P1-5 regression: leaked temp export file %q", ent.Name())
+		}
+	}
+
+	// P1-6: Explorer Export Table in Restricted Mode must prompt trust confirmation before connecting!
+	hostUntrusted := newMockHost(false, tmp)
+	ctrlUntrusted := newDatabaseController(pluginapi.NewClient(hostUntrusted), pluginapi.InitConfig{
+		PluginID: databasePluginID,
+		Version:  databasePluginVersion,
+		DataDir:  filepath.Join(tmp, "data-untrusted"),
+		CacheDir: filepath.Join(tmp, "cache-untrusted"),
+	})
+	if err := ctrlUntrusted.store.SaveDataSources([]model.DataSourceConfig{
+		{ID: "app-db", Name: "App DB", Engine: model.EngineSQLite, FilePath: dbPath},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrlUntrusted.activate(); err != nil {
+		t.Fatal(err)
+	}
+	defer ctrlUntrusted.deactivate()
+
+	exportTarget := filepath.Join(tmp, "should_not_exist.csv")
+	hostUntrusted.saveDestPath = exportTarget
+	tblNodeID := ui.EncodeExplorerNodeID(ui.ExplorerNodeRef{Kind: ui.NodeKindTable, DataSourceID: "app-db", Schema: "main", Object: "users"})
+	hostUntrusted.sendViewEvent(t, ui.ToolWindowExplorerID, pluginapi.ViewEvent{
+		EventType:  pluginapi.ViewEventContextMenu,
+		NodeID:     ui.ExplorerTreeNodeID,
+		ItemID:     tblNodeID,
+		MenuItemID: ui.ExplorerActExportTable,
+	})
+	ctrlUntrusted.waitAsync()
+
+	if _, prompted := hostUntrusted.modalCallbacks[ui.DialogIDConfirmTrust]; !prompted {
+		t.Fatal("P1-6 regression: Explorer Export Table bypassed Restricted Mode trust confirmation")
+	}
+	if _, err := os.Stat(exportTarget); !os.IsNotExist(err) {
+		t.Fatal("P1-6 regression: export file was written before Restricted Mode trust confirmation")
+	}
+}
+
+func TestP1ActiveQueryMonotonicIDAndConsoleSwitchResetsSchema(t *testing.T) {
+	tmp := t.TempDir()
+	host := newMockHost(true, tmp)
+	ctrl := newDatabaseController(pluginapi.NewClient(host), pluginapi.InitConfig{
+		PluginID: databasePluginID,
+		Version:  databasePluginVersion,
+		DataDir:  filepath.Join(tmp, "data"),
+		CacheDir: filepath.Join(tmp, "cache"),
+	})
+	if err := ctrl.activate(); err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.deactivate()
+
+	ds1 := model.DataSourceConfig{ID: "ds-1", Name: "DS One", Engine: model.EnginePostgres, Host: "127.0.0.1", Port: 5432}
+	ds2 := model.DataSourceConfig{ID: "ds-2", Name: "DS Two", Engine: model.EngineSQLite, FilePath: ":memory:"}
+	ctrl.mu.Lock()
+	ctrl.dataSources = []model.DataSourceConfig{ds1, ds2}
+	ctrl.catalogs["ds-1"] = &model.SchemaCatalog{DataSourceID: "ds-1", Schemas: []model.SchemaInfo{{Name: "analytics", IsDefault: true}}}
+	ctrl.catalogs["ds-2"] = &model.SchemaCatalog{DataSourceID: "ds-2", Schemas: []model.SchemaInfo{{Name: "main", IsDefault: true}}}
+	ctrl.consoles["doc-a"] = &consoleBinding{DocumentID: "doc-a", DataSourceID: "ds-1", Schema: "analytics"}
+	ctrl.mu.Unlock()
+
+	// P2-5: Switching console DS resets schema to new DS default schema.
+	if err := ctrl.handleConsoleToolbarEvent(pluginapi.ViewEvent{
+		EventType:  pluginapi.ViewEventToolbar,
+		DocumentID: "doc-a",
+		ActionID:   ui.ConsoleActDataSource,
+		Value:      "DS Two",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b := ctrl.resolveConsoleBinding("doc-a", "")
+	if b == nil || b.DataSourceID != "ds-2" || b.Schema != "main" {
+		t.Fatalf("P2-5 regression: expected schema reset to 'main' on DS switch, got %+v", b)
+	}
+
+	// P1-7: Overlapping query 1 exit must NOT remove newer query 2 entry from activeQuery.
+	sess1 := &slowMockSession{started: make(chan struct{}, 2)}
+	ctrl.mu.Lock()
+	ctrl.conns["ds-1"] = &activeConnection{session: sess1}
+	ctrl.mu.Unlock()
+
+	ctrl.dispatchSQLAsync(ds1, "doc-q", "q.sql", []string{"SELECT 1"}, false)
+	<-sess1.started
+	// Launch query 2 which cancels query 1 and registers a newer monotonic queryID.
+	ctrl.dispatchSQLAsync(ds1, "doc-q", "q.sql", []string{"SELECT 2"}, false)
+	<-sess1.started
+
+	// Give query 1's defer time to run; query 2 must still be tracked as running.
+	time.Sleep(50 * time.Millisecond)
+	if !ctrl.isQueryRunning("ds-1") {
+		t.Fatal("P1-7 regression: old query cleanup erased newer activeQuery entry")
+	}
+	ctrl.cancelRunningQuerySilent("ds-1")
+	ctrl.waitAsync()
 }

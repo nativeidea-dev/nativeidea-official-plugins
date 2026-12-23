@@ -71,16 +71,31 @@ func (m *Manager) Available() bool {
 	return resp.Available
 }
 
+func validateSecretDSID(dsID string) (string, error) {
+	dsID = strings.TrimSpace(dsID)
+	if dsID == "" {
+		return "", errors.New("data source id is required")
+	}
+	if strings.Contains(dsID, ":") {
+		return "", fmt.Errorf("data source id %q must not contain ':'", dsID)
+	}
+	return dsID, nil
+}
+
 // SetSecret caches value in memory for the active session, and persists it to the
 // OS Keychain when persist is true.
 func (m *Manager) SetSecret(dsID, field, value string, persist bool) error {
 	if m == nil {
 		return errors.New("secrets manager is nil")
 	}
-	dsID = strings.TrimSpace(dsID)
+	var err error
+	dsID, err = validateSecretDSID(dsID)
+	if err != nil {
+		return err
+	}
 	field = strings.TrimSpace(field)
-	if dsID == "" || field == "" {
-		return errors.New("data source id and secret field are required")
+	if field == "" {
+		return errors.New("secret field is required")
 	}
 
 	m.mu.Lock()
@@ -118,9 +133,13 @@ func (m *Manager) GetSecret(dsID, field string, allowKeychain bool) (string, boo
 	if m == nil {
 		return "", false, nil
 	}
-	dsID = strings.TrimSpace(dsID)
+	var err error
+	dsID, err = validateSecretDSID(dsID)
+	if err != nil {
+		return "", false, err
+	}
 	field = strings.TrimSpace(field)
-	if dsID == "" || field == "" {
+	if field == "" {
 		return "", false, nil
 	}
 
@@ -148,14 +167,16 @@ func (m *Manager) GetSecret(dsID, field string, allowKeychain bool) (string, boo
 
 // SaveCredentials stores non-empty fields in creds into the session cache and,
 // when savePassword is true, into the host OS Keychain. When savePassword is false,
-// previously persisted keychain entries for dsID are removed so credentials are not retained.
+// previously persisted keychain entries for all credential fields of dsID (including
+// ssl_key_passphrase) are removed so credentials are not retained.
 func (m *Manager) SaveCredentials(dsID string, creds model.Credentials, savePassword bool) error {
 	if m == nil {
 		return errors.New("secrets manager is nil")
 	}
-	dsID = strings.TrimSpace(dsID)
-	if dsID == "" {
-		return errors.New("data source id is required")
+	var err error
+	dsID, err = validateSecretDSID(dsID)
+	if err != nil {
+		return err
 	}
 
 	pairs := []struct {
@@ -173,10 +194,14 @@ func (m *Manager) SaveCredentials(dsID string, creds model.Credentials, savePass
 			if err := m.SetSecret(dsID, p.field, p.value, savePassword); err != nil && firstErr == nil {
 				firstErr = err
 			}
-		} else if !savePassword && m.client != nil {
-			// Ensure stale persisted entries are purged when SavePassword is disabled.
+		}
+		if !savePassword && m.client != nil {
+			// Ensure stale persisted entries are purged whenever SavePassword is disabled.
 			_ = m.client.SecretsDelete(Key(dsID, p.field))
 		}
+	}
+	if !savePassword && m.client != nil {
+		_ = m.client.SecretsDelete(Key(dsID, FieldSSLKeyPassphrase))
 	}
 	return firstErr
 }
@@ -213,9 +238,10 @@ func (m *Manager) DeleteDataSource(dsID string) error {
 	if m == nil {
 		return nil
 	}
-	dsID = strings.TrimSpace(dsID)
-	if dsID == "" {
-		return nil
+	var err error
+	dsID, err = validateSecretDSID(dsID)
+	if err != nil {
+		return err
 	}
 	m.ClearSession(dsID)
 

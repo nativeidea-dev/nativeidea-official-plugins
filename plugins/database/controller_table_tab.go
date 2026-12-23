@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -189,27 +190,33 @@ func (c *databaseController) handleTableTabEvent(tabID string, ev pluginapi.View
 		if ev.ColumnKey == "" {
 			return nil
 		}
-		c.mu.Lock()
-		tab, ok := c.tableTabs[tabID]
-		if !ok {
+		colKey, desc := ev.ColumnKey, ev.Descending
+		c.confirmDiscardTableEdits(tabID, func() {
+			c.mu.Lock()
+			tab, ok := c.tableTabs[tabID]
+			if !ok {
+				c.mu.Unlock()
+				return
+			}
+			tab.SortSpec = []driver.SortSpec{{Column: colKey, Desc: desc}}
+			tab.Grid.Sort = &pluginapi.ViewTableSort{ColumnKey: colKey, Descending: desc}
+			tab.PageOffset = 0
+			tab.Grid.Delta = model.GridEditDelta{}
+			tab.Grid.Loading = true
+			gridSnap := tab.Grid
 			c.mu.Unlock()
-			return nil
-		}
-		tab.SortSpec = []driver.SortSpec{{Column: ev.ColumnKey, Desc: ev.Descending}}
-		tab.Grid.Sort = &pluginapi.ViewTableSort{ColumnKey: ev.ColumnKey, Descending: ev.Descending}
-		tab.PageOffset = 0
-		tab.Grid.Loading = true
-		gridSnap := tab.Grid
-		c.mu.Unlock()
 
-		c.pushTableTabIncremental(tabID, gridSnap, false)
-		c.goAsync(func(ctx context.Context) {
-			c.loadTableTabPage(ctx, tabID)
+			c.pushTableTabIncremental(tabID, gridSnap, false)
+			c.goAsync(func(ctx context.Context) {
+				c.loadTableTabPage(ctx, tabID)
+			})
 		})
 		return nil
 
 	case pluginapi.ViewEventLoadMore:
-		c.stepTableTabPage(tabID, 1)
+		c.confirmDiscardTableEdits(tabID, func() {
+			c.stepTableTabPage(tabID, 1)
+		})
 		return nil
 
 	case pluginapi.ViewEventSelect:
@@ -254,24 +261,33 @@ func (c *databaseController) handleTableTabEvent(tabID string, ev pluginapi.View
 			act = ev.NodeID
 		}
 		if act == ui.GridActWhereFilter {
-			c.mu.Lock()
-			tab, ok := c.tableTabs[tabID]
-			if !ok {
-				c.mu.Unlock()
-				return nil
-			}
-			tab.Grid.WhereFilter = ev.Value
+			filterVal := ev.Value
 			if ev.EventType == pluginapi.ViewEventSubmit {
-				tab.PageOffset = 0
-				tab.Grid.Loading = true
-			}
-			gridSnap := tab.Grid
-			c.mu.Unlock()
-			if ev.EventType == pluginapi.ViewEventSubmit {
-				c.pushTableTabIncremental(tabID, gridSnap, false)
-				c.goAsync(func(ctx context.Context) {
-					c.loadTableTabPage(ctx, tabID)
+				c.confirmDiscardTableEdits(tabID, func() {
+					c.mu.Lock()
+					tab, ok := c.tableTabs[tabID]
+					if !ok {
+						c.mu.Unlock()
+						return
+					}
+					tab.Grid.WhereFilter = filterVal
+					tab.PageOffset = 0
+					tab.Grid.Delta = model.GridEditDelta{}
+					tab.Grid.Loading = true
+					gridSnap := tab.Grid
+					c.mu.Unlock()
+
+					c.pushTableTabIncremental(tabID, gridSnap, false)
+					c.goAsync(func(ctx context.Context) {
+						c.loadTableTabPage(ctx, tabID)
+					})
 				})
+			} else {
+				c.mu.Lock()
+				if tab, ok := c.tableTabs[tabID]; ok {
+					tab.Grid.WhereFilter = filterVal
+				}
+				c.mu.Unlock()
 			}
 		} else if act == ui.GridActPageSize || act == ui.GridActExportFormat {
 			c.handleTableTabToolbarAction(tabID, act, ev.Value)
@@ -296,37 +312,55 @@ func (c *databaseController) handleTableTabEvent(tabID string, ev pluginapi.View
 func (c *databaseController) handleTableTabToolbarAction(tabID, act, value string) {
 	switch act {
 	case ui.GridActPrevPage:
-		c.stepTableTabPage(tabID, -1)
+		c.confirmDiscardTableEdits(tabID, func() {
+			c.stepTableTabPage(tabID, -1)
+		})
 	case ui.GridActNextPage:
-		c.stepTableTabPage(tabID, 1)
+		c.confirmDiscardTableEdits(tabID, func() {
+			c.stepTableTabPage(tabID, 1)
+		})
 	case ui.GridActPageSize:
 		if sz, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && sz > 0 {
+			c.confirmDiscardTableEdits(tabID, func() {
+				c.mu.Lock()
+				if tab, ok := c.tableTabs[tabID]; ok {
+					tab.Grid.PageSize = sz
+					tab.PageOffset = 0
+					tab.Grid.Delta = model.GridEditDelta{}
+					tab.Grid.Loading = true
+				}
+				c.mu.Unlock()
+				c.goAsync(func(ctx context.Context) {
+					c.loadTableTabPage(ctx, tabID)
+				})
+			})
+		}
+	case ui.GridActWhereFilter:
+		filterVal := value
+		c.confirmDiscardTableEdits(tabID, func() {
 			c.mu.Lock()
 			if tab, ok := c.tableTabs[tabID]; ok {
-				tab.Grid.PageSize = sz
+				tab.Grid.WhereFilter = filterVal
 				tab.PageOffset = 0
+				tab.Grid.Delta = model.GridEditDelta{}
 				tab.Grid.Loading = true
 			}
 			c.mu.Unlock()
 			c.goAsync(func(ctx context.Context) {
 				c.loadTableTabPage(ctx, tabID)
 			})
-		}
-	case ui.GridActWhereFilter:
-		c.mu.Lock()
-		if tab, ok := c.tableTabs[tabID]; ok {
-			tab.Grid.WhereFilter = value
-			tab.PageOffset = 0
-			tab.Grid.Loading = true
-		}
-		c.mu.Unlock()
-		c.goAsync(func(ctx context.Context) {
-			c.loadTableTabPage(ctx, tabID)
 		})
 	case ui.GridActRefresh:
-		c.setTableTabLoading(tabID, true)
-		c.goAsync(func(ctx context.Context) {
-			c.loadTableTabPage(ctx, tabID)
+		c.confirmDiscardTableEdits(tabID, func() {
+			c.mu.Lock()
+			if tab, ok := c.tableTabs[tabID]; ok {
+				tab.Grid.Delta = model.GridEditDelta{}
+			}
+			c.mu.Unlock()
+			c.setTableTabLoading(tabID, true)
+			c.goAsync(func(ctx context.Context) {
+				c.loadTableTabPage(ctx, tabID)
+			})
 		})
 	case ui.GridActAddRow:
 		c.stageTableRowInsert(tabID)
@@ -450,6 +484,40 @@ func (c *databaseController) handleTableTabContextMenu(tabID string, ev pluginap
 	}
 }
 
+func (c *databaseController) confirmDiscardTableEdits(tabID string, proceed func()) {
+	c.mu.RLock()
+	tab, ok := c.tableTabs[tabID]
+	dirty := ok && !tab.Grid.Delta.IsEmpty()
+	c.mu.RUnlock()
+	if !dirty {
+		proceed()
+		return
+	}
+
+	msg := c.messages()
+	_, _ = c.client.ShowModalDialog(pluginapi.ShowModalDialogRequest{
+		ID:      ui.DialogIDConfirmDiscard,
+		Title:   "Unsaved Table Changes",
+		Message: "You have uncommitted inline edits in this table. Discard changes and continue?",
+		Width:   460,
+		Buttons: []pluginapi.ModalDialogButton{
+			{ID: ui.DialogBtnCancel, Label: msg.T(i18n.KeyDialogBtnCancel)},
+			{ID: "discard", Label: "Discard & Continue", Danger: true},
+		},
+	}, func(res pluginapi.ModalDialogResult) error {
+		if res.Cancelled || res.ButtonID != "discard" {
+			return nil
+		}
+		c.mu.Lock()
+		if t, exists := c.tableTabs[tabID]; exists {
+			t.Grid.Delta = model.GridEditDelta{}
+		}
+		c.mu.Unlock()
+		proceed()
+		return nil
+	})
+}
+
 func (c *databaseController) stepTableTabPage(tabID string, dir int64) {
 	c.mu.Lock()
 	tab, ok := c.tableTabs[tabID]
@@ -457,11 +525,33 @@ func (c *databaseController) stepTableTabPage(tabID string, dir int64) {
 		c.mu.Unlock()
 		return
 	}
-	next := tab.PageOffset + dir*int64(tab.Grid.PageSize)
+	pageSize := int64(tab.Grid.PageSize)
+	if pageSize <= 0 {
+		pageSize = model.DefaultPageSize
+	}
+	next := tab.PageOffset + dir*pageSize
 	if next < 0 {
 		next = 0
 	}
+	if dir > 0 && tab.Grid.Result != nil {
+		res := tab.Grid.Result
+		if !res.HasMore {
+			if res.TotalRows >= 0 && next >= res.TotalRows {
+				c.mu.Unlock()
+				return
+			}
+			if res.TotalRows < 0 && next >= res.PageOffset+int64(len(res.Rows)) {
+				c.mu.Unlock()
+				return
+			}
+		}
+	}
+	if next == tab.PageOffset && dir < 0 {
+		c.mu.Unlock()
+		return
+	}
 	tab.PageOffset = next
+	tab.Grid.Delta = model.GridEditDelta{}
 	tab.Grid.Loading = true
 	gridSnap := tab.Grid
 	c.mu.Unlock()
@@ -714,39 +804,76 @@ func extractRowKeyValues(res *model.QueryResult, rowIdx int) map[string]model.Ce
 	return keys
 }
 
+const maxTableExportRows = 100000
+
 func (c *databaseController) triggerExportTable(dsID, schema, table string, format export.Format) {
-	ext := exportExtension(format)
-	defaultName := table + "." + ext
-	_, _ = c.client.ChooseSaveDestination(pluginapi.ChooseSaveDestinationRequest{
-		Title:       "Export Table Data",
-		DefaultName: defaultName,
-		Filters: []pluginapi.FileDialogFilter{
-			{Name: strings.ToUpper(ext), Extensions: []string{ext}},
-		},
-	}, func(res pluginapi.ChooseSaveDestinationResult) error {
-		if res.Cancelled || strings.TrimSpace(res.Path) == "" {
-			return nil
-		}
-		dest := res.Path
-		c.goAsync(func(ctx context.Context) {
-			sess, ds, err := c.ensureSession(ctx, dsID)
-			if err != nil {
-				c.showErrorBalloon(err.Error())
-				return
+	c.runWithTrustCheck(dsID, func() {
+		ext := exportExtension(format)
+		defaultName := table + "." + ext
+		_, _ = c.client.ChooseSaveDestination(pluginapi.ChooseSaveDestinationRequest{
+			Title:       "Export Table Data",
+			DefaultName: defaultName,
+			Filters: []pluginapi.FileDialogFilter{
+				{Name: strings.ToUpper(ext), Extensions: []string{ext}},
+			},
+		}, func(res pluginapi.ChooseSaveDestinationResult) error {
+			if res.Cancelled || strings.TrimSpace(res.Path) == "" {
+				return nil
 			}
-			qr, err := sess.QueryTablePage(ctx, driver.TablePageRequest{
-				Schema: schema,
-				Table:  table,
-				Limit:  model.MaxPageSize,
-				Offset: 0,
+			dest := res.Path
+			c.goAsync(func(ctx context.Context) {
+				sess, ds, err := c.ensureSession(ctx, dsID)
+				if err != nil {
+					c.showErrorBalloon(err.Error())
+					return
+				}
+				var combined *model.QueryResult
+				var offset int64
+				truncated := false
+				for {
+					limit := model.MaxPageSize
+					if combined != nil {
+						remaining := maxTableExportRows - len(combined.Rows)
+						if remaining <= 0 {
+							truncated = true
+							break
+						}
+						if remaining < limit {
+							limit = remaining
+						}
+					}
+					page, err := sess.QueryTablePage(ctx, driver.TablePageRequest{
+						Schema: schema,
+						Table:  table,
+						Limit:  limit,
+						Offset: offset,
+					})
+					if err != nil {
+						c.showErrorBalloon(err.Error())
+						return
+					}
+					if combined == nil {
+						combined = page
+					} else {
+						combined.Rows = append(combined.Rows, page.Rows...)
+						combined.HasMore = page.HasMore
+					}
+					if !page.HasMore || len(page.Rows) == 0 {
+						break
+					}
+					offset += int64(len(page.Rows))
+					if len(combined.Rows) >= maxTableExportRows {
+						truncated = true
+						break
+					}
+				}
+				if combined == nil {
+					return
+				}
+				c.writeExportFile(dest, ds.Engine, schema, table, combined, format, truncated)
 			})
-			if err != nil {
-				c.showErrorBalloon(err.Error())
-				return
-			}
-			c.writeExportFile(dest, ds.Engine, schema, table, qr, format)
+			return nil
 		})
-		return nil
 	})
 }
 
@@ -765,6 +892,7 @@ func (c *databaseController) triggerExportResult(dsID, schema, table string, qr 
 		engine = model.EnginePostgres
 	}
 
+	pendingResult := qr
 	_, _ = c.client.ChooseSaveDestination(pluginapi.ChooseSaveDestinationRequest{
 		Title:       c.messages().T(i18n.KeyGridExport),
 		DefaultName: base + "." + ext,
@@ -772,40 +900,76 @@ func (c *databaseController) triggerExportResult(dsID, schema, table string, qr 
 			{Name: strings.ToUpper(ext), Extensions: []string{ext}},
 		},
 	}, func(res pluginapi.ChooseSaveDestinationResult) error {
-		if res.Cancelled || strings.TrimSpace(res.Path) == "" {
+		result := pendingResult
+		pendingResult = nil // release reference immediately so large QueryResults are never retained
+		if res.Cancelled || strings.TrimSpace(res.Path) == "" || result == nil {
 			return nil
 		}
 		dest := res.Path
 		c.goAsync(func(_ context.Context) {
-			c.writeExportFile(dest, engine, schema, table, qr, format)
+			c.writeExportFile(dest, engine, schema, table, result, format, false)
 		})
 		return nil
 	})
 }
 
-func (c *databaseController) writeExportFile(dest string, engine model.Engine, schema, table string, qr *model.QueryResult, format export.Format) {
-	f, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+func (c *databaseController) writeExportFile(dest string, engine model.Engine, schema, table string, qr *model.QueryResult, format export.Format, truncated bool) {
+	dir := filepath.Dir(dest)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		c.showErrorBalloon(err.Error())
+		return
+	}
+
+	tmp, err := os.CreateTemp(dir, ".export-*.tmp")
 	if err != nil {
 		c.showErrorBalloon(err.Error())
 		return
 	}
-	err = export.Export(f, qr, export.Options{
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := export.Export(tmp, qr, export.Options{
 		Format:     format,
 		Engine:     engine,
 		Schema:     schema,
 		Table:      table,
 		PrettyJSON: true,
-	})
-	closeErr := f.Close()
-	if err != nil {
+	}); err != nil {
+		_ = tmp.Close()
 		c.showErrorBalloon(err.Error())
 		return
 	}
-	if closeErr != nil {
-		c.showErrorBalloon(closeErr.Error())
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		c.showErrorBalloon(err.Error())
 		return
 	}
-	c.showInfoBalloon(c.messages().T(i18n.KeyGridExportSuccess, len(qr.Rows), dest), pluginapi.SeveritySuccess)
+	if err := tmp.Close(); err != nil {
+		c.showErrorBalloon(err.Error())
+		return
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		c.showErrorBalloon(err.Error())
+		return
+	}
+	if err := os.Rename(tmpPath, dest); err != nil {
+		c.showErrorBalloon(err.Error())
+		return
+	}
+	cleanup = false
+
+	msg := c.messages().T(i18n.KeyGridExportSuccess, len(qr.Rows), dest)
+	sev := pluginapi.SeveritySuccess
+	if truncated {
+		msg += fmt.Sprintf(" (capped at %d rows; table has additional rows)", maxTableExportRows)
+		sev = pluginapi.SeverityWarning
+	}
+	c.showInfoBalloon(msg, sev)
 }
 
 func parseExportFormat(label string) export.Format {

@@ -178,6 +178,7 @@ type Session struct {
 
 	opMu sync.Mutex // serializes single-connection pgx operations
 	tx   pgTx
+	inTx atomic.Bool
 
 	cancelSeq     atomic.Uint64
 	cancelMu      sync.Mutex
@@ -998,6 +999,7 @@ func (s *Session) Begin(ctx context.Context) error {
 		return err
 	}
 	s.tx = tx
+	s.inTx.Store(true)
 	return nil
 }
 
@@ -1010,6 +1012,7 @@ func (s *Session) Commit(ctx context.Context) error {
 	}
 	tx := s.tx
 	s.tx = nil
+	s.inTx.Store(false)
 	return tx.Commit(ctx)
 }
 
@@ -1022,14 +1025,13 @@ func (s *Session) Rollback(ctx context.Context) error {
 	}
 	tx := s.tx
 	s.tx = nil
+	s.inTx.Store(false)
 	return tx.Rollback(ctx)
 }
 
-// InTransaction reports whether a manual transaction is active.
+// InTransaction reports whether a manual transaction is active without acquiring opMu.
 func (s *Session) InTransaction() bool {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
-	return s.tx != nil
+	return s.inTx.Load()
 }
 
 // Cancel sends a PostgreSQL server-side CancelRequest first, then cancels all active local query contexts.
@@ -1080,6 +1082,7 @@ func (s *Session) Close() error {
 	if s.tx != nil {
 		_ = s.tx.Rollback(ctx)
 		s.tx = nil
+		s.inTx.Store(false)
 	}
 	return s.conn.Close(ctx)
 }
