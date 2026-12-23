@@ -19,6 +19,7 @@ import (
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/driver"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/driver/mysql"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/driver/postgres"
+	redisdrv "github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/driver/redis"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/driver/sqlite"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/export"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/i18n"
@@ -100,6 +101,9 @@ type tableTabState struct {
 	DataSourceID string
 	Schema       string
 	Table        string
+	IsRedisKey   bool
+	RedisKeyType string
+	RedisKeyMeta *redisdrv.KeyMeta
 	SortSpec     []driver.SortSpec
 	Grid         ui.GridState
 	PageOffset   int64
@@ -136,6 +140,7 @@ type databaseController struct {
 	dataSources []model.DataSourceConfig
 	statuses    map[string]ui.DataSourceStatus
 	catalogs    map[string]*model.SchemaCatalog
+	redisPages  map[string]*redisdrv.KeyScanPage // keyed by dsID + ":" + dbName
 	conns       map[string]*activeConnection
 	activeDSID  string
 
@@ -157,6 +162,7 @@ func newDatabaseController(client *pluginapi.Client, initCfg pluginapi.InitConfi
 	reg.Register(sqlite.NewDriver())
 	reg.Register(postgres.NewDriver())
 	reg.Register(mysql.NewDriver())
+	reg.Register(redisdrv.NewDriver())
 
 	dataDir := strings.TrimSpace(initCfg.DataDir)
 	cacheDir := strings.TrimSpace(initCfg.CacheDir)
@@ -185,6 +191,7 @@ func newDatabaseController(client *pluginapi.Client, initCfg pluginapi.InitConfi
 		settings:         defaultPluginSettings(),
 		statuses:         make(map[string]ui.DataSourceStatus),
 		catalogs:         make(map[string]*model.SchemaCatalog),
+		redisPages:       make(map[string]*redisdrv.KeyScanPage),
 		conns:            make(map[string]*activeConnection),
 		activeQuery:      make(map[string]activeQueryEntry),
 		explorerExpanded: make(map[string]bool),
@@ -296,10 +303,17 @@ func (c *databaseController) activate() error {
 		return err
 	}
 
-	// Attach SQL editor toolbar to .sql buffers & consoles.
+	// Attach SQL & Redis editor toolbars to .sql / .redis buffers & consoles.
 	if _, err := c.client.SetEditorToolbar(pluginapi.SetEditorToolbarRequest{
 		ID:         ui.EditorToolbarSQLID,
 		LanguageID: "sql",
+		Items:      c.buildSQLToolbarItems(""),
+	}, c.handleConsoleToolbarEvent); err != nil {
+		return err
+	}
+	if _, err := c.client.SetEditorToolbar(pluginapi.SetEditorToolbarRequest{
+		ID:         ui.EditorToolbarRedisID,
+		LanguageID: "redis",
 		Items:      c.buildSQLToolbarItems(""),
 	}, c.handleConsoleToolbarEvent); err != nil {
 		return err
@@ -419,8 +433,8 @@ func (c *databaseController) registerActions() error {
 				ID:          actionNewDataSource,
 				Title:       "Database: New Data Source...",
 				Menu:        "Tools",
-				Keywords:    []string{"database", "datasource", "connection", "postgres", "mysql", "sqlite"},
-				Description: "Configure a new PostgreSQL, MySQL/MariaDB, or SQLite data source",
+				Keywords:    []string{"database", "datasource", "connection", "postgres", "mysql", "sqlite", "redis"},
+				Description: "Configure a new PostgreSQL, MySQL/MariaDB, SQLite, or Redis data source",
 			},
 			handler: func(ev pluginapi.ActionInvokeEvent) (pluginapi.ActionInvokeResult, error) {
 				c.openDataSourceDialog("")
@@ -740,20 +754,29 @@ func (c *databaseController) snapshotExplorerState() ui.ExplorerState {
 	for k, v := range c.catalogs {
 		catalogs[k] = v
 	}
+	redisPages := make(map[string]*redisdrv.KeyScanPage, len(c.redisPages))
+	for k, v := range c.redisPages {
+		if v != nil {
+			cp := *v
+			cp.Keys = append([]redisdrv.KeyMeta(nil), v.Keys...)
+			redisPages[k] = &cp
+		}
+	}
 	expanded := make(map[string]bool, len(c.explorerExpanded))
 	for k, v := range c.explorerExpanded {
 		expanded[k] = v
 	}
 
 	return ui.ExplorerState{
-		DataSources: dsCopy,
-		Statuses:    statuses,
-		Catalogs:    catalogs,
-		Expanded:    expanded,
-		SelectedID:  c.explorerSelected,
-		Filter:      c.explorerFilter,
-		ShowFilter:  c.showFilter,
-		HasMybatisX: c.hasMybatisX,
+		DataSources:   dsCopy,
+		Statuses:      statuses,
+		Catalogs:      catalogs,
+		RedisKeyPages: redisPages,
+		Expanded:      expanded,
+		SelectedID:    c.explorerSelected,
+		Filter:        c.explorerFilter,
+		ShowFilter:    c.showFilter,
+		HasMybatisX:   c.hasMybatisX,
 	}
 }
 
@@ -841,10 +864,16 @@ func (c *databaseController) buildStatusBarItem() pluginapi.SetStatusBarItemRequ
 		stateLabel = "Connected"
 	}
 
+	msg := c.messages()
+	prefix := ""
+	if envLabel := ui.EnvTagLabel(ds.ColorTag, msg); envLabel != "" {
+		prefix = "[" + envLabel + "] "
+	}
+
 	return pluginapi.SetStatusBarItemRequest{
 		ID:       statusBarID,
-		Text:     fmt.Sprintf("DB: %s (%s)", ds.Name, stateLabel),
-		Tooltip:  fmt.Sprintf("%s [%s] — %s", ds.Name, ds.Engine.DisplayName(), stateLabel),
+		Text:     fmt.Sprintf("DB: %s%s (%s)", prefix, ds.Name, stateLabel),
+		Tooltip:  fmt.Sprintf("%s%s [%s] — %s", prefix, ds.Name, ds.Engine.DisplayName(), stateLabel),
 		ActionID: actionOpenExplorer,
 	}
 }
@@ -1037,10 +1066,37 @@ func (c *databaseController) introspectDataSource(ctx context.Context, dsID stri
 		return
 	}
 
-	for i := range schemas {
-		tables, terr := sess.IntrospectTables(ctx, schemas[i].Name)
-		if terr == nil {
-			schemas[i].Tables = tables
+	newRedisPages := make(map[string]*redisdrv.KeyScanPage)
+	if rs, isRedis := sess.(*redisdrv.Session); isRedis {
+		for i := range schemas {
+			dbIdx, perr := redisdrv.ParseDBIndex(schemas[i].Name)
+			if perr != nil {
+				continue
+			}
+			// Scan the first bounded page for the default DB and up to 4 discovered DBs.
+			if schemas[i].IsDefault || i < 4 {
+				page, serr := rs.ScanKeys(ctx, dbIdx, "*", 0, redisdrv.DefaultScanLimit)
+				if serr == nil && page != nil {
+					newRedisPages[dsID+":"+schemas[i].Name] = page
+					tables := make([]model.TableInfo, 0, len(page.Keys))
+					for _, km := range page.Keys {
+						tables = append(tables, model.TableInfo{
+							Schema:  schemas[i].Name,
+							Name:    km.Key,
+							Kind:    model.TableKindTable,
+							Comment: km.Type,
+						})
+					}
+					schemas[i].Tables = tables
+				}
+			}
+		}
+	} else {
+		for i := range schemas {
+			tables, terr := sess.IntrospectTables(ctx, schemas[i].Name)
+			if terr == nil {
+				schemas[i].Tables = tables
+			}
 		}
 	}
 
@@ -1056,6 +1112,16 @@ func (c *databaseController) introspectDataSource(ctx context.Context, dsID stri
 
 	c.mu.Lock()
 	c.catalogs[dsID] = catalog
+	if ds.Engine == model.EngineRedis {
+		for k := range c.redisPages {
+			if strings.HasPrefix(k, dsID+":") {
+				delete(c.redisPages, k)
+			}
+		}
+		for k, p := range newRedisPages {
+			c.redisPages[k] = p
+		}
+	}
 	c.statuses[dsID] = ui.DataSourceStatus{Connected: true}
 	dsNodeID := ui.EncodeExplorerNodeID(ui.ExplorerNodeRef{Kind: ui.NodeKindDataSource, DataSourceID: dsID})
 	c.explorerExpanded[dsNodeID] = true
@@ -1063,14 +1129,79 @@ func (c *databaseController) introspectDataSource(ctx context.Context, dsID stri
 		if sc.IsDefault {
 			scNodeID := ui.EncodeExplorerNodeID(ui.ExplorerNodeRef{Kind: ui.NodeKindSchema, DataSourceID: dsID, Schema: sc.Name})
 			c.explorerExpanded[scNodeID] = true
-			tblFolder := ui.EncodeExplorerNodeID(ui.ExplorerNodeRef{Kind: ui.NodeKindFolder, DataSourceID: dsID, Schema: sc.Name, Folder: "tables"})
-			c.explorerExpanded[tblFolder] = true
+			if ds.Engine != model.EngineRedis {
+				tblFolder := ui.EncodeExplorerNodeID(ui.ExplorerNodeRef{Kind: ui.NodeKindFolder, DataSourceID: dsID, Schema: sc.Name, Folder: "tables"})
+				c.explorerExpanded[tblFolder] = true
+			}
 		}
 	}
 	c.mu.Unlock()
 
 	c.refreshExplorer()
 	c.refreshSQLToolbar("")
+}
+
+func (c *databaseController) loadMoreRedisKeys(ctx context.Context, dsID, dbName string, reset bool) {
+	sess, _, err := c.ensureSession(ctx, dsID)
+	if err != nil {
+		c.showErrorBalloon(err.Error())
+		return
+	}
+	rs, ok := sess.(*redisdrv.Session)
+	if !ok {
+		return
+	}
+	dbIdx, err := redisdrv.ParseDBIndex(dbName)
+	if err != nil {
+		c.showErrorBalloon(err.Error())
+		return
+	}
+
+	pageKey := dsID + ":" + dbName
+	var cursor uint64
+	var existing []redisdrv.KeyMeta
+	if !reset {
+		c.mu.RLock()
+		if prev := c.redisPages[pageKey]; prev != nil {
+			cursor = prev.NextCursor
+			existing = append([]redisdrv.KeyMeta(nil), prev.Keys...)
+		}
+		c.mu.RUnlock()
+	}
+
+	nextPage, err := rs.ScanKeys(ctx, dbIdx, "*", cursor, redisdrv.DefaultScanLimit)
+	if err != nil {
+		c.showErrorBalloon(err.Error())
+		return
+	}
+
+	// Merge without duplicates.
+	seen := make(map[string]struct{}, len(existing)+len(nextPage.Keys))
+	merged := make([]redisdrv.KeyMeta, 0, len(existing)+len(nextPage.Keys))
+	for _, km := range existing {
+		seen[km.Key] = struct{}{}
+		merged = append(merged, km)
+	}
+	for _, km := range nextPage.Keys {
+		if _, dup := seen[km.Key]; dup {
+			continue
+		}
+		seen[km.Key] = struct{}{}
+		merged = append(merged, km)
+	}
+	sort.Slice(merged, func(i, j int) bool { return merged[i].Key < merged[j].Key })
+
+	c.mu.Lock()
+	c.redisPages[pageKey] = &redisdrv.KeyScanPage{
+		DB:         dbIdx,
+		Pattern:    nextPage.Pattern,
+		Keys:       merged,
+		NextCursor: nextPage.NextCursor,
+		HasMore:    nextPage.HasMore,
+	}
+	c.mu.Unlock()
+
+	c.refreshExplorer()
 }
 
 func (c *databaseController) introspectTableDetails(ctx context.Context, dsID, schema, table string) {
@@ -1161,6 +1292,20 @@ func (c *databaseController) handleExplorerEvent(ev pluginapi.ViewEvent) error {
 						c.introspectDataSource(ctx, ref.DataSourceID, false)
 					})
 				})
+			case ui.NodeKindSchema:
+				if ds, ok := c.getDataSource(ref.DataSourceID); ok && ds.Engine == model.EngineRedis {
+					pageKey := ref.DataSourceID + ":" + ref.Schema
+					c.mu.RLock()
+					_, loaded := c.redisPages[pageKey]
+					c.mu.RUnlock()
+					if !loaded {
+						c.runWithTrustCheck(ref.DataSourceID, func() {
+							c.goAsync(func(ctx context.Context) {
+								c.loadMoreRedisKeys(ctx, ref.DataSourceID, ref.Schema, true)
+							})
+						})
+					}
+				}
 			case ui.NodeKindTable, ui.NodeKindView:
 				c.runWithTrustCheck(ref.DataSourceID, func() {
 					c.goAsync(func(ctx context.Context) {
@@ -1183,11 +1328,18 @@ func (c *databaseController) handleExplorerEvent(ev pluginapi.ViewEvent) error {
 
 	case pluginapi.ViewEventActivate:
 		ref := ui.ParseExplorerNodeID(ev.ItemID)
-		if ref.Kind == ui.NodeKindTable || ref.Kind == ui.NodeKindView {
+		switch ref.Kind {
+		case ui.NodeKindTable, ui.NodeKindView, ui.NodeKindRedisKey:
 			c.runWithTrustCheck(ref.DataSourceID, func() {
 				c.openTableEditorTab(ref.DataSourceID, ref.Schema, ref.Object)
 			})
-		} else if ref.Kind == ui.NodeKindDataSource {
+		case ui.NodeKindRedisLoadMore:
+			c.runWithTrustCheck(ref.DataSourceID, func() {
+				c.goAsync(func(ctx context.Context) {
+					c.loadMoreRedisKeys(ctx, ref.DataSourceID, ref.Schema, false)
+				})
+			})
+		case ui.NodeKindDataSource:
 			c.runWithTrustCheck(ref.DataSourceID, func() {
 				c.goAsync(func(ctx context.Context) {
 					c.introspectDataSource(ctx, ref.DataSourceID, false)
@@ -1288,8 +1440,38 @@ func (c *databaseController) handleExplorerAction(act string, ref ui.ExplorerNod
 
 	case ui.ExplorerActCopyQualified:
 		if ds, ok := c.getDataSource(ref.DataSourceID); ok && ref.Object != "" {
-			qualified := ds.Engine.QuoteTable(ref.Schema, ref.Object)
-			_ = c.client.WriteClipboard(qualified)
+			if ds.Engine == model.EngineRedis {
+				_ = c.client.WriteClipboard(ref.Object)
+			} else {
+				qualified := ds.Engine.QuoteTable(ref.Schema, ref.Object)
+				_ = c.client.WriteClipboard(qualified)
+			}
+		}
+
+	case ui.ExplorerActRedisInspectKey:
+		if ref.DataSourceID != "" && ref.Object != "" {
+			c.runWithTrustCheck(ref.DataSourceID, func() {
+				c.openTableEditorTab(ref.DataSourceID, ref.Schema, ref.Object)
+			})
+		}
+
+	case ui.ExplorerActRedisEditTTL:
+		if ref.DataSourceID != "" && ref.Object != "" {
+			c.openRedisTTLDialog(ref.DataSourceID, ref.Schema, ref.Object)
+		}
+
+	case ui.ExplorerActRedisDeleteKey:
+		if ref.DataSourceID != "" && ref.Object != "" {
+			c.confirmDeleteRedisKey(ref.DataSourceID, ref.Schema, ref.Object)
+		}
+
+	case ui.ExplorerActRedisLoadMore:
+		if ref.DataSourceID != "" && ref.Schema != "" {
+			c.runWithTrustCheck(ref.DataSourceID, func() {
+				c.goAsync(func(ctx context.Context) {
+					c.loadMoreRedisKeys(ctx, ref.DataSourceID, ref.Schema, false)
+				})
+			})
 		}
 
 	case ui.ExplorerActExportTable:
@@ -1486,7 +1668,7 @@ func (c *databaseController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) e
 		c.untrustedConfirmed = false
 		c.mu.Unlock()
 	case pluginapi.WorkspaceEventDocumentOpened, pluginapi.WorkspaceEventDocumentChanged, pluginapi.WorkspaceEventDocumentSaved, pluginapi.WorkspaceEventActiveChanged:
-		if ev.Document != nil && isSQLDocument(ev.Document.LanguageID, ev.Document.Path) {
+		if ev.Document != nil && (isSQLDocument(ev.Document.LanguageID, ev.Document.Path) || isRedisDocument(ev.Document.LanguageID, ev.Document.Path)) {
 			text := ev.Document.Text
 			path := ev.Document.Path
 			docID := ev.Document.ID
@@ -1544,6 +1726,13 @@ func isSQLDocument(langID, path string) bool {
 		return true
 	}
 	return strings.EqualFold(filepath.Ext(strings.TrimSpace(path)), ".sql")
+}
+
+func isRedisDocument(langID, path string) bool {
+	if strings.EqualFold(strings.TrimSpace(langID), "redis") {
+		return true
+	}
+	return strings.EqualFold(filepath.Ext(strings.TrimSpace(path)), ".redis")
 }
 
 func anyToInt(v any) int {

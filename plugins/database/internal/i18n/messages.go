@@ -146,13 +146,42 @@ const (
 	KeyNotifyRolledBack     Key = "notify.rolled_back"
 	KeyNotifyYAMLImported   Key = "notify.yaml_imported"
 	KeyNotifyYAMLExported   Key = "notify.yaml_exported"
+
+	// Phase 3: Redis Support
+	KeyRedisLoadMoreKeys     Key = "redis.explorer.load_more"
+	KeyRedisInspectKey       Key = "redis.explorer.inspect_key"
+	KeyRedisEditTTL          Key = "redis.explorer.edit_ttl"
+	KeyRedisDeleteKey        Key = "redis.explorer.delete_key"
+	KeyRedisConfirmDeleteKey Key = "redis.safety.confirm_delete_key"
+	KeyRedisTTLDialogTitle   Key = "redis.dialog.ttl.title"
+	KeyRedisTTLFieldLabel    Key = "redis.dialog.ttl.field"
+	KeyRedisTTLUpdated       Key = "redis.notify.ttl_updated"
+	KeyRedisKeyDeleted       Key = "redis.notify.key_deleted"
+	KeyRedisConsoleTitle     Key = "redis.console.title"
+	KeyRedisGutterRun        Key = "redis.console.gutter.run"
+	KeyRedisNoCommand        Key = "redis.console.no_command"
+	KeyRedisDestructiveTitle Key = "redis.safety.destructive.title"
+	KeyRedisReadOnlyBlocked  Key = "redis.safety.readonly.blocked"
+
+	// Phase 3: Connection URL / JDBC / .env Import
+	KeyDialogFieldConnectionURL Key = "dialog.field.connection_url"
+	KeyDialogBtnImportURL       Key = "dialog.btn.import_url"
+	KeyDialogURLImported        Key = "dialog.url.imported"
+	KeyDialogURLImportFailed    Key = "dialog.url.import_failed"
+
+	// Phase 3: Environment Tag Badges
+	KeyEnvBadgeProd    Key = "env.badge.prod"
+	KeyEnvBadgeStaging Key = "env.badge.staging"
+	KeyEnvBadgeDev     Key = "env.badge.dev"
+	KeyEnvBadgeLocal   Key = "env.badge.local"
+	KeyEnvTooltipProd  Key = "env.tooltip.prod"
 )
 
 var enCatalog = map[Key]string{
 	// Tool Window & Navigation
 	KeyPluginTitle:             "Database",
 	KeyExplorerTitle:           "Database Explorer",
-	KeyExplorerEmpty:           "No data sources configured yet. Click + to add a PostgreSQL, MySQL/MariaDB, or SQLite connection.",
+	KeyExplorerEmpty:           "No data sources configured yet. Click + to add a PostgreSQL, MySQL/MariaDB, SQLite, or Redis connection.",
 	KeyExplorerRefresh:         "Refresh",
 	KeyExplorerAddDataSource:   "Add Data Source",
 	KeyExplorerNewConsole:      "New Query Console",
@@ -280,13 +309,42 @@ var enCatalog = map[Key]string{
 	KeyNotifyRolledBack:     "Transaction rolled back",
 	KeyNotifyYAMLImported:   "Imported %d data source(s) from YAML",
 	KeyNotifyYAMLExported:   "Exported %d data source(s) to credential-free YAML",
+
+	// Phase 3: Redis Support
+	KeyRedisLoadMoreKeys:     "Load more keys...",
+	KeyRedisInspectKey:       "Inspect Key",
+	KeyRedisEditTTL:          "Edit TTL...",
+	KeyRedisDeleteKey:        "Delete Key",
+	KeyRedisConfirmDeleteKey: "Delete Redis key %q from %s? This operation cannot be undone.",
+	KeyRedisTTLDialogTitle:   "Edit Key TTL",
+	KeyRedisTTLFieldLabel:    "TTL in seconds (-1 to persist / remove expiration)",
+	KeyRedisTTLUpdated:       "Updated TTL for key %q",
+	KeyRedisKeyDeleted:       "Deleted Redis key %q",
+	KeyRedisConsoleTitle:     "Redis Console — %s",
+	KeyRedisGutterRun:        "Run Redis command",
+	KeyRedisNoCommand:        "No Redis command found at cursor",
+	KeyRedisDestructiveTitle: "Confirm Destructive Redis Command",
+	KeyRedisReadOnlyBlocked:  "Blocked write Redis command on read-only data source %q",
+
+	// Phase 3: Connection URL / JDBC / .env Import
+	KeyDialogFieldConnectionURL: "Connection URL / JDBC / .env",
+	KeyDialogBtnImportURL:       "Import URL",
+	KeyDialogURLImported:        "Populated connection fields from %s",
+	KeyDialogURLImportFailed:    "Failed to parse connection URL: %s",
+
+	// Phase 3: Environment Tag Badges
+	KeyEnvBadgeProd:    "PROD",
+	KeyEnvBadgeStaging: "STAGING",
+	KeyEnvBadgeDev:     "DEV",
+	KeyEnvBadgeLocal:   "LOCAL",
+	KeyEnvTooltipProd:  "Production environment — review carefully before executing changes",
 }
 
 var zhHansCatalog = map[Key]string{
 	// Tool Window & Navigation
 	KeyPluginTitle:             "数据库",
 	KeyExplorerTitle:           "数据库浏览器",
-	KeyExplorerEmpty:           "尚未配置数据源。点击 + 添加 PostgreSQL、MySQL/MariaDB 或 SQLite 连接。",
+	KeyExplorerEmpty:           "尚未配置数据源。点击 + 添加 PostgreSQL、MySQL/MariaDB、SQLite 或 Redis 连接。",
 	KeyExplorerRefresh:         "刷新",
 	KeyExplorerAddDataSource:   "添加数据源",
 	KeyExplorerNewConsole:      "新建查询控制台",
@@ -414,6 +472,35 @@ var zhHansCatalog = map[Key]string{
 	KeyNotifyRolledBack:     "事务已回滚",
 	KeyNotifyYAMLImported:   "已从 YAML 导入 %d 个数据源",
 	KeyNotifyYAMLExported:   "已导出 %d 个数据源到无凭据 YAML",
+
+	// Phase 3: Redis Support
+	KeyRedisLoadMoreKeys:     "加载更多键...",
+	KeyRedisInspectKey:       "查看键值",
+	KeyRedisEditTTL:          "编辑过期时间 (TTL)...",
+	KeyRedisDeleteKey:        "删除键",
+	KeyRedisConfirmDeleteKey: "确定删除 Redis 键 %q（所在库 %s）吗？此操作无法撤销。",
+	KeyRedisTTLDialogTitle:   "编辑键过期时间 (TTL)",
+	KeyRedisTTLFieldLabel:    "过期时间（秒，输入 -1 移除过期时间使其持久化）",
+	KeyRedisTTLUpdated:       "已更新键 %q 的过期时间",
+	KeyRedisKeyDeleted:       "已删除 Redis 键 %q",
+	KeyRedisConsoleTitle:     "Redis 控制台 — %s",
+	KeyRedisGutterRun:        "运行此 Redis 命令",
+	KeyRedisNoCommand:        "当前光标处未找到 Redis 命令",
+	KeyRedisDestructiveTitle: "确认执行破坏性 Redis 命令",
+	KeyRedisReadOnlyBlocked:  "已阻止在只读数据源 %q 上执行写入 Redis 命令",
+
+	// Phase 3: Connection URL / JDBC / .env Import
+	KeyDialogFieldConnectionURL: "连接 URL / JDBC / .env",
+	KeyDialogBtnImportURL:       "解析导入 URL",
+	KeyDialogURLImported:        "已从 %s 自动填充连接配置",
+	KeyDialogURLImportFailed:    "解析连接 URL 失败：%s",
+
+	// Phase 3: Environment Tag Badges
+	KeyEnvBadgeProd:    "PROD 生产",
+	KeyEnvBadgeStaging: "STAGING 预发",
+	KeyEnvBadgeDev:     "DEV 开发",
+	KeyEnvBadgeLocal:   "LOCAL 本地",
+	KeyEnvTooltipProd:  "生产环境 — 执行变更前请务必谨慎核对",
 }
 
 // Messages provides localized Database plugin strings in English ("en") and Simplified Chinese ("zh-Hans").

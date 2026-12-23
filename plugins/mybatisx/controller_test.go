@@ -47,6 +47,8 @@ type mockHost struct {
 	shownToolWindows []string
 	modalDialogs     []pluginapi.ShowModalDialogRequest
 	clipboard        string
+	externalActions  map[string]bool
+	executedActions  []pluginapi.ExecuteActionRequest
 }
 
 func newMockHost(projectRoot string, trusted bool, files map[string]string) *mockHost {
@@ -61,6 +63,7 @@ func newMockHost(projectRoot string, trusted bool, files map[string]string) *moc
 		gutters:         make(map[string][]pluginapi.GutterMarker),
 		diagnostics:     make(map[string][]pluginapi.EditorDiagnostic),
 		toolWindowRoots: make(map[string]pluginapi.ViewNode),
+		externalActions: make(map[string]bool),
 	}
 }
 
@@ -84,11 +87,18 @@ func (h *mockHost) InvokeHost(service, method string, payload []byte, cb plugina
 		}
 
 	case pluginapi.ServiceActions:
-		if method == pluginapi.MethodActionRegister {
+		switch method {
+		case pluginapi.MethodActionRegister:
 			var req pluginapi.RegisterActionRequest
 			_ = json.Unmarshal(payload, &req)
 			h.actions[req.ID] = cb
 			return handle, nil, nil
+		case pluginapi.MethodActionHas:
+			var req pluginapi.HasActionRequest
+			_ = json.Unmarshal(payload, &req)
+			_, registered := h.actions[req.ID]
+			out, _ := json.Marshal(pluginapi.HasActionResponse{Exists: registered || h.externalActions[req.ID]})
+			return handle, out, nil
 		}
 
 	case pluginapi.ServiceNotifications:
@@ -228,6 +238,12 @@ func (h *mockHost) InvokeHost(service, method string, payload []byte, cb plugina
 			_ = json.Unmarshal(payload, &req)
 			h.shownLocs = append(h.shownLocs, req)
 			out, _ := json.Marshal(pluginapi.ShowLocationsResponse{Shown: true})
+			return handle, out, nil
+		case pluginapi.MethodEditorExecuteAction:
+			var req pluginapi.ExecuteActionRequest
+			_ = json.Unmarshal(payload, &req)
+			h.executedActions = append(h.executedActions, req)
+			out, _ := json.Marshal(pluginapi.ExecuteActionResponse{Executed: true})
 			return handle, out, nil
 		case pluginapi.MethodEditorClipboard:
 			var req pluginapi.ClipboardRequest

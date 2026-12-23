@@ -14,6 +14,7 @@ import (
 // Stateful Data Sources & Drivers modal dialog identifiers and button IDs.
 const (
 	DialogIDDataSource     = "nativeidea.database.datasource.dialog"
+	DialogBtnImportURL     = "import_url"
 	DialogBtnTestConn      = "test_connection"
 	DialogBtnPickFile      = "pick_file"
 	DialogBtnSave          = "save"
@@ -24,6 +25,8 @@ const (
 	DialogIDDMLPreview     = "nativeidea.database.dml_preview.dialog"
 	DialogIDConfirmDestr   = "nativeidea.database.confirm_destructive.dialog"
 	DialogIDConfirmDelDS   = "nativeidea.database.confirm_delete_ds.dialog"
+	DialogIDConfirmDelKey  = "nativeidea.database.confirm_delete_key.dialog"
+	DialogIDRedisTTL       = "nativeidea.database.redis_ttl.dialog"
 	DialogIDConfirmTrust   = "nativeidea.database.confirm_restricted.dialog"
 	DialogIDConfirmDiscard = "nativeidea.database.confirm_discard_edits.dialog"
 )
@@ -57,6 +60,12 @@ func BuildDataSourceDialog(
 		Title: "General",
 		Fields: []pluginapi.SettingsField{
 			{
+				Key:         "connection_url",
+				Type:        pluginapi.FieldString,
+				Label:       msg.T(i18n.KeyDialogFieldConnectionURL),
+				Placeholder: "postgres://user:pass@host:5432/db | jdbc:mysql://... | rediss://... | DATABASE_URL=...",
+			},
+			{
 				Key:         "name",
 				Type:        pluginapi.FieldString,
 				Label:       msg.T(i18n.KeyDialogFieldName),
@@ -68,7 +77,12 @@ func BuildDataSourceDialog(
 				Type:    pluginapi.FieldSelect,
 				Label:   msg.T(i18n.KeyDialogFieldEngine),
 				Default: string(cfg.Engine),
-				Options: []string{string(model.EnginePostgres), string(model.EngineMySQL), string(model.EngineSQLite)},
+				Options: []string{
+					string(model.EnginePostgres),
+					string(model.EngineMySQL),
+					string(model.EngineSQLite),
+					string(model.EngineRedis),
+				},
 			},
 			{
 				Key:     "scope",
@@ -317,6 +331,7 @@ func BuildDataSourceDialog(
 		Width: 660,
 		Tabs:  []pluginapi.ModalDialogTab{generalTab, sshSSLTab, optionsTab},
 		Buttons: []pluginapi.ModalDialogButton{
+			{ID: DialogBtnImportURL, Label: msg.T(i18n.KeyDialogBtnImportURL), KeepOpen: true},
 			{ID: DialogBtnPickFile, Label: "Browse File...", KeepOpen: true},
 			{ID: DialogBtnTestConn, Label: msg.T(i18n.KeyDialogBtnTestConnection), KeepOpen: true},
 			{ID: DialogBtnCancel, Label: msg.T(i18n.KeyDialogBtnCancel)},

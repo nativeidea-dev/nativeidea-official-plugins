@@ -381,3 +381,71 @@ func TestPhase2EntityGeneratorRestrictedModeAndSQLLogDialogs(t *testing.T) {
 	}
 }
 
+func TestSQLLogOpenInDatabaseConsoleHandoff(t *testing.T) {
+	files := sampleSpringMyBatisProject()
+	host := newMockHost("/workspace/demo", true, files)
+	host.externalActions[actionDatabaseOpenConsoleWithSQL] = true
+
+	ctrl := newMybatisXController(pluginapi.NewClient(host))
+	if err := ctrl.activate(); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	defer ctrl.deactivate()
+
+	// Feed a MyBatis log pair so an entry appears in SQL Log.
+	logEv, _ := json.Marshal(pluginapi.RunOutputEvent{
+		SessionID: "run-1",
+		Stream:    "stdout",
+		Text: "==>  Preparing: SELECT id, user_name FROM t_user WHERE id = ?\n" +
+			"==> Parameters: 42(Long)\n",
+	})
+	if _, err := host.runOutCB(logEv); err != nil {
+		t.Fatalf("runOutCB: %v", err)
+	}
+
+	root := host.toolWindowRoots[sqllog.ToolWindowID]
+	foundBtn := false
+	for _, ch := range root.Children[1].Children {
+		if ch.ID == "btn_open_in_console" && !ch.Disabled {
+			foundBtn = true
+		}
+	}
+	if !foundBtn {
+		t.Fatalf("expected enabled btn_open_in_console in SQL Log toolbar when database plugin is present")
+	}
+
+	// Verify toolbar "Open in Database Console" dispatches nativeidea.database.openConsoleWithSql.
+	evOpen, _ := json.Marshal(pluginapi.ViewEvent{
+		ToolWindowID: sqllog.ToolWindowID,
+		ActionID:     sqllog.ViewActionOpenLatestInConsole,
+	})
+	if _, err := host.toolWinCB[sqllog.ToolWindowID](evOpen); err != nil {
+		t.Fatalf("open latest in console: %v", err)
+	}
+	if len(host.executedActions) != 1 || host.executedActions[0].ActionID != actionDatabaseOpenConsoleWithSQL {
+		t.Fatalf("expected ExecuteActionWithArgs for %s, got %+v", actionDatabaseOpenConsoleWithSQL, host.executedActions)
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(host.executedActions[0].Args, &payload); err != nil {
+		t.Fatalf("unmarshal handoff args: %v", err)
+	}
+	gotSQL := strings.Join(strings.Fields(payload["sql"]), " ")
+	if !strings.Contains(gotSQL, "SELECT id, user_name FROM t_user WHERE id = 42") {
+		t.Fatalf("unexpected handed-off SQL: %q", payload["sql"])
+	}
+
+	// Verify per-entry context menu handoff also works.
+	entries := ctrl.sqlLog.Entries()
+	evMenu, _ := json.Marshal(pluginapi.ViewEvent{
+		ToolWindowID: sqllog.ToolWindowID,
+		EventType:    pluginapi.ViewEventContextMenu,
+		ItemID:       entries[0].ID,
+		MenuItemID:   sqllog.ViewActionOpenEntryInConsole,
+	})
+	if _, err := host.toolWinCB[sqllog.ToolWindowID](evMenu); err != nil {
+		t.Fatalf("context menu open in console: %v", err)
+	}
+	if len(host.executedActions) != 2 {
+		t.Fatalf("expected 2 handoff executions, got %d", len(host.executedActions))
+	}
+}

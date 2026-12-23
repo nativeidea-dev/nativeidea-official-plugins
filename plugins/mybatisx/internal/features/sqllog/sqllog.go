@@ -16,13 +16,15 @@ import (
 const (
 	ToolWindowID = "nativeidea.mybatisx.sqlLog"
 
-	ViewActionFilter        = "mybatisx.sqllog.filter"
-	ViewActionClearFilter   = "mybatisx.sqllog.clearFilter"
-	ViewActionPaste         = "mybatisx.sqllog.paste"
-	ViewActionFromClipboard = "mybatisx.sqllog.fromClipboard"
-	ViewActionCopyLatest    = "mybatisx.sqllog.copyLatest"
-	ViewActionCopyEntry     = "mybatisx.sqllog.copyEntry"
-	ViewActionClear         = "mybatisx.sqllog.clear"
+	ViewActionFilter              = "mybatisx.sqllog.filter"
+	ViewActionClearFilter         = "mybatisx.sqllog.clearFilter"
+	ViewActionPaste               = "mybatisx.sqllog.paste"
+	ViewActionFromClipboard       = "mybatisx.sqllog.fromClipboard"
+	ViewActionCopyLatest          = "mybatisx.sqllog.copyLatest"
+	ViewActionCopyEntry           = "mybatisx.sqllog.copyEntry"
+	ViewActionOpenLatestInConsole = "mybatisx.sqllog.openLatestInConsole"
+	ViewActionOpenEntryInConsole  = "mybatisx.sqllog.openEntryInConsole"
+	ViewActionClear               = "mybatisx.sqllog.clear"
 
 	defaultMaxEntries     = 500
 	defaultMaxParams      = 1000
@@ -70,15 +72,16 @@ type pendingSQL struct {
 // Manager captures streaming Run/Test logs, pairs Preparing/Parameters/Total/Updates
 // across concurrent threads/sessions, and renders the native SQL Log tool window.
 type Manager struct {
-	mu           sync.Mutex
-	maxEntries   int
-	maxParams    int
-	nextSeq      int
-	filter       string
-	entries      []Entry
-	lineBuffers  map[string]string
-	pending      map[string]*pendingSQL // key: session|thread|logger
-	lastEntryKey map[string]string      // key: session|thread|logger -> entry ID (for Total/Updates)
+	mu                 sync.Mutex
+	maxEntries         int
+	maxParams          int
+	nextSeq            int
+	filter             string
+	hasDatabaseConsole bool
+	entries            []Entry
+	lineBuffers        map[string]string
+	pending            map[string]*pendingSQL // key: session|thread|logger
+	lastEntryKey       map[string]string      // key: session|thread|logger -> entry ID (for Total/Updates)
 }
 
 // NewManager creates an initialized SQL Log manager.
@@ -408,12 +411,21 @@ func (m *Manager) LatestVisible() (Entry, bool) {
 	return vis[len(vis)-1], true
 }
 
+// SetHasDatabaseConsole toggles the optional "Open in Database Console" handoff controls
+// when the official nativeidea.database plugin is installed.
+func (m *Manager) SetHasDatabaseConsole(available bool) {
+	m.mu.Lock()
+	m.hasDatabaseConsole = available
+	m.mu.Unlock()
+}
+
 // BuildToolWindowRoot constructs the declarative native NSGo ViewNode tree for the SQL Log tool window.
 func (m *Manager) BuildToolWindowRoot(locale string) pluginapi.ViewNode {
 	m.mu.Lock()
 	vis := m.visibleEntriesLocked()
 	total := len(m.entries)
 	filter := m.filter
+	hasDBConsole := m.hasDatabaseConsole
 	m.mu.Unlock()
 
 	msg := i18n.New(locale)
@@ -432,6 +444,17 @@ func (m *Manager) BuildToolWindowRoot(locale string) pluginapi.ViewNode {
 		pluginapi.ViewNode{ID: "btn_paste", Type: pluginapi.NodeButton, Text: msg.SQLLogBtnPaste(), ActionID: ViewActionPaste},
 		pluginapi.ViewNode{ID: "btn_clipboard", Type: pluginapi.NodeButton, Text: msg.SQLLogBtnClipboard(), ActionID: ViewActionFromClipboard},
 		pluginapi.ViewNode{ID: "btn_copy_latest", Type: pluginapi.NodeButton, Text: msg.SQLLogBtnCopyLatest(), ActionID: ViewActionCopyLatest, Disabled: len(vis) == 0},
+	)
+	if hasDBConsole {
+		toolbarChildren = append(toolbarChildren, pluginapi.ViewNode{
+			ID:       "btn_open_in_console",
+			Type:     pluginapi.NodeButton,
+			Text:     msg.SQLLogBtnOpenInConsole(),
+			ActionID: ViewActionOpenLatestInConsole,
+			Disabled: len(vis) == 0,
+		})
+	}
+	toolbarChildren = append(toolbarChildren,
 		pluginapi.ViewNode{ID: "btn_clear", Type: pluginapi.NodeButton, Text: msg.SQLLogBtnClear(), ActionID: ViewActionClear, Disabled: total == 0},
 	)
 
@@ -482,14 +505,21 @@ func (m *Manager) BuildToolWindowRoot(locale string) pluginapi.ViewNode {
 			if e.Thread != "" && e.Thread != "default" {
 				sub = "[" + e.Thread + "] " + sub
 			}
-			items = append(items, pluginapi.ViewListItem{
+			item := pluginapi.ViewListItem{
 				ID:       e.ID,
 				Title:    title,
 				Subtitle: sub,
 				Badge:    badge,
 				ActionID: ViewActionCopyEntry,
 				Payload:  e.ID,
-			})
+			}
+			if hasDBConsole {
+				item.ContextMenu = []pluginapi.ViewMenuItem{
+					{ID: ViewActionCopyEntry, Label: msg.SQLLogBtnCopyLatest()},
+					{ID: ViewActionOpenEntryInConsole, Label: msg.SQLLogBtnOpenInConsole()},
+				}
+			}
+			items = append(items, item)
 		}
 		children = append(children, pluginapi.ViewNode{
 			ID:    "sql_list",

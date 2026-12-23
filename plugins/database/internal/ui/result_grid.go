@@ -15,20 +15,22 @@ import (
 
 // Data grid node and action identifiers shared by Database Output and Table Data Editor tabs.
 const (
-	GridActPrevPage     = "grid_prev_page"
-	GridActNextPage     = "grid_next_page"
-	GridActPageSize     = "grid_page_size"
-	GridActRefresh      = "grid_refresh"
-	GridActWhereFilter  = "grid_where_filter"
-	GridActAddRow       = "grid_add_row"
-	GridActDeleteRow    = "grid_delete_row"
-	GridActSetNull      = "grid_set_null"
-	GridActPreviewSQL   = "grid_preview_sql"
-	GridActSubmit       = "grid_submit"
-	GridActRevert       = "grid_revert"
-	GridActExportFormat = "grid_export_format"
-	GridActExport       = "grid_export"
-	GridActToggleInsp   = "grid_toggle_inspector"
+	GridActPrevPage       = "grid_prev_page"
+	GridActNextPage       = "grid_next_page"
+	GridActPageSize       = "grid_page_size"
+	GridActRefresh        = "grid_refresh"
+	GridActWhereFilter    = "grid_where_filter"
+	GridActAddRow         = "grid_add_row"
+	GridActDeleteRow      = "grid_delete_row"
+	GridActSetNull        = "grid_set_null"
+	GridActPreviewSQL     = "grid_preview_sql"
+	GridActSubmit         = "grid_submit"
+	GridActRevert         = "grid_revert"
+	GridActExportFormat   = "grid_export_format"
+	GridActExport         = "grid_export"
+	GridActToggleInsp     = "grid_toggle_inspector"
+	GridActRedisEditTTL   = "grid_redis_edit_ttl"
+	GridActRedisDeleteKey = "grid_redis_delete_key"
 
 	// DataTable context menu IDs.
 	GridMenuCopyCell   = "copy_cell"
@@ -57,6 +59,9 @@ type GridState struct {
 	SelectedCol          int
 	HasSelection         bool
 	IncludeInlineToolbar bool
+	ColorTag             string
+	IsRedisKey           bool
+	InfoBadge            string
 }
 
 // CanEdit reports whether inline DML editing is permitted for state and, if not, why.
@@ -232,6 +237,39 @@ func BuildGridToolbar(state GridState, msg i18n.Messages) []pluginapi.ViewToolba
 			Active:  state.ShowInspector,
 		},
 	)
+
+	if state.IsRedisKey {
+		items = append(items,
+			pluginapi.ViewToolbarItem{Kind: pluginapi.ToolbarItemSeparator},
+			pluginapi.ViewToolbarItem{
+				ID:       GridActRedisEditTTL,
+				Kind:     pluginapi.ToolbarItemButton,
+				Label:    msg.T(i18n.KeyRedisEditTTL),
+				Tooltip:  editTip(msg.T(i18n.KeyRedisEditTTL)),
+				Disabled: state.ReadOnly || state.Loading,
+			},
+			pluginapi.ViewToolbarItem{
+				ID:       GridActRedisDeleteKey,
+				Kind:     pluginapi.ToolbarItemButton,
+				Label:    msg.T(i18n.KeyRedisDeleteKey),
+				Tooltip:  editTip(msg.T(i18n.KeyRedisDeleteKey)),
+				Danger:   true,
+				Disabled: state.ReadOnly || state.Loading,
+			},
+		)
+	}
+
+	if state.InfoBadge != "" {
+		items = append(items, pluginapi.ViewToolbarItem{
+			ID:    "grid_info_badge",
+			Kind:  pluginapi.ToolbarItemBadge,
+			Label: state.InfoBadge,
+		})
+	}
+
+	if badge, ok := EnvTagToolbarBadge(state.ColorTag, msg); ok {
+		items = append(items, badge)
+	}
 
 	return items
 }

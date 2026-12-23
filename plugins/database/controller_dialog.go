@@ -3,15 +3,18 @@ package main
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nativeidea-dev/nativeidea-plugin-sdk/pkg/pluginapi"
 
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/driver"
+	redisdrv "github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/driver/redis"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/i18n"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/model"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/secrets"
+	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/store"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/tunnel"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/ui"
 )
@@ -41,6 +44,10 @@ func (c *databaseController) openDataSourceDialog(existingID string) {
 		}
 
 		switch res.ButtonID {
+		case ui.DialogBtnImportURL:
+			c.handleDialogImportURL(res.Values)
+			return nil
+
 		case ui.DialogBtnPickFile:
 			c.handleDialogPickFile(res.Values)
 			return nil
@@ -54,6 +61,60 @@ func (c *databaseController) openDataSourceDialog(existingID string) {
 			return nil
 		}
 		return nil
+	})
+}
+
+func (c *databaseController) handleDialogImportURL(values map[string]any) {
+	msg := c.messages()
+	rawURL, _ := values["connection_url"].(string)
+	parsed, err := store.ParseConnectionURL(rawURL)
+	if err != nil {
+		_ = c.client.UpdateModalDialog(pluginapi.UpdateModalDialogRequest{
+			ID: ui.DialogIDDataSource,
+			StatusBanner: &pluginapi.ModalStatusBanner{
+				Severity: pluginapi.SeverityError,
+				Text:     msg.T(i18n.KeyDialogURLImportFailed, err.Error()),
+			},
+		})
+		return
+	}
+
+	fieldUpdates := map[string]any{
+		"engine":         string(parsed.Config.Engine),
+		"host":           parsed.Config.Host,
+		"port":           parsed.Config.Port,
+		"database":       parsed.Config.Database,
+		"file_path":      parsed.Config.FilePath,
+		"username":       parsed.Config.Username,
+		"ssl_mode":       parsed.Config.SSL.Mode,
+		"connection_url": "", // Clear raw URL so credentials do not linger in the input field.
+	}
+	if curName, _ := values["name"].(string); strings.TrimSpace(curName) == "" && parsed.Config.Name != "" {
+		fieldUpdates["name"] = parsed.Config.Name
+	}
+	if parsed.Password != "" {
+		fieldUpdates["password"] = parsed.Password
+	}
+	if parsed.Config.ReadOnly {
+		fieldUpdates["read_only"] = true
+	}
+	if parsed.Config.SSL.CAPath != "" {
+		fieldUpdates["ssl_ca_path"] = parsed.Config.SSL.CAPath
+	}
+	if parsed.Config.SSL.CertPath != "" {
+		fieldUpdates["ssl_cert_path"] = parsed.Config.SSL.CertPath
+	}
+	if parsed.Config.SSL.KeyPath != "" {
+		fieldUpdates["ssl_key_path"] = parsed.Config.SSL.KeyPath
+	}
+
+	_ = c.client.UpdateModalDialog(pluginapi.UpdateModalDialogRequest{
+		ID:          ui.DialogIDDataSource,
+		FieldValues: fieldUpdates,
+		StatusBanner: &pluginapi.ModalStatusBanner{
+			Severity: pluginapi.SeveritySuccess,
+			Text:     msg.T(i18n.KeyDialogURLImported, parsed.Source),
+		},
 	})
 }
 
@@ -321,6 +382,11 @@ func (c *databaseController) confirmDeleteDataSource(dsID string) {
 			}
 			c.dataSources = kept
 			delete(c.catalogs, dsID)
+			for k := range c.redisPages {
+				if strings.HasPrefix(k, dsID+":") {
+					delete(c.redisPages, k)
+				}
+			}
 			if c.activeDSID == dsID {
 				c.activeDSID = ""
 				if len(kept) > 0 {
@@ -333,6 +399,176 @@ func (c *databaseController) confirmDeleteDataSource(dsID string) {
 			c.refreshStatusBar()
 			c.refreshSQLToolbar("")
 			c.showInfoBalloon(msg.T(i18n.KeyNotifyDeleted, ds.Name), pluginapi.SeverityInfo)
+		})
+		return nil
+	})
+}
+
+func (c *databaseController) openRedisTTLDialog(dsID, dbName, key string) {
+	ds, ok := c.getDataSource(dsID)
+	if !ok {
+		return
+	}
+	msg := c.messages()
+	if ds.ReadOnly {
+		c.showInfoBalloon(msg.T(i18n.KeyRedisReadOnlyBlocked, ds.Name), pluginapi.SeverityWarning)
+		return
+	}
+
+	defaultTTL := -1
+	tabID := tableEditorTabID(dsID, dbName, key)
+	c.mu.RLock()
+	if tab, exists := c.tableTabs[tabID]; exists && tab.RedisKeyMeta != nil {
+		defaultTTL = int(tab.RedisKeyMeta.TTLSeconds)
+	}
+	c.mu.RUnlock()
+
+	_, _ = c.client.ShowModalDialog(pluginapi.ShowModalDialogRequest{
+		ID:      ui.DialogIDRedisTTL,
+		Title:   msg.T(i18n.KeyRedisTTLDialogTitle),
+		Message: fmt.Sprintf("%s (%s)", key, dbName),
+		Width:   440,
+		Fields: []pluginapi.SettingsField{
+			{
+				Key:     "ttl_seconds",
+				Type:    pluginapi.FieldNumber,
+				Label:   msg.T(i18n.KeyRedisTTLFieldLabel),
+				Default: defaultTTL,
+				Min:     -1,
+				Max:     315360000,
+				Step:    10,
+			},
+		},
+		Buttons: []pluginapi.ModalDialogButton{
+			{ID: ui.DialogBtnCancel, Label: msg.T(i18n.KeyDialogBtnCancel)},
+			{ID: ui.DialogBtnSave, Label: msg.T(i18n.KeyDialogBtnSave), Primary: true},
+		},
+	}, func(res pluginapi.ModalDialogResult) error {
+		if res.Cancelled || res.ButtonID != ui.DialogBtnSave {
+			return nil
+		}
+		var ttl int64 = -1
+		switch v := res.Values["ttl_seconds"].(type) {
+		case float64:
+			ttl = int64(v)
+		case int:
+			ttl = int64(v)
+		case int64:
+			ttl = v
+		case string:
+			if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+				ttl = n
+			}
+		}
+		c.runWithTrustCheck(dsID, func() {
+			c.goAsync(func(ctx context.Context) {
+				sess, _, err := c.ensureSession(ctx, dsID)
+				if err != nil {
+					c.showErrorBalloon(err.Error())
+					return
+				}
+				rs, ok := sess.(*redisdrv.Session)
+				if !ok {
+					return
+				}
+				dbIdx, err := redisdrv.ParseDBIndex(dbName)
+				if err != nil {
+					c.showErrorBalloon(err.Error())
+					return
+				}
+				if err := rs.SetTTL(ctx, dbIdx, key, ttl); err != nil {
+					c.showErrorBalloon(err.Error())
+					return
+				}
+				c.showInfoBalloon(msg.T(i18n.KeyRedisTTLUpdated, key), pluginapi.SeveritySuccess)
+				c.mu.RLock()
+				_, open := c.tableTabs[tabID]
+				c.mu.RUnlock()
+				if open {
+					c.loadTableTabPage(ctx, tabID)
+				}
+			})
+		})
+		return nil
+	})
+}
+
+func (c *databaseController) confirmDeleteRedisKey(dsID, dbName, key string) {
+	ds, ok := c.getDataSource(dsID)
+	if !ok {
+		return
+	}
+	msg := c.messages()
+	if ds.ReadOnly {
+		c.showInfoBalloon(msg.T(i18n.KeyRedisReadOnlyBlocked, ds.Name), pluginapi.SeverityWarning)
+		return
+	}
+
+	body := msg.T(i18n.KeyRedisConfirmDeleteKey, key, dbName)
+	if ds.ColorTag == model.ColorTagProd {
+		body = msg.T(i18n.KeySafetyDestructiveProd, ds.Name) + "\n\n" + body
+	}
+
+	_, _ = c.client.ShowModalDialog(pluginapi.ShowModalDialogRequest{
+		ID:      ui.DialogIDConfirmDelKey,
+		Title:   msg.T(i18n.KeyRedisDeleteKey),
+		Message: body,
+		Width:   460,
+		Buttons: []pluginapi.ModalDialogButton{
+			{ID: ui.DialogBtnCancel, Label: msg.T(i18n.KeyDialogBtnCancel)},
+			{ID: "delete_key", Label: msg.T(i18n.KeyRedisDeleteKey), Danger: true},
+		},
+	}, func(res pluginapi.ModalDialogResult) error {
+		if res.Cancelled || res.ButtonID != "delete_key" {
+			return nil
+		}
+		c.runWithTrustCheck(dsID, func() {
+			c.goAsync(func(ctx context.Context) {
+				sess, _, err := c.ensureSession(ctx, dsID)
+				if err != nil {
+					c.showErrorBalloon(err.Error())
+					return
+				}
+				rs, ok := sess.(*redisdrv.Session)
+				if !ok {
+					return
+				}
+				dbIdx, err := redisdrv.ParseDBIndex(dbName)
+				if err != nil {
+					c.showErrorBalloon(err.Error())
+					return
+				}
+				if _, err := rs.DeleteKey(ctx, dbIdx, key); err != nil {
+					c.showErrorBalloon(err.Error())
+					return
+				}
+
+				// Remove deleted key from cached Explorer page and close any open key tab.
+				pageKey := dsID + ":" + dbName
+				tabID := tableEditorTabID(dsID, dbName, key)
+				var closeTab bool
+				c.mu.Lock()
+				if page := c.redisPages[pageKey]; page != nil {
+					kept := make([]redisdrv.KeyMeta, 0, len(page.Keys))
+					for _, km := range page.Keys {
+						if km.Key != key {
+							kept = append(kept, km)
+						}
+					}
+					page.Keys = kept
+				}
+				if _, open := c.tableTabs[tabID]; open {
+					delete(c.tableTabs, tabID)
+					closeTab = true
+				}
+				c.mu.Unlock()
+
+				if closeTab && c.client != nil {
+					_ = c.client.CloseEditorTab(tabID)
+				}
+				c.refreshExplorer()
+				c.showInfoBalloon(msg.T(i18n.KeyRedisKeyDeleted, key), pluginapi.SeverityInfo)
+			})
 		})
 		return nil
 	})

@@ -12,6 +12,7 @@ import (
 
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/assets"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/driver"
+	redisdrv "github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/driver/redis"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/export"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/i18n"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/model"
@@ -36,21 +37,25 @@ func (c *databaseController) openTableEditorTab(dsID, schema, table string) {
 	if pageSize <= 0 {
 		pageSize = c.settings.DefaultPageSize
 	}
+	isRedis := ds.Engine == model.EngineRedis
 	tab := &tableTabState{
 		TabID:        tabID,
 		DataSourceID: dsID,
 		Schema:       schema,
 		Table:        table,
+		IsRedisKey:   isRedis,
 		Grid: ui.GridState{
 			TableNodeID:          "table_grid",
 			PageSize:             pageSize,
-			ShowWhereFilter:      true,
-			AllowSort:            true,
+			ShowWhereFilter:      !isRedis,
+			AllowSort:            !isRedis,
 			ReadOnly:             ds.ReadOnly,
 			Loading:              true,
 			ExportFormat:         "CSV",
 			ShowInspector:        true,
 			IncludeInlineToolbar: false,
+			ColorTag:             ds.ColorTag,
+			IsRedisKey:           isRedis,
 		},
 	}
 	c.tableTabs[tabID] = tab
@@ -58,14 +63,20 @@ func (c *databaseController) openTableEditorTab(dsID, schema, table string) {
 	c.mu.Unlock()
 
 	title := table
-	if schema != "" {
+	iconSVG := assets.NodeTableSVG
+	if isRedis {
+		iconSVG = assets.NodeKeySVG
+		if schema != "" {
+			title = schema + " › " + table
+		}
+	} else if schema != "" {
 		title = schema + "." + table
 	}
 	_, err := c.client.OpenEditorTab(pluginapi.OpenEditorTabRequest{
 		ID:         tabID,
 		Title:      title,
-		Subtitle:   ds.Name,
-		IconSVG:    assets.NodeTableSVG,
+		Subtitle:   ui.FormatEnvTagSubtitle(ds, msg),
+		IconSVG:    iconSVG,
 		LayoutMode: pluginapi.LayoutModeFill,
 		Toolbar:    ui.BuildGridToolbar(gridSnap, msg),
 		Root:       ui.BuildGridView(gridSnap, msg),
@@ -91,6 +102,7 @@ func (c *databaseController) loadTableTabPage(ctx context.Context, tabID string)
 		return
 	}
 	dsID := tab.DataSourceID
+	isRedis := tab.IsRedisKey
 	req := driver.TablePageRequest{
 		Schema:       tab.Schema,
 		Table:        tab.Table,
@@ -109,11 +121,35 @@ func (c *databaseController) loadTableTabPage(ctx context.Context, tabID string)
 		return
 	}
 
-	res, err := sess.QueryTablePage(ctx, req)
-	if err != nil {
-		c.setTableTabLoading(tabID, false)
-		c.showErrorBalloon(err.Error())
-		return
+	var res *model.QueryResult
+	var redisMeta *redisdrv.KeyMeta
+	if isRedis {
+		rs, ok := sess.(*redisdrv.Session)
+		if !ok {
+			c.setTableTabLoading(tabID, false)
+			c.showErrorBalloon("active session is not a Redis session")
+			return
+		}
+		dbIdx, perr := redisdrv.ParseDBIndex(req.Schema)
+		if perr != nil {
+			dbIdx = 0
+		}
+		insp, ierr := rs.InspectKey(ctx, dbIdx, req.Table, req.Limit, req.Offset, req.MaxCellBytes)
+		if ierr != nil {
+			c.setTableTabLoading(tabID, false)
+			c.showErrorBalloon(ierr.Error())
+			return
+		}
+		res = insp.Result
+		m := insp.Meta
+		redisMeta = &m
+	} else {
+		res, err = sess.QueryTablePage(ctx, req)
+		if err != nil {
+			c.setTableTabLoading(tabID, false)
+			c.showErrorBalloon(err.Error())
+			return
+		}
 	}
 
 	c.mu.Lock()
@@ -125,10 +161,29 @@ func (c *databaseController) loadTableTabPage(ctx context.Context, tabID string)
 	tab.Grid.Result = res
 	tab.Grid.Loading = false
 	tab.Grid.Delta = model.GridEditDelta{}
+	if redisMeta != nil {
+		tab.RedisKeyType = redisMeta.Type
+		tab.RedisKeyMeta = redisMeta
+		tab.Grid.InfoBadge = formatRedisKeyInfoBadge(*redisMeta)
+	}
 	gridSnap := tab.Grid
 	c.mu.Unlock()
 
 	c.pushTableTabIncremental(tabID, gridSnap, false)
+}
+
+func formatRedisKeyInfoBadge(m redisdrv.KeyMeta) string {
+	parts := []string{strings.ToUpper(m.Type)}
+	switch {
+	case m.TTLSeconds == -1:
+		parts = append(parts, "TTL: persistent")
+	case m.TTLSeconds >= 0:
+		parts = append(parts, fmt.Sprintf("TTL: %ds", m.TTLSeconds))
+	}
+	if m.MemoryBytes >= 0 {
+		parts = append(parts, fmt.Sprintf("%d B", m.MemoryBytes))
+	}
+	return strings.Join(parts, " · ")
 }
 
 func (c *databaseController) setTableTabLoading(tabID string, loading bool) {
@@ -432,6 +487,28 @@ func (c *databaseController) handleTableTabToolbarAction(tabID, act, value strin
 		gridSnap := tab.Grid
 		c.mu.Unlock()
 		c.pushTableTabFull(tabID, gridSnap, !gridSnap.Delta.IsEmpty())
+	case ui.GridActRedisEditTTL:
+		c.mu.RLock()
+		tab, ok := c.tableTabs[tabID]
+		var dsID, schema, key string
+		if ok {
+			dsID, schema, key = tab.DataSourceID, tab.Schema, tab.Table
+		}
+		c.mu.RUnlock()
+		if ok {
+			c.openRedisTTLDialog(dsID, schema, key)
+		}
+	case ui.GridActRedisDeleteKey:
+		c.mu.RLock()
+		tab, ok := c.tableTabs[tabID]
+		var dsID, schema, key string
+		if ok {
+			dsID, schema, key = tab.DataSourceID, tab.Schema, tab.Table
+		}
+		c.mu.RUnlock()
+		if ok {
+			c.confirmDeleteRedisKey(dsID, schema, key)
+		}
 	}
 }
 
@@ -706,6 +783,33 @@ func (c *databaseController) stageTableRowDelete(tabID string, rowIdx int) {
 }
 
 func (c *databaseController) previewTableTabDML(tabID string) {
+	c.mu.RLock()
+	tab, ok := c.tableTabs[tabID]
+	if !ok {
+		c.mu.RUnlock()
+		return
+	}
+	isRedis := tab.IsRedisKey
+	key := tab.Table
+	keyType := tab.RedisKeyType
+	delta := tab.Grid.Delta
+	c.mu.RUnlock()
+
+	if isRedis {
+		if delta.IsEmpty() {
+			return
+		}
+		preview := formatRedisDeltaPreview(key, keyType, delta)
+		req := ui.BuildDMLPreviewDialog(preview, c.messages())
+		_, _ = c.client.ShowModalDialog(req, func(res pluginapi.ModalDialogResult) error {
+			if !res.Cancelled && res.ButtonID == "submit" {
+				c.submitTableTabDML(tabID)
+			}
+			return nil
+		})
+		return
+	}
+
 	dml, err := c.generateTabDML(tabID)
 	if err != nil {
 		c.showErrorBalloon(err.Error())
@@ -732,10 +836,49 @@ func (c *databaseController) submitTableTabDML(tabID string) {
 	}
 	dsID := tab.DataSourceID
 	readOnly := tab.Grid.ReadOnly
+	isRedis := tab.IsRedisKey
+	schema := tab.Schema
+	key := tab.Table
+	keyType := tab.RedisKeyType
+	delta := tab.Grid.Delta
 	c.mu.RUnlock()
 
 	if readOnly {
 		c.showErrorBalloon(driver.ErrReadOnly.Error())
+		return
+	}
+
+	if isRedis {
+		if delta.IsEmpty() {
+			return
+		}
+		c.setTableTabLoading(tabID, true)
+		c.goAsync(func(ctx context.Context) {
+			sess, _, err := c.ensureSession(ctx, dsID)
+			if err != nil {
+				c.setTableTabLoading(tabID, false)
+				c.showErrorBalloon(err.Error())
+				return
+			}
+			rs, ok := sess.(*redisdrv.Session)
+			if !ok {
+				c.setTableTabLoading(tabID, false)
+				c.showErrorBalloon("active session is not a Redis session")
+				return
+			}
+			dbIdx, perr := redisdrv.ParseDBIndex(schema)
+			if perr != nil {
+				dbIdx = 0
+			}
+			affected, err := rs.ApplyKeyDelta(ctx, dbIdx, key, keyType, delta)
+			if err != nil {
+				c.setTableTabLoading(tabID, false)
+				c.showErrorBalloon(err.Error())
+				return
+			}
+			c.showInfoBalloon(c.messages().T(i18n.KeyNotifySubmittedDML, affected), pluginapi.SeveritySuccess)
+			c.loadTableTabPage(ctx, tabID)
+		})
 		return
 	}
 
@@ -765,6 +908,53 @@ func (c *databaseController) submitTableTabDML(tabID string) {
 		c.showInfoBalloon(c.messages().T(i18n.KeyNotifySubmittedDML, affected), pluginapi.SeveritySuccess)
 		c.loadTableTabPage(ctx, tabID)
 	})
+}
+
+func formatRedisDeltaPreview(key, keyType string, delta model.GridEditDelta) string {
+	var lines []string
+	switch keyType {
+	case "string":
+		for _, ce := range delta.ModifiedCells {
+			if ce.Column == "value" {
+				lines = append(lines, fmt.Sprintf("SET %q %q KEEPTTL", key, ce.Value))
+			}
+		}
+	case "hash":
+		for _, dr := range delta.DeletedRows {
+			lines = append(lines, fmt.Sprintf("HDEL %q %q", key, dr.KeyValues["field"].Display))
+		}
+		for _, ce := range delta.ModifiedCells {
+			lines = append(lines, fmt.Sprintf("HSET %q %q %q", key, ce.KeyValues["field"].Display, ce.Value))
+		}
+		for _, ins := range delta.InsertedRows {
+			lines = append(lines, fmt.Sprintf("HSET %q %q %q", key, ins.Values["field"], ins.Values["value"]))
+		}
+	case "list":
+		for _, ce := range delta.ModifiedCells {
+			lines = append(lines, fmt.Sprintf("LSET %q %s %q", key, ce.KeyValues["index"].Display, ce.Value))
+		}
+		for _, ins := range delta.InsertedRows {
+			lines = append(lines, fmt.Sprintf("RPUSH %q %q", key, ins.Values["value"]))
+		}
+	case "set":
+		for _, dr := range delta.DeletedRows {
+			lines = append(lines, fmt.Sprintf("SREM %q %q", key, dr.KeyValues["member"].Display))
+		}
+		for _, ins := range delta.InsertedRows {
+			lines = append(lines, fmt.Sprintf("SADD %q %q", key, ins.Values["member"]))
+		}
+	case "zset":
+		for _, dr := range delta.DeletedRows {
+			lines = append(lines, fmt.Sprintf("ZREM %q %q", key, dr.KeyValues["member"].Display))
+		}
+		for _, ce := range delta.ModifiedCells {
+			lines = append(lines, fmt.Sprintf("ZADD %q %s %q", key, ce.Value, ce.KeyValues["member"].Display))
+		}
+		for _, ins := range delta.InsertedRows {
+			lines = append(lines, fmt.Sprintf("ZADD %q %s %q", key, ins.Values["score"], ins.Values["member"]))
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (c *databaseController) generateTabDML(tabID string) (*sqlengine.GeneratedDML, error) {

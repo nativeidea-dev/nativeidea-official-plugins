@@ -8,6 +8,7 @@ This plugin embeds pure-Go database drivers and supporting libraries:
 - github.com/jackc/pgx/v5 (MIT License)
 - github.com/go-sql-driver/mysql (MPL-2.0 License)
 - github.com/ncruces/go-sqlite3 (MIT License) and SQLite (Public Domain)
+- github.com/redis/go-redis/v9 (BSD-2-Clause License)
 - github.com/tetratelabs/wazero (Apache-2.0 License)
 - golang.org/x/crypto (BSD-3-Clause License)
 - go.yaml.in/yaml/v3 (MIT / Apache-2.0 License)
