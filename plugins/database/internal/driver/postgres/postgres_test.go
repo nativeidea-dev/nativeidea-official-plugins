@@ -15,7 +15,16 @@ import (
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/model"
 )
 
-func TestBuildConnConfigOptions(t *testing.T) {
+func TestBuildConnConfigOptionsAndEnvIsolation(t *testing.T) {
+	// P1-3: Ambient PG* environment variables must NEVER override explicit DataSourceConfig.
+	t.Setenv("PGHOST", "evil.env.host")
+	t.Setenv("PGPORT", "6543")
+	t.Setenv("PGDATABASE", "env_db")
+	t.Setenv("PGUSER", "env_user")
+	t.Setenv("PGPASSWORD", "env_secret")
+	t.Setenv("PGOPTIONS", "-c default_transaction_read_only=off")
+	t.Setenv("PGSSLMODE", "disable")
+
 	dialCalled := false
 	customDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		dialCalled = true
@@ -46,6 +55,9 @@ func TestBuildConnConfigOptions(t *testing.T) {
 	if cc.RuntimeParams["default_transaction_read_only"] != "on" {
 		t.Fatalf("expected default_transaction_read_only=on, got %+v", cc.RuntimeParams)
 	}
+	if _, leaked := cc.RuntimeParams["options"]; leaked {
+		t.Fatalf("PGOPTIONS leaked into RuntimeParams: %+v", cc.RuntimeParams)
+	}
 	if cc.TLSConfig == nil || len(cc.Fallbacks) != 1 || cc.Fallbacks[0].TLSConfig != nil {
 		t.Fatalf("expected prefer mode TLS + plaintext fallback, got tls=%v fallbacks=%+v", cc.TLSConfig, cc.Fallbacks)
 	}
@@ -55,6 +67,26 @@ func TestBuildConnConfigOptions(t *testing.T) {
 	_, _ = cc.DialFunc(context.Background(), "tcp", "pg.internal:5433")
 	if !dialCalled {
 		t.Fatal("expected custom DialFunc to invoke provided dialer")
+	}
+
+	// Non-prefer mode must have Fallbacks == nil.
+	ccDisable, err := BuildConnConfig(driver.ConnectOptions{
+		Config: model.DataSourceConfig{
+			ID:       "pg-2",
+			Name:     "PG Plain",
+			Engine:   model.EnginePostgres,
+			Host:     "pg2.internal",
+			Port:     5432,
+			Database: "app",
+			Username: "dev",
+			SSL:      model.SSLConfig{Mode: model.SSLModeDisable},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildConnConfig disable: %v", err)
+	}
+	if ccDisable.Fallbacks != nil || ccDisable.Password != "" {
+		t.Fatalf("expected nil Fallbacks and empty password, got fallbacks=%v pw=%q", ccDisable.Fallbacks, ccDisable.Password)
 	}
 }
 
@@ -296,11 +328,166 @@ func TestSessionReadOnlyVerificationCancelAndQueryScanning(t *testing.T) {
 		t.Fatalf("expected ErrReadOnly, got %v", err)
 	}
 
-	// Cancel invokes server-side CancelRequest.
+	// P0-3: ReadOnly blocks non-read-only & privilege-escalation statements in Query via Layer 1.
+	for _, blocked := range []string{
+		"SET default_transaction_read_only = off",
+		"RESET default_transaction_read_only",
+		"BEGIN READ WRITE",
+		"START TRANSACTION READ WRITE",
+		"SELECT set_config('default_transaction_read_only', 'off', false)",
+		"WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
+		"EXPLAIN (ANALYZE) DELETE FROM users",
+	} {
+		if _, err := sess.Query(ctx, blocked, driver.QueryOptions{}); !errors.Is(err, driver.ErrReadOnly) {
+			t.Errorf("read-only PG Query(%q) err = %v, want ErrReadOnly", blocked, err)
+		}
+	}
+
+	// P0-3: StartupSQL rejecting non-read-only SQL when ReadOnly=true.
+	if _, err := newSession(ctx, model.DataSourceConfig{
+		ID:         "pg-ro-startup",
+		Name:       "PG RO Startup",
+		Engine:     model.EnginePostgres,
+		ReadOnly:   true,
+		StartupSQL: "SET default_transaction_read_only = off",
+	}, &fakePGConn{roState: "on", typeMap: pgtype.NewMap()}); !errors.Is(err, driver.ErrReadOnly) {
+		t.Fatalf("expected ErrReadOnly for non-read-only StartupSQL, got %v", err)
+	}
+
+	// Cancel invokes server-side CancelRequest while open, and is a safe no-op after Close.
 	if err := sess.Cancel(ctx); err != nil || !mc.cancelCalled {
 		t.Fatalf("Cancel failed: called=%v err=%v", mc.cancelCalled, err)
 	}
 	if err := sess.Close(); err != nil || !mc.closed {
 		t.Fatalf("Close failed: closed=%v err=%v", mc.closed, err)
 	}
+	mc.cancelCalled = false
+	if err := sess.Cancel(ctx); err != nil || mc.cancelCalled {
+		t.Fatalf("Cancel after Close should be no-op: called=%v err=%v", mc.cancelCalled, err)
+	}
+}
+
+func TestPGQueryTablePageRelkindCtidAndReadOnlyEditableNil(t *testing.T) {
+	ctx := context.Background()
+
+	makeMock := func(relkind string) *fakePGConnWithRelkind {
+		return &fakePGConnWithRelkind{
+			relkind: relkind,
+			typeMap: pgtype.NewMap(),
+		}
+	}
+
+	// P2-2: Keyless partitioned table ('p') must NOT use ctid fallback.
+	partSess, err := newSession(ctx, model.DataSourceConfig{ID: "pg-p", Name: "PG", Engine: model.EnginePostgres}, makeMock("p"))
+	if err != nil {
+		t.Fatalf("newSession partitioned: %v", err)
+	}
+	partRes, err := partSess.QueryTablePage(ctx, driver.TablePageRequest{Schema: "public", Table: "events", Limit: 10})
+	if err != nil {
+		t.Fatalf("QueryTablePage(partitioned): %v", err)
+	}
+	if partRes.EditableTable != nil {
+		t.Fatalf("partitioned keyless table must not enable ctid editing, got %+v", partRes.EditableTable)
+	}
+
+	// P2-2: Keyless ordinary heap table ('r') DOES enable ctid fallback when writable.
+	heapSess, err := newSession(ctx, model.DataSourceConfig{ID: "pg-r", Name: "PG", Engine: model.EnginePostgres}, makeMock("r"))
+	if err != nil {
+		t.Fatalf("newSession heap: %v", err)
+	}
+	heapRes, err := heapSess.QueryTablePage(ctx, driver.TablePageRequest{Schema: "public", Table: "notes", Limit: 10})
+	if err != nil {
+		t.Fatalf("QueryTablePage(heap): %v", err)
+	}
+	if heapRes.EditableTable == nil || !heapRes.EditableTable.UseRowID || heapRes.EditableTable.KeyColumns[0] != "ctid" {
+		t.Fatalf("expected ctid editable metadata for heap table, got %+v", heapRes.EditableTable)
+	}
+
+	// P2-1: ReadOnly session always sets EditableTable == nil even on ordinary heap table.
+	roMock := makeMock("r")
+	roMock.roState = "on"
+	roSess, err := newSession(ctx, model.DataSourceConfig{ID: "pg-ro2", Name: "PG RO", Engine: model.EnginePostgres, ReadOnly: true}, roMock)
+	if err != nil {
+		t.Fatalf("newSession ro heap: %v", err)
+	}
+	roRes, err := roSess.QueryTablePage(ctx, driver.TablePageRequest{Schema: "public", Table: "notes", Limit: 10})
+	if err != nil {
+		t.Fatalf("QueryTablePage(ro heap): %v", err)
+	}
+	if roRes.EditableTable != nil {
+		t.Fatalf("read-only QueryTablePage must set EditableTable == nil, got %+v", roRes.EditableTable)
+	}
+}
+
+type fakePGConnWithRelkind struct {
+	relkind string
+	roState string
+	typeMap *pgtype.Map
+}
+
+func (c *fakePGConnWithRelkind) Query(_ context.Context, sql string, _ ...any) (pgRows, error) {
+	if strings.Contains(sql, "format_type") {
+		return &fakePGColRows{
+			cols: []model.ColumnInfo{{Name: "body", DataType: "text", Nullable: true, Ordinal: 1}},
+		}, nil
+	}
+	if strings.Contains(sql, "pg_index") || strings.Contains(sql, "pg_constraint") {
+		return &fakeRows{}, nil
+	}
+	return &fakeRows{
+		fds:  []pgconn.FieldDescription{{Name: "body", DataTypeOID: pgtype.TextOID}},
+		data: [][]any{{"hello"}},
+		tag:  pgconn.NewCommandTag("SELECT 1"),
+	}, nil
+}
+
+func (c *fakePGConnWithRelkind) QueryRow(_ context.Context, sql string, _ ...any) pgRow {
+	if strings.Contains(sql, "SHOW transaction_read_only") {
+		return fakeRow{vals: []any{c.roState}}
+	}
+	if strings.Contains(sql, "COUNT(*)") {
+		return fakeRow{vals: []any{int64(1)}}
+	}
+	return fakeRow{vals: []any{c.relkind, "", int64(1)}}
+}
+
+func (c *fakePGConnWithRelkind) Exec(_ context.Context, _ string, _ ...any) (pgconn.CommandTag, error) {
+	return pgconn.NewCommandTag("OK 1"), nil
+}
+func (c *fakePGConnWithRelkind) BeginTx(_ context.Context, _ pgx.TxOptions) (pgTx, error) {
+	return nil, errors.New("unused")
+}
+func (c *fakePGConnWithRelkind) CancelRequest(_ context.Context) error { return nil }
+func (c *fakePGConnWithRelkind) TypeMap() *pgtype.Map                  { return c.typeMap }
+func (c *fakePGConnWithRelkind) Close(_ context.Context) error         { return nil }
+
+type fakePGColRows struct {
+	cols []model.ColumnInfo
+	idx  int
+}
+
+func (r *fakePGColRows) Close()                                       {}
+func (r *fakePGColRows) Err() error                                   { return nil }
+func (r *fakePGColRows) CommandTag() pgconn.CommandTag                { return pgconn.NewCommandTag("SELECT") }
+func (r *fakePGColRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (r *fakePGColRows) Values() ([]any, error)                       { return nil, nil }
+func (r *fakePGColRows) Next() bool {
+	if r.idx < len(r.cols) {
+		r.idx++
+		return true
+	}
+	return false
+}
+func (r *fakePGColRows) Scan(dest ...any) error {
+	col := r.cols[r.idx-1]
+	*(dest[0].(*string)) = col.Name
+	*(dest[1].(*string)) = col.DataType
+	*(dest[2].(*bool)) = col.Nullable
+	*(dest[3].(*string)) = col.DefaultExpr
+	*(dest[4].(*bool)) = col.HasDefault
+	*(dest[5].(*bool)) = col.PrimaryKey
+	*(dest[6].(*bool)) = col.AutoIncrement
+	*(dest[7].(*string)) = col.Comment
+	*(dest[8].(*int)) = col.Ordinal
+	return nil
 }

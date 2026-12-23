@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,9 @@ import (
 
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/model"
 )
+
+// MaxYAMLImportBytes caps imported .nativeidea/datasources.yaml files at 1 MiB to prevent OOM.
+const MaxYAMLImportBytes = 1 << 20
 
 type yamlDataSourcesFile struct {
 	Version     int                      `yaml:"version"`
@@ -37,6 +41,7 @@ var forbiddenSecretKeys = map[string]struct{}{
 }
 
 // ExportYAML encodes data sources into credential-free .nativeidea/datasources.yaml format.
+// Local credential-saving flags (SavePassword) and auto-executing StartupSQL are always stripped.
 func ExportYAML(configs []model.DataSourceConfig) ([]byte, error) {
 	cleaned := make([]model.DataSourceConfig, 0, len(configs))
 	for _, cfg := range configs {
@@ -44,7 +49,8 @@ func ExportYAML(configs []model.DataSourceConfig) ([]byte, error) {
 		if err := cfg.Validate(); err != nil {
 			return nil, fmt.Errorf("export data source %q: %w", cfg.ID, err)
 		}
-		// Never export local credential-saving preference flags as secrets.
+		cfg.SavePassword = false
+		cfg.StartupSQL = ""
 		cleaned = append(cleaned, cfg)
 	}
 	doc := yamlDataSourcesFile{
@@ -65,19 +71,24 @@ func ExportYAML(configs []model.DataSourceConfig) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// ExportYAMLFile atomically writes credential-free data source definitions to path.
+// ExportYAMLFile atomically writes credential-free data source definitions to path
+// using standard workspace-shared file permissions (0755/0644).
 func ExportYAMLFile(path string, configs []model.DataSourceConfig) error {
 	raw, err := ExportYAML(configs)
 	if err != nil {
 		return err
 	}
-	return atomicWriteFile(path, raw)
+	return atomicWriteSharedFile(path, raw)
 }
 
 // ImportYAML parses credential-free .nativeidea/datasources.yaml content.
 // Any secret-like fields present in the YAML are explicitly stripped and reported in warnings.
-// When projectRoot is non-empty, relative SQLite paths are validated not to escape projectRoot.
+// All file paths (SQLite, SSL, SSH) are strictly validated against absolute paths, traversal, and symlink escapes.
 func ImportYAML(data []byte, projectRoot string) ([]model.DataSourceConfig, []string, error) {
+	if len(data) > MaxYAMLImportBytes {
+		return nil, nil, fmt.Errorf("yaml document exceeds maximum size of %d bytes", MaxYAMLImportBytes)
+	}
+
 	var root yaml.Node
 	if err := yaml.Unmarshal(data, &root); err != nil {
 		return nil, nil, fmt.Errorf("parse yaml: %w", err)
@@ -110,11 +121,20 @@ func ImportYAML(data []byte, projectRoot string) ([]model.DataSourceConfig, []st
 	return out, warnings, nil
 }
 
-// ImportYAMLFile reads and validates a .nativeidea/datasources.yaml file.
+// ImportYAMLFile reads up to MaxYAMLImportBytes (1 MiB) from path and validates it.
 func ImportYAMLFile(path, projectRoot string) ([]model.DataSourceConfig, []string, error) {
-	raw, err := os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open yaml file: %w", err)
+	}
+	defer f.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(f, MaxYAMLImportBytes+1))
 	if err != nil {
 		return nil, nil, fmt.Errorf("read yaml file: %w", err)
+	}
+	if len(raw) > MaxYAMLImportBytes {
+		return nil, nil, fmt.Errorf("yaml file %q exceeds maximum allowed size of %d bytes", path, MaxYAMLImportBytes)
 	}
 	return ImportYAML(raw, projectRoot)
 }
@@ -160,38 +180,136 @@ func validateImportedConfig(cfg *model.DataSourceConfig, projectRoot string) err
 	}
 	if cfg.Engine == model.EngineSQLite {
 		fp := strings.TrimSpace(cfg.FilePath)
-		if fp == ":memory:" {
-			return nil
-		}
-		if strings.HasPrefix(strings.ToLower(fp), "file:") {
-			return errors.New("sqlite URI syntax is not allowed in portable YAML; use a plain file path")
-		}
-		if !filepath.IsAbs(fp) {
-			clean := filepath.Clean(fp)
-			if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-				return fmt.Errorf("relative sqlite path %q escapes project directory", fp)
+		if fp != ":memory:" {
+			if strings.HasPrefix(strings.ToLower(fp), "file:") {
+				return errors.New("sqlite URI syntax is not allowed in portable YAML; use a plain relative file path")
 			}
-			if strings.TrimSpace(projectRoot) != "" {
-				absRoot, err := filepath.Abs(projectRoot)
-				if err != nil {
-					return fmt.Errorf("resolve project root: %w", err)
-				}
-				joined := filepath.Clean(filepath.Join(absRoot, clean))
-				rel, err := filepath.Rel(absRoot, joined)
-				if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-					return fmt.Errorf("sqlite path %q escapes project root", fp)
-				}
+			clean, err := validatePortableRelativePath(fp, projectRoot)
+			if err != nil {
+				return fmt.Errorf("sqlite file_path %q: %w", fp, err)
 			}
 			cfg.FilePath = clean
 		}
 	}
-	for _, p := range []string{cfg.SSL.CAPath, cfg.SSL.CertPath, cfg.SSL.KeyPath, cfg.SSH.KeyPath, cfg.SSH.KnownHostsPath} {
+
+	pathPtrs := []*string{
+		&cfg.SSL.CAPath,
+		&cfg.SSL.CertPath,
+		&cfg.SSL.KeyPath,
+		&cfg.SSH.KeyPath,
+		&cfg.SSH.KnownHostsPath,
+	}
+	for _, pp := range pathPtrs {
+		p := strings.TrimSpace(*pp)
 		if p == "" {
 			continue
 		}
-		if strings.Contains(p, ".."+string(filepath.Separator)) || strings.Contains(p, "../") || p == ".." {
-			return fmt.Errorf("path %q must not contain parent traversal segments", p)
+		clean, err := validatePortableRelativePath(p, projectRoot)
+		if err != nil {
+			return fmt.Errorf("path %q: %w", p, err)
 		}
+		*pp = clean
 	}
 	return nil
+}
+
+// validatePortableRelativePath rejects absolute paths (POSIX, Windows drive, UNC),
+// cross-platform traversal segments ("..", trailing "/..", backslash escapes),
+// and symlink escapes outside projectRoot.
+func validatePortableRelativePath(raw, projectRoot string) (string, error) {
+	if strings.ContainsRune(raw, '\x00') {
+		return "", errors.New("must not contain null byte")
+	}
+	if isAnyAbsPath(raw) {
+		return "", errors.New("absolute paths are not allowed in portable YAML")
+	}
+	// Normalize Windows backslashes so traversal checks work identically on all OSes.
+	normalized := strings.ReplaceAll(raw, `\`, `/`)
+	for _, seg := range strings.Split(normalized, "/") {
+		if seg == ".." {
+			return "", errors.New("must not contain parent traversal segments")
+		}
+	}
+	clean := filepath.Clean(filepath.FromSlash(normalized))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || isAnyAbsPath(clean) {
+		return "", errors.New("escapes project directory")
+	}
+
+	if strings.TrimSpace(projectRoot) != "" {
+		if err := ensureWithinProjectRoot(projectRoot, clean); err != nil {
+			return "", err
+		}
+	}
+	return clean, nil
+}
+
+func isAnyAbsPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	if filepath.IsAbs(p) {
+		return true
+	}
+	// POSIX absolute or UNC path (//server/share or \\server\share) or Windows root-relative (\foo).
+	if p[0] == '/' || p[0] == '\\' {
+		return true
+	}
+	// Windows drive-letter path (C:... or c:...).
+	if len(p) >= 2 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' {
+		return true
+	}
+	return false
+}
+
+// ensureWithinProjectRoot verifies that joining relPath under projectRoot does not escape
+// projectRoot even after resolving symlinks on existing ancestors.
+func ensureWithinProjectRoot(projectRoot, relPath string) error {
+	absRoot, err := filepath.Abs(projectRoot)
+	if err != nil {
+		return fmt.Errorf("resolve project root: %w", err)
+	}
+	resolvedRoot := absRoot
+	if evalRoot, err := filepath.EvalSymlinks(absRoot); err == nil {
+		resolvedRoot = evalRoot
+	}
+
+	joined := filepath.Clean(filepath.Join(absRoot, relPath))
+	resolvedTarget, err := evalSymlinksWithMissingTail(joined)
+	if err != nil {
+		return fmt.Errorf("resolve target path: %w", err)
+	}
+
+	rel, err := filepath.Rel(resolvedRoot, resolvedTarget)
+	if err != nil {
+		return fmt.Errorf("escapes project root: %w", err)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return errors.New("symlink or path resolves outside project root")
+	}
+	return nil
+}
+
+// evalSymlinksWithMissingTail resolves symlinks on the deepest existing ancestor of path
+// and re-attaches the non-existent tail components cleanly.
+func evalSymlinksWithMissingTail(path string) (string, error) {
+	curr := filepath.Clean(path)
+	var tail []string
+	for {
+		resolved, err := filepath.EvalSymlinks(curr)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(curr)
+		if parent == curr {
+			return filepath.Clean(path), nil
+		}
+		tail = append(tail, filepath.Base(curr))
+		curr = parent
+	}
 }

@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
+
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/model"
 )
 
@@ -107,13 +109,21 @@ func TestBuildTLSConfigAndMTLS(t *testing.T) {
 		t.Fatalf("expected cert signed by CA to pass verify-ca: %v", err)
 	}
 
+	// P2-4: verify-full and verify-ca must error when InsecureSkipVerify=true.
+	if _, err := BuildTLSConfig(model.SSLConfig{Mode: model.SSLModeVerifyFull, InsecureSkipVerify: true}, "db"); err == nil {
+		t.Fatal("expected error for verify-full + InsecureSkipVerify=true")
+	}
+	if _, err := BuildTLSConfig(model.SSLConfig{Mode: model.SSLModeVerifyCA, InsecureSkipVerify: true}, "db"); err == nil {
+		t.Fatal("expected error for verify-ca + InsecureSkipVerify=true")
+	}
+
 	// Mismatched cert without key must fail.
 	if _, err := BuildTLSConfig(model.SSLConfig{Mode: model.SSLModeRequire, CertPath: certPath}, "db"); err == nil {
 		t.Fatal("expected error when CertPath provided without KeyPath")
 	}
 }
 
-func TestFormatCellValueAndTruncation(t *testing.T) {
+func TestFormatCellValueUUIDNumericAndTruncation(t *testing.T) {
 	if c := FormatCellValue(nil, 64); !c.IsNull || c.RawKind != model.KindNull {
 		t.Fatalf("nil cell = %+v", c)
 	}
@@ -126,12 +136,39 @@ func TestFormatCellValueAndTruncation(t *testing.T) {
 	if c := FormatCellValue(`{"a":1}`, 64); c.RawKind != model.KindJSON {
 		t.Fatalf("json cell = %+v", c)
 	}
+
+	// P1-3: [16]byte and pgtype.UUID format as standard UUID string.
+	rawUUID := [16]byte{0x12, 0x3e, 0x45, 0x67, 0xe8, 0x9b, 0x12, 0xd3, 0xa4, 0x56, 0x42, 0x66, 0x14, 0x17, 0x40, 0x00}
+	if c := FormatCellValue(rawUUID, 64); c.RawKind != model.KindUUID || c.Display != "123e4567-e89b-12d3-a456-426614174000" {
+		t.Fatalf("[16]byte UUID cell = %+v", c)
+	}
+	if c := FormatCellValue(pgtype.UUID{Bytes: rawUUID, Valid: true}, 64); c.RawKind != model.KindUUID || c.Display != "123e4567-e89b-12d3-a456-426614174000" {
+		t.Fatalf("pgtype.UUID cell = %+v", c)
+	}
+	if c := FormatCellValue(pgtype.UUID{Valid: false}, 64); !c.IsNull {
+		t.Fatalf("invalid pgtype.UUID should be null, got %+v", c)
+	}
+
+	// P1-3: pgtype.Numeric formats as exact decimal string without falling back to fmt.Sprint.
+	num := pgtype.Numeric{Int: big.NewInt(1234567890), Exp: -4, Valid: true}
+	if c := FormatCellValue(num, 64); c.RawKind != model.KindFloat || c.Display != "123456.7890" {
+		t.Fatalf("pgtype.Numeric decimal = %+v", c)
+	}
+	intNum := pgtype.Numeric{Int: big.NewInt(9001), Exp: 0, Valid: true}
+	if c := FormatCellValue(intNum, 64); c.RawKind != model.KindInt || c.Display != "9001" {
+		t.Fatalf("pgtype.Numeric integer = %+v", c)
+	}
+	if c := FormatCellValue(pgtype.Numeric{Valid: false}, 64); !c.IsNull {
+		t.Fatalf("invalid pgtype.Numeric should be null, got %+v", c)
+	}
+
 	// Multi-byte UTF-8 truncation must never split a rune.
-	longUTF8 := strings.Repeat("数据库", 50) // 9 bytes * 50 = 450 bytes
+	longUTF8 := strings.Repeat("数据库", 50)
 	trunc := FormatCellValue(longUTF8, 20)
 	if !trunc.Truncated || trunc.OriginalBytes != len(longUTF8) || len(trunc.Display) > 20 {
 		t.Fatalf("truncated UTF-8 cell = %+v", trunc)
 	}
+
 	// Binary bytes render as 0x... and respect maxBytes.
 	bin := make([]byte, 100)
 	for i := range bin {
@@ -143,34 +180,69 @@ func TestFormatCellValueAndTruncation(t *testing.T) {
 	}
 }
 
-func TestValidateWhereFilterAndBuildTablePageSQL(t *testing.T) {
-	validFilters := []string{
-		"",
-		"status = 'active' AND age >= 18",
-		"note = 'DROP TABLE; -- not a comment' AND (score > 10 OR flag = true)",
-		`"user_id" IN (1, 2, 3)`,
-	}
-	for _, f := range validFilters {
-		if err := ValidateWhereFilter(f); err != nil {
-			t.Errorf("expected valid filter %q, got error: %v", f, err)
+func TestValidateWhereFilterDialectAwareAndNULIdentifiers(t *testing.T) {
+	// Valid filters across engines.
+	for _, eng := range []model.Engine{model.EnginePostgres, model.EngineMySQL, model.EngineSQLite} {
+		for _, f := range []string{
+			"",
+			"status = 'active' AND age >= 18",
+			"note = 'DROP TABLE; -- not a comment' AND (score > 10 OR flag = true)",
+		} {
+			if err := ValidateWhereFilter(eng, f); err != nil {
+				t.Errorf("engine=%s valid filter %q failed: %v", eng, f, err)
+			}
 		}
 	}
 
+	// P0-1: Backslash escape breakout attack MUST be rejected on PostgreSQL and SQLite!
+	breakouts := []string{
+		`name = '\' ) UNION SELECT 1,2,3 --'`,
+		`name = '\' ); DROP TABLE users; --'`,
+		`name = '\' OR 1=1 --'`,
+	}
+	for _, eng := range []model.Engine{model.EnginePostgres, model.EngineSQLite} {
+		for _, f := range breakouts {
+			if err := ValidateWhereFilter(eng, f); err == nil {
+				t.Errorf("engine=%s MUST reject backslash escape breakout %q", eng, f)
+			}
+		}
+	}
+
+	// Valid trailing backslash literal in PG/SQLite (in PG/SQLite, \' is a literal backslash then closing quote).
+	for _, eng := range []model.Engine{model.EnginePostgres, model.EngineSQLite} {
+		if err := ValidateWhereFilter(eng, `dir = 'C:\temp\' AND active = 1`); err != nil {
+			t.Errorf("engine=%s expected valid trailing backslash string, got: %v", eng, err)
+		}
+	}
+
+	// Valid backslash-escaped quote inside PostgreSQL E'...' and MySQL '...'.
+	if err := ValidateWhereFilter(model.EnginePostgres, `name = E'O\'Reilly' AND active = true`); err != nil {
+		t.Errorf("postgres E'...' escaped quote should be valid: %v", err)
+	}
+	if err := ValidateWhereFilter(model.EngineMySQL, `name = 'O\'Reilly' AND active = 1`); err != nil {
+		t.Errorf("mysql backslash-escaped quote should be valid: %v", err)
+	}
+
+	// P0-1: Reject PostgreSQL dollar-quoting, subqueries (SELECT/WITH), comments, and statement separators.
 	unsafeFilters := []string{
+		`note = $$hello; DROP TABLE users$$`,
+		`note = $tag$hello$tag$`,
+		`id IN (SELECT id FROM secrets)`,
+		`EXISTS (WITH x AS (SELECT 1) SELECT * FROM x)`,
 		"1=1; DROP TABLE users",
 		"1=1 -- trailing comment",
 		"1=1 /* block comment */",
-		"1=1 UNION SELECT * FROM secrets",
 		"1=1) OR (1=1",
 		"name = 'unterminated",
 		"1=1 # mysql comment",
 	}
 	for _, f := range unsafeFilters {
-		if err := ValidateWhereFilter(f); err == nil {
+		if err := ValidateWhereFilter(model.EnginePostgres, f); err == nil {
 			t.Errorf("expected unsafe filter %q to be rejected", f)
 		}
 	}
 
+	// BuildTablePageSQL tests including NUL byte rejection.
 	dataSQL, countSQL, limit, err := BuildTablePageSQL(model.EnginePostgres, TablePageRequest{
 		Schema:      "public",
 		Table:       "users",
@@ -194,7 +266,16 @@ func TestValidateWhereFilterAndBuildTablePageSQL(t *testing.T) {
 		t.Fatalf("countSQL = %s, want %s", countSQL, wantCount)
 	}
 
-	// Unknown sort column must be rejected.
+	// NUL byte identifiers in table, schema, or sort column must fail.
+	if _, _, _, err := BuildTablePageSQL(model.EnginePostgres, TablePageRequest{Schema: "public", Table: "users\x00x"}, "*", nil); err == nil {
+		t.Fatal("expected NUL byte in table to fail")
+	}
+	if _, _, _, err := BuildTablePageSQL(model.EnginePostgres, TablePageRequest{Schema: "pub\x00lic", Table: "users"}, "*", nil); err == nil {
+		t.Fatal("expected NUL byte in schema to fail")
+	}
+	if _, _, _, err := BuildTablePageSQL(model.EnginePostgres, TablePageRequest{Table: "users", Sort: []SortSpec{{Column: "id\x00x"}}}, "*", nil); err == nil {
+		t.Fatal("expected NUL byte in sort column to fail")
+	}
 	if _, _, _, err := BuildTablePageSQL(model.EnginePostgres, TablePageRequest{
 		Table: "users",
 		Sort:  []SortSpec{{Column: "evil; DROP TABLE users"}},

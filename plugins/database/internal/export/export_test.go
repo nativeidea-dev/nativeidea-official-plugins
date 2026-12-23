@@ -152,3 +152,61 @@ func TestExportMarkdown(t *testing.T) {
 		}
 	}
 }
+
+func TestExportHardeningNullBytesHexValidationAndJSONNumbers(t *testing.T) {
+	res := &model.QueryResult{
+		Columns: []model.ColumnMeta{
+			{Name: "txt"},
+			{Name: "bad_hex"},
+			{Name: "odd_num"},
+			{Name: "nan_num"},
+		},
+		Rows: [][]model.CellValue{{
+			{Display: "a\x00b", RawKind: model.KindString},
+			{Display: "0xZZZZ", RawKind: model.KindBytes},
+			{Display: "+123", RawKind: model.KindInt},
+			{Display: "NaN", RawKind: model.KindFloat},
+		}},
+	}
+
+	// P1-4: NUL byte handling in SQL INSERT across PG / MySQL / SQLite + invalid hex fallback.
+	var pgBuf bytes.Buffer
+	if err := Export(&pgBuf, res, Options{Format: FormatSQL, Engine: model.EnginePostgres, Table: "t"}); err != nil {
+		t.Fatalf("PG SQL export: %v", err)
+	}
+	if !strings.Contains(pgBuf.String(), `'a' || chr(0) || 'b'`) || !strings.Contains(pgBuf.String(), `'0xZZZZ'`) {
+		t.Fatalf("unexpected PG NUL/hex export:\n%s", pgBuf.String())
+	}
+
+	var myBuf bytes.Buffer
+	if err := Export(&myBuf, res, Options{Format: FormatSQL, Engine: model.EngineMySQL, Table: "t"}); err != nil {
+		t.Fatalf("MySQL SQL export: %v", err)
+	}
+	if !strings.Contains(myBuf.String(), `'a\0b'`) || !strings.Contains(myBuf.String(), `'0xZZZZ'`) {
+		t.Fatalf("unexpected MySQL NUL/hex export:\n%s", myBuf.String())
+	}
+
+	var sqBuf bytes.Buffer
+	if err := Export(&sqBuf, res, Options{Format: FormatSQL, Engine: model.EngineSQLite, Table: "t"}); err != nil {
+		t.Fatalf("SQLite SQL export: %v", err)
+	}
+	if !strings.Contains(sqBuf.String(), `'a' || char(0) || 'b'`) {
+		t.Fatalf("unexpected SQLite NUL export:\n%s", sqBuf.String())
+	}
+
+	// P2-5: Invalid JSON numbers (+123, NaN) must be JSON-stringified so output is strictly valid JSON.
+	var jBuf bytes.Buffer
+	if err := Export(&jBuf, res, Options{Format: FormatJSON}); err != nil {
+		t.Fatalf("JSON export: %v", err)
+	}
+	if !json.Valid(jBuf.Bytes()) {
+		t.Fatalf("exported JSON is invalid:\n%s", jBuf.String())
+	}
+	var decoded []map[string]any
+	if err := json.Unmarshal(jBuf.Bytes(), &decoded); err != nil {
+		t.Fatalf("unmarshal exported JSON: %v", err)
+	}
+	if decoded[0]["odd_num"] != "+123" || decoded[0]["nan_num"] != "NaN" {
+		t.Fatalf("expected non-JSON numbers to serialize as strings, got %#v", decoded[0])
+	}
+}

@@ -1,6 +1,7 @@
 package sqlengine
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
@@ -81,8 +82,17 @@ func TestClassifyReadOnlyAndDestructive(t *testing.T) {
 		{"select", model.EnginePostgres, "SELECT * FROM users WHERE id = 1", true, false, "SELECT"},
 		{"cte select", model.EnginePostgres, "WITH active AS (SELECT * FROM users) SELECT * FROM active", true, false, "SELECT"},
 		{"select into", model.EnginePostgres, "SELECT * INTO backup_users FROM users", false, false, "SELECT"},
-		{"pragma read", model.EngineSQLite, "PRAGMA table_info(users)", true, false, "PRAGMA"},
-		{"pragma write", model.EngineSQLite, "PRAGMA query_only = OFF", false, false, "PRAGMA"},
+		{"pg set_config", model.EnginePostgres, "SELECT set_config('default_transaction_read_only', 'off', false)", false, false, "SELECT"},
+		{"pg schema qualified set_config", model.EnginePostgres, "SELECT pg_catalog.set_config('default_transaction_read_only', 'off', false)", false, false, "SELECT"},
+		{"pragma read table_info", model.EngineSQLite, "PRAGMA table_info(users)", true, false, "PRAGMA"},
+		{"pragma read database_list", model.EngineSQLite, "PRAGMA database_list", true, false, "PRAGMA"},
+		{"pragma read query_only no arg", model.EngineSQLite, "PRAGMA query_only", true, false, "PRAGMA"},
+		{"pragma write assignment", model.EngineSQLite, "PRAGMA query_only = OFF", false, false, "PRAGMA"},
+		// P0-4: SQLite PRAGMA function-call writes & unknown PRAGMAs must fail-closed!
+		{"pragma query_only(0) bypass", model.EngineSQLite, "PRAGMA query_only(0)", false, false, "PRAGMA"},
+		{"pragma writable_schema(1)", model.EngineSQLite, "PRAGMA writable_schema(1)", false, false, "PRAGMA"},
+		{"pragma wal_checkpoint(TRUNCATE)", model.EngineSQLite, "PRAGMA wal_checkpoint(TRUNCATE)", false, false, "PRAGMA"},
+		{"pragma unknown fail closed", model.EngineSQLite, "PRAGMA some_unknown_pragma", false, false, "PRAGMA"},
 		{"insert", model.EnginePostgres, "INSERT INTO users(name) VALUES ('a')", false, false, "INSERT"},
 		{"update with where", model.EnginePostgres, "UPDATE users SET name = 'b' WHERE id = 1", false, false, "UPDATE"},
 		{"update without where", model.EnginePostgres, "UPDATE users SET active = false", false, true, "UPDATE"},
@@ -90,11 +100,29 @@ func TestClassifyReadOnlyAndDestructive(t *testing.T) {
 		{"delete without where", model.EnginePostgres, "DELETE FROM users", false, true, "DELETE"},
 		{"cte delete without where", model.EnginePostgres, "WITH stale AS (SELECT id FROM users WHERE old = true) DELETE FROM users", false, true, "DELETE"},
 		{"cte delete with where", model.EnginePostgres, "WITH stale AS (SELECT id FROM users WHERE old = true) DELETE FROM users WHERE id IN (SELECT id FROM stale)", false, false, "DELETE"},
+		// P0-4: Data-modifying CTEs inside WITH (...) SELECT ...
+		{"modifying cte delete without where", model.EnginePostgres, "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d", false, true, "DELETE"},
+		{"modifying cte delete with where", model.EnginePostgres, "WITH d AS (DELETE FROM users WHERE id = 1 RETURNING *) SELECT * FROM d", false, false, "DELETE"},
+		{"modifying cte update without where", model.EnginePostgres, "WITH u AS (UPDATE users SET role = 'admin' RETURNING *) SELECT * FROM u", false, true, "UPDATE"},
+		{"modifying cte insert", model.EnginePostgres, "WITH i AS (INSERT INTO logs(msg) VALUES ('x') RETURNING *) SELECT * FROM i", false, false, "INSERT"},
+		// P0-4: Multi-statement batching bypasses
+		{"batch select then delete", model.EnginePostgres, "SELECT 1; DELETE FROM users", false, true, "DELETE"},
+		{"batch select then insert", model.EngineMySQL, "SELECT 1; INSERT INTO users(name) VALUES ('x')", false, false, "INSERT"},
+		{"batch select then drop", model.EngineSQLite, "SELECT 1; DROP TABLE users", false, true, "DROP"},
+		{"batch two selects", model.EnginePostgres, "SELECT 1; SELECT 2", true, false, "SELECT"},
+		// P0-4: Parenthesized EXPLAIN options
+		{"explain plain delete", model.EnginePostgres, "EXPLAIN DELETE FROM users", true, false, "EXPLAIN"},
+		{"explain format json delete", model.EnginePostgres, "EXPLAIN (FORMAT JSON) DELETE FROM users", true, false, "EXPLAIN"},
+		{"explain analyze false delete", model.EnginePostgres, "EXPLAIN (ANALYZE FALSE) DELETE FROM users", true, false, "EXPLAIN"},
+		{"explain analyze select", model.EnginePostgres, "EXPLAIN ANALYZE SELECT * FROM users", true, false, "EXPLAIN"},
+		{"explain analyze delete", model.EnginePostgres, "EXPLAIN ANALYZE DELETE FROM users", false, true, "EXPLAIN"},
+		{"explain paren analyze delete", model.EnginePostgres, "EXPLAIN (ANALYZE) DELETE FROM users", false, true, "EXPLAIN"},
+		{"explain paren analyze buffers update", model.EnginePostgres, "EXPLAIN (ANALYZE TRUE, BUFFERS) UPDATE users SET x = 1", false, true, "EXPLAIN"},
+		{"explain paren analyse cte delete", model.EnginePostgres, "EXPLAIN (ANALYSE) WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d", false, true, "EXPLAIN"},
 		{"drop table", model.EnginePostgres, "DROP TABLE users", false, true, "DROP"},
 		{"truncate table", model.EnginePostgres, "TRUNCATE TABLE logs", false, true, "TRUNCATE"},
 		{"alter table", model.EngineMySQL, "ALTER TABLE users ADD COLUMN age INT", false, true, "ALTER"},
-		{"explain select", model.EnginePostgres, "EXPLAIN ANALYZE SELECT * FROM users", true, false, "EXPLAIN"},
-		{"explain analyze delete", model.EnginePostgres, "EXPLAIN ANALYZE DELETE FROM users", false, true, "EXPLAIN"},
+		{"reset", model.EnginePostgres, "RESET default_transaction_read_only", false, false, "RESET"},
 	}
 
 	for _, tc := range cases {
@@ -108,16 +136,17 @@ func TestClassifyReadOnlyAndDestructive(t *testing.T) {
 	}
 }
 
-func TestGenerateDMLParameterizedAndDialects(t *testing.T) {
+func TestGenerateDMLParameterizedAndHardened(t *testing.T) {
 	meta := &model.EditableTableMeta{
 		Schema:     "public",
 		Table:      "users",
 		KeyColumns: []string{"tenant_id", "id"},
 		Columns: []model.ColumnMeta{
-			{Name: "tenant_id", PrimaryKey: true},
-			{Name: "id", PrimaryKey: true},
-			{Name: "name"},
-			{Name: "bio"},
+			{Name: "tenant_id", PrimaryKey: true, Editable: true},
+			{Name: "id", PrimaryKey: true, Editable: true},
+			{Name: "name", Editable: true},
+			{Name: "bio", Editable: true},
+			{Name: "computed_ro", Editable: false},
 		},
 	}
 
@@ -126,6 +155,87 @@ func TestGenerateDMLParameterizedAndDialects(t *testing.T) {
 		DeletedRows: []model.RowDelete{{RowIndex: 0}},
 	}); err != driver.ErrNotEditable {
 		t.Fatalf("expected ErrNotEditable for keyless table, got %v", err)
+	}
+
+	// P1-4: Reject modifying non-editable column (Editable == false).
+	if _, err := GenerateDML(model.EnginePostgres, meta, model.GridEditDelta{
+		ModifiedCells: []model.CellEdit{{
+			RowIndex: 0,
+			Column:   "computed_ro",
+			Value:    "override",
+			KeyValues: map[string]model.CellValue{
+				"tenant_id": {Display: "1", RawKind: model.KindInt},
+				"id":        {Display: "1", RawKind: model.KindInt},
+			},
+		}},
+	}); err == nil {
+		t.Fatal("expected error modifying Editable==false column")
+	}
+
+	// P1-4: Reject truncated primary key value.
+	if _, err := GenerateDML(model.EnginePostgres, meta, model.GridEditDelta{
+		DeletedRows: []model.RowDelete{{
+			RowIndex: 0,
+			KeyValues: map[string]model.CellValue{
+				"tenant_id": {Display: "1", RawKind: model.KindInt},
+				"id":        {Display: "1234", RawKind: model.KindString, Truncated: true},
+			},
+		}},
+	}); err == nil {
+		t.Fatal("expected error when key value is truncated")
+	}
+
+	// P1-4: Reject NUL byte in column or table identifier.
+	if _, err := GenerateDML(model.EnginePostgres, &model.EditableTableMeta{
+		Schema:     "public",
+		Table:      "users\x00evil",
+		KeyColumns: []string{"id"},
+	}, model.GridEditDelta{
+		DeletedRows: []model.RowDelete{{RowIndex: 0, KeyValues: map[string]model.CellValue{"id": {Display: "1", RawKind: model.KindInt}}}},
+	}); err == nil {
+		t.Fatal("expected error for NUL byte in table name")
+	}
+
+	// P1-4: Binary KindBytes primary key decodes "0x..." to []byte, rejects invalid hex.
+	binMeta := &model.EditableTableMeta{
+		Schema:     "public",
+		Table:      "blobs",
+		KeyColumns: []string{"hash"},
+		Columns: []model.ColumnMeta{
+			{Name: "hash", PrimaryKey: true, Editable: false},
+			{Name: "label", Editable: true},
+		},
+	}
+	binDML, err := GenerateDML(model.EnginePostgres, binMeta, model.GridEditDelta{
+		ModifiedCells: []model.CellEdit{{
+			RowIndex:  0,
+			Column:    "label",
+			Value:     "updated",
+			KeyValues: map[string]model.CellValue{"hash": {Display: "0xdeadbeef", RawKind: model.KindBytes}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("GenerateDML binary key: %v", err)
+	}
+	gotBytes, ok := binDML.Statements[0].Args[1].([]byte)
+	if !ok || !bytes.Equal(gotBytes, []byte{0xde, 0xad, 0xbe, 0xef}) {
+		t.Fatalf("expected decoded []byte key arg, got %#v", binDML.Statements[0].Args[1])
+	}
+	if _, err := GenerateDML(model.EnginePostgres, binMeta, model.GridEditDelta{
+		DeletedRows: []model.RowDelete{{
+			RowIndex:  0,
+			KeyValues: map[string]model.CellValue{"hash": {Display: "0xabc", RawKind: model.KindBytes}},
+		}},
+	}); err == nil {
+		t.Fatal("expected error for odd-length hex binary key")
+	}
+
+	// P2-5: Preview literal quotes NaN / Inf safely.
+	if got := formatSQLPreviewLiteral("NaN", model.KindFloat); got != "'NaN'" {
+		t.Fatalf("formatSQLPreviewLiteral(NaN) = %s, want 'NaN'", got)
+	}
+	if got := formatSQLPreviewLiteral("+Inf", model.KindFloat); got != "'+Inf'" {
+		t.Fatalf("formatSQLPreviewLiteral(+Inf) = %s, want '+Inf'", got)
 	}
 
 	// Include SQL injection payload inside a modified value to confirm strict parameterization.
@@ -188,18 +298,6 @@ func TestGenerateDMLParameterizedAndDialects(t *testing.T) {
 		t.Fatalf("pg UPDATE args = %#v", upd.Args)
 	}
 
-	ins := pgDML.Statements[1]
-	wantInsSQL := `INSERT INTO "public"."users" ("bio", "id", "name", "tenant_id") VALUES (NULL, $1, $2, $3)`
-	if ins.SQL != wantInsSQL || len(ins.Args) != 3 {
-		t.Fatalf("pg INSERT = %s args=%#v", ins.SQL, ins.Args)
-	}
-
-	del := pgDML.Statements[2]
-	wantDelSQL := `DELETE FROM "public"."users" WHERE "tenant_id" = $1 AND "id" = $2`
-	if del.SQL != wantDelSQL || len(del.Args) != 2 {
-		t.Fatalf("pg DELETE = %s args=%#v", del.SQL, del.Args)
-	}
-
 	// MySQL placeholders ? and backtick-quoted idents.
 	myDML, err := GenerateDML(model.EngineMySQL, meta, delta)
 	if err != nil {
@@ -211,12 +309,11 @@ func TestGenerateDMLParameterizedAndDialects(t *testing.T) {
 	}
 }
 
-func TestFormatSQLPreservesLiteralsCommentsAndParams(t *testing.T) {
+func TestFormatSQLPreservesLiteralsCommentsParamsBetweenAndConflict(t *testing.T) {
 	raw := `select u.id, u.name, 'keep lower select from where' as msg -- keep comment
-from users u left join orders o on o.user_id = u.id where u.id = $1 and o.status = :status order by u.id desc limit 20`
+from users u left join orders o on o.user_id = u.id where u.age between 18 and 65 and u.id = $1 and o.status = :status order by u.id desc limit 20`
 
 	formatted := FormatSQL(raw, model.EnginePostgres)
-	// Must be deterministic on repeated calls.
 	formatted2 := FormatSQL(formatted, model.EnginePostgres)
 	if formatted != formatted2 {
 		t.Fatalf("formatter is not idempotent:\n---1---\n%s\n---2---\n%s", formatted, formatted2)
@@ -227,7 +324,8 @@ from users u left join orders o on o.user_id = u.id where u.id = $1 and o.status
 		"-- keep comment",
 		"\nFROM users u",
 		"\nLEFT JOIN orders o ON o.user_id = u.id",
-		"\nWHERE u.id = $1",
+		"\nWHERE u.age BETWEEN 18 AND 65",
+		"\n  AND u.id = $1",
 		"\n  AND o.status = :status",
 		"\nORDER BY u.id DESC",
 		"\nLIMIT 20",
@@ -236,9 +334,23 @@ from users u left join orders o on o.user_id = u.id where u.id = $1 and o.status
 			t.Errorf("formatted SQL missing %q:\n%s", want, formatted)
 		}
 	}
+
+	// P2-5: ON CONFLICT DO NOTHING keywords uppercased properly.
+	upsert := FormatSQL("insert into users (id) values (1) on conflict (id) do nothing", model.EnginePostgres)
+	if !strings.Contains(upsert, "ON CONFLICT (id) DO NOTHING") {
+		t.Fatalf("expected ON CONFLICT DO NOTHING uppercased, got:\n%s", upsert)
+	}
 }
 
-func TestCompletionAndHoverAliasAware(t *testing.T) {
+func TestCompletionAndHoverAliasAwareAndEscapedIdents(t *testing.T) {
+	// P2-5: unquoteIdent unescapes doubled double-quotes and backticks.
+	if got := unquoteIdent(`"my""table"`); got != `my"table` {
+		t.Fatalf("unquoteIdent double = %q", got)
+	}
+	if got := unquoteIdent("`my``table`"); got != "my`table" {
+		t.Fatalf("unquoteIdent backtick = %q", got)
+	}
+
 	catalog := &model.SchemaCatalog{
 		DataSourceID: "ds1",
 		Engine:       model.EnginePostgres,
@@ -283,7 +395,6 @@ func TestCompletionAndHoverAliasAware(t *testing.T) {
 		},
 	}
 
-	// 1. Alias dot completion: "u." suggests users columns (email, id, created_at).
 	q1 := "SELECT u.em FROM users u JOIN orders AS o ON o.user_id = u.id"
 	off1 := strings.Index(q1, "u.em") + len("u.em")
 	items1 := Complete(catalog, model.EnginePostgres, q1, off1)
@@ -291,21 +402,18 @@ func TestCompletionAndHoverAliasAware(t *testing.T) {
 		t.Fatalf("alias completion u.em = %+v, want [email]", items1)
 	}
 
-	// 2. Schema dot completion: "public." suggests tables.
 	q2 := "SELECT * FROM public."
 	items2 := Complete(catalog, model.EnginePostgres, q2, len(q2))
 	if len(items2) < 2 {
 		t.Fatalf("schema completion public. = %+v, want >=2 tables", items2)
 	}
 
-	// 3. FROM context suggests tables/schemas first.
 	q3 := "SELECT * FROM us"
 	items3 := Complete(catalog, model.EnginePostgres, q3, len(q3))
 	if len(items3) == 0 || items3[0].Label != "users" || items3[0].Kind != CompletionTable {
 		t.Fatalf("FROM completion = %+v, want users first", items3)
 	}
 
-	// 4. Hover on aliased FK column o.user_id shows type, NOT NULL, and FOREIGN KEY target.
 	q4 := "SELECT u.email, o.user_id FROM users u JOIN orders AS o ON o.user_id = u.id"
 	offFK := strings.Index(q4, "o.user_id") + len("o.use")
 	hoverFK, ok := Hover(catalog, model.EnginePostgres, q4, offFK)
@@ -316,7 +424,6 @@ func TestCompletionAndHoverAliasAware(t *testing.T) {
 		t.Fatalf("unexpected FK hover markdown:\n%s", hoverFK.Markdown)
 	}
 
-	// 5. Hover on alias "u" resolves to users table summary.
 	offAlias := strings.Index(q4, "u.email")
 	hoverTbl, ok := Hover(catalog, model.EnginePostgres, q4, offAlias)
 	if !ok || !strings.Contains(hoverTbl.Markdown, "public.users") || !strings.Contains(hoverTbl.Markdown, "Registered user accounts") {

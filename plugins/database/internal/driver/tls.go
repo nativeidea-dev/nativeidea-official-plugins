@@ -56,8 +56,7 @@ func BuildTLSConfig(cfg model.SSLConfig, serverName string) (*tls.Config, error)
 		tlsCfg.InsecureSkipVerify = true
 	case model.SSLModeVerifyCA:
 		if cfg.InsecureSkipVerify {
-			tlsCfg.InsecureSkipVerify = true
-			break
+			return nil, fmt.Errorf("ssl mode %q cannot be combined with insecureSkipVerify=true", cfg.Mode)
 		}
 		// Verify certificate chain against CA without enforcing hostname matching.
 		tlsCfg.InsecureSkipVerify = true
@@ -66,8 +65,7 @@ func BuildTLSConfig(cfg model.SSLConfig, serverName string) (*tls.Config, error)
 		}
 	case model.SSLModeVerifyFull:
 		if cfg.InsecureSkipVerify {
-			tlsCfg.InsecureSkipVerify = true
-			break
+			return nil, fmt.Errorf("ssl mode %q cannot be combined with insecureSkipVerify=true", cfg.Mode)
 		}
 		tlsCfg.InsecureSkipVerify = false
 		tlsCfg.ServerName = strings.TrimSpace(serverName)

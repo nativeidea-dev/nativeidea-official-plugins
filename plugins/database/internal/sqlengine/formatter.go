@@ -22,7 +22,7 @@ var sqlKeywords = map[string]bool{
 	"WITH": true, "RECURSIVE": true,
 	"CASE": true, "WHEN": true, "THEN": true, "ELSE": true, "END": true,
 	"TRUE": true, "FALSE": true, "CAST": true, "OVER": true, "PARTITION": true,
-	"ON CONFLICT": true, "DO": true, "NOTHING": true,
+	"CONFLICT": true, "DO": true, "NOTHING": true,
 }
 
 // FormatSQL deterministically formats SQL statements while preserving string literals,
@@ -42,6 +42,7 @@ func FormatSQL(sql string, engine model.Engine) string {
 	parenDepth := 0
 	inSelectList := false
 	inCreateCols := false
+	inBetween := false
 	atLineStart := true
 	prevTok := sqlToken{}
 	hasPrev := false
@@ -190,7 +191,30 @@ func FormatSQL(sql string, engine model.Engine) string {
 				hasPrev = true
 				continue
 
+			case upper == "BETWEEN":
+				if !atLineStart && hasPrev && needsSpaceBetween(prevTok, tok) {
+					b.WriteByte(' ')
+				}
+				b.WriteString("BETWEEN")
+				inBetween = true
+				atLineStart = false
+				prevTok = tok
+				hasPrev = true
+				continue
+
 			case upper == "AND" || upper == "OR":
+				if upper == "AND" && inBetween {
+					if !atLineStart {
+						b.WriteByte(' ')
+					}
+					b.WriteString("AND")
+					inBetween = false
+					atLineStart = false
+					prevTok = tok
+					hasPrev = true
+					continue
+				}
+				inBetween = false
 				if hasPrev {
 					newline(1)
 				}
@@ -296,7 +320,7 @@ func needsSpaceBeforeLParen(prev sqlToken) bool {
 	if prev.kind == tokWord {
 		// Keywords like IN, VALUES, AS, ON, TABLE take a space before '('.
 		switch prev.upper {
-		case "IN", "VALUES", "AS", "ON", "FROM", "WHERE", "AND", "OR", "NOT", "EXISTS", "USING", "KEY", "REFERENCES", "OVER", "TABLE":
+		case "IN", "VALUES", "AS", "ON", "FROM", "WHERE", "AND", "OR", "NOT", "EXISTS", "USING", "KEY", "REFERENCES", "OVER", "TABLE", "CONFLICT":
 			return true
 		default:
 			// Function call like COUNT(, SUM(, COALESCE(

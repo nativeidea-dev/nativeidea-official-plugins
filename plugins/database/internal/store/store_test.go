@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -110,6 +111,7 @@ func TestStoreProjectBindingHistoryAndSchemaCache(t *testing.T) {
 		t.Fatalf("New store: %v", err)
 	}
 	st.SetMaxHistoryEntries(5)
+	st.SetHistoryCompactSlack(0)
 
 	// Project bindings.
 	projRoot := filepath.Join(root, "workspace-a")
@@ -174,6 +176,56 @@ func TestStoreProjectBindingHistoryAndSchemaCache(t *testing.T) {
 		t.Fatalf("remaining history len=%d err=%v", len(remaining), err)
 	}
 
+	// P1-2: Oversized SQL (>256 KiB) and ErrText (>32 KiB) are safely UTF-8 truncated and readable.
+	hugeSQL := "SELECT '" + strings.Repeat("数", 120000) + "'" // ~360 KiB UTF-8
+	hugeErr := strings.Repeat("错", 20000)                     // ~60 KiB UTF-8
+	if err := st.AppendHistory(model.HistoryEntry{
+		Timestamp:    time.Now(),
+		DataSourceID: "ds1",
+		SQL:          hugeSQL,
+		ErrText:      hugeErr,
+	}); err != nil {
+		t.Fatalf("AppendHistory oversized: %v", err)
+	}
+	loadedHuge, err := st.LoadHistory("ds1", 1)
+	if err != nil || len(loadedHuge) != 1 {
+		t.Fatalf("LoadHistory oversized: len=%d err=%v", len(loadedHuge), err)
+	}
+	if len(loadedHuge[0].SQL) > MaxHistorySQLBytes || len(loadedHuge[0].ErrText) > MaxHistoryErrBytes {
+		t.Fatalf("oversized history not truncated: sql=%d err=%d", len(loadedHuge[0].SQL), len(loadedHuge[0].ErrText))
+	}
+
+	// P1-2: Compaction hysteresis avoids rewriting history.jsonl until max + slack is exceeded.
+	hStore, err := New(filepath.Join(root, "hdata"), filepath.Join(root, "hcache"))
+	if err != nil {
+		t.Fatalf("New hStore: %v", err)
+	}
+	hStore.SetMaxHistoryEntries(5)
+	hStore.SetHistoryCompactSlack(3)
+	for i := 0; i < 8; i++ {
+		if err := hStore.AppendHistory(model.HistoryEntry{Timestamp: time.Now(), DataSourceID: "ds1", SQL: "SELECT 1"}); err != nil {
+			t.Fatalf("hStore append %d: %v", i, err)
+		}
+	}
+	rawBefore, err := os.ReadFile(filepath.Join(root, "hdata", "history.jsonl"))
+	if err != nil {
+		t.Fatalf("read history before compact: %v", err)
+	}
+	if lines := strings.Count(string(rawBefore), "\n"); lines != 8 {
+		t.Fatalf("expected 8 raw lines before slack threshold, got %d", lines)
+	}
+	// 9th append crosses max(5)+slack(3)=8 -> triggers atomic compaction down to 5 lines.
+	if err := hStore.AppendHistory(model.HistoryEntry{Timestamp: time.Now(), DataSourceID: "ds1", SQL: "SELECT 9"}); err != nil {
+		t.Fatalf("hStore append 9: %v", err)
+	}
+	rawAfter, err := os.ReadFile(filepath.Join(root, "hdata", "history.jsonl"))
+	if err != nil {
+		t.Fatalf("read history after compact: %v", err)
+	}
+	if lines := strings.Count(string(rawAfter), "\n"); lines != 5 {
+		t.Fatalf("expected 5 raw lines after compaction, got %d", lines)
+	}
+
 	// Schema cache.
 	cat := model.SchemaCatalog{
 		DataSourceID: "ds1",
@@ -201,14 +253,16 @@ func TestYAMLImportExportStripsSecretsAndValidatesPaths(t *testing.T) {
 	projRoot := t.TempDir()
 	configs := []model.DataSourceConfig{
 		{
-			ID:       "app-pg",
-			Name:     "App Postgres",
-			Engine:   model.EnginePostgres,
-			Host:     "localhost",
-			Port:     5432,
-			Database: "app",
-			Username: "dev",
-			ColorTag: model.ColorTagDev,
+			ID:           "app-pg",
+			Name:         "App Postgres",
+			Engine:       model.EnginePostgres,
+			Host:         "localhost",
+			Port:         5432,
+			Database:     "app",
+			Username:     "dev",
+			ColorTag:     model.ColorTagDev,
+			SavePassword: true,
+			StartupSQL:   "SET search_path TO public",
 		},
 		{
 			ID:       "local-db",
@@ -222,8 +276,24 @@ func TestYAMLImportExportStripsSecretsAndValidatesPaths(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExportYAML: %v", err)
 	}
-	if strings.Contains(strings.ToLower(string(exported)), "password:") {
-		t.Fatalf("exported YAML must not contain password fields:\n%s", string(exported))
+	lowerExp := strings.ToLower(string(exported))
+	if strings.Contains(lowerExp, "password:") || strings.Contains(lowerExp, "save_password: true") || strings.Contains(lowerExp, "startup_sql:") {
+		t.Fatalf("exported YAML must strip password, save_password, and startup_sql:\n%s", string(exported))
+	}
+
+	// P2-4: ExportYAMLFile uses shared workspace permissions (0644), NOT 0600.
+	yamlOutPath := filepath.Join(projRoot, ".nativeidea", "datasources.yaml")
+	if err := ExportYAMLFile(yamlOutPath, configs); err != nil {
+		t.Fatalf("ExportYAMLFile: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(yamlOutPath)
+		if err != nil {
+			t.Fatalf("stat exported yaml: %v", err)
+		}
+		if fi.Mode().Perm() != SharedFilePerm {
+			t.Fatalf("ExportYAMLFile perm = %o, want %o", fi.Mode().Perm(), SharedFilePerm)
+		}
 	}
 
 	imported, warnings, err := ImportYAML(exported, projRoot)
@@ -232,6 +302,48 @@ func TestYAMLImportExportStripsSecretsAndValidatesPaths(t *testing.T) {
 	}
 	if len(warnings) != 0 || len(imported) != 2 {
 		t.Fatalf("expected 2 configs and 0 warnings, got %d / %v", len(imported), warnings)
+	}
+	if imported[0].SavePassword || imported[0].StartupSQL != "" {
+		t.Fatalf("expected SavePassword=false and StartupSQL empty after export/import: %+v", imported[0])
+	}
+
+	// P1-1: Reject oversized (>1 MiB) YAML files in ImportYAMLFile.
+	bigYAMLPath := filepath.Join(projRoot, "huge.yaml")
+	if err := os.WriteFile(bigYAMLPath, bytes.Repeat([]byte("a"), MaxYAMLImportBytes+10), 0o644); err != nil {
+		t.Fatalf("write huge yaml: %v", err)
+	}
+	if _, _, err := ImportYAMLFile(bigYAMLPath, projRoot); err == nil {
+		t.Fatal("expected ImportYAMLFile to reject file exceeding 1 MiB limit")
+	}
+
+	// P1-1: Reject absolute POSIX, Windows drive, UNC, backslash traversal, trailing /.., and symlink escapes.
+	badPaths := []string{
+		`/etc/passwd`,
+		`C:\Windows\System32\app.db`,
+		`\\server\share\app.db`,
+		`..\..\secret.db`,
+		`subdir/..`,
+		`subdir\..`,
+		`../../etc/passwd`,
+	}
+	for _, bp := range badPaths {
+		yml := "version: 1\ndata_sources:\n  - id: bad\n    name: Bad\n    engine: sqlite\n    file_path: '" + bp + "'\n"
+		if _, _, err := ImportYAML([]byte(yml), projRoot); err == nil {
+			t.Errorf("expected ImportYAML to reject unsafe sqlite path %q", bp)
+		}
+	}
+
+	// P1-1: Symlink escape check (POSIX).
+	if runtime.GOOS != "windows" {
+		outsideDir := t.TempDir()
+		linkPath := filepath.Join(projRoot, "escape_link")
+		if err := os.Symlink(outsideDir, linkPath); err != nil {
+			t.Fatalf("create symlink: %v", err)
+		}
+		symlinkYAML := "version: 1\ndata_sources:\n  - id: sym\n    name: Sym\n    engine: sqlite\n    file_path: 'escape_link/app.db'\n"
+		if _, _, err := ImportYAML([]byte(symlinkYAML), projRoot); err == nil {
+			t.Fatal("expected ImportYAML to reject symlink escaping project root")
+		}
 	}
 
 	// YAML containing secret fields must strip them and emit warnings.

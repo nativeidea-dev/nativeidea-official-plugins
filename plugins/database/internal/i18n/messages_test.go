@@ -32,6 +32,13 @@ func TestCatalogKeyParityBetweenENAndZhHans(t *testing.T) {
 		zhVerbs := fmtVerbRe.FindAllString(zhVal, -1)
 		if len(enVerbs) != len(zhVerbs) {
 			t.Errorf("format placeholder count mismatch for key %q: en=%v zh-Hans=%v", k, enVerbs, zhVerbs)
+			continue
+		}
+		// P2-5: Compare placeholder verb types position-by-position.
+		for idx := range enVerbs {
+			if enVerbs[idx] != zhVerbs[idx] {
+				t.Errorf("format placeholder mismatch for key %q at pos %d: en=%q zh-Hans=%q", k, idx, enVerbs[idx], zhVerbs[idx])
+			}
 		}
 	}
 

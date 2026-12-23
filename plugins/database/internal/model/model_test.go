@@ -37,6 +37,18 @@ func TestEngineHelpers(t *testing.T) {
 	if EnginePostgres.Placeholder(3) != "$3" || EngineMySQL.Placeholder(3) != "?" || EngineSQLite.Placeholder(3) != "?" {
 		t.Fatal("Placeholder mismatch")
 	}
+	if err := ValidateIdent("users\x00evil"); err == nil {
+		t.Fatal("expected ValidateIdent to reject NUL byte")
+	}
+	if _, err := EnginePostgres.SafeQuoteIdent("col\x00x"); err == nil {
+		t.Fatal("expected SafeQuoteIdent to reject NUL byte")
+	}
+	if _, err := EnginePostgres.SafeQuoteTable("pub\x00lic", "users"); err == nil {
+		t.Fatal("expected SafeQuoteTable to reject NUL byte in schema")
+	}
+	if _, err := EngineMySQL.SafeQuoteTable("app", "usr\x00tbl"); err == nil {
+		t.Fatal("expected SafeQuoteTable to reject NUL byte in table")
+	}
 }
 
 func TestDataSourceConfigValidationAndDefaults(t *testing.T) {

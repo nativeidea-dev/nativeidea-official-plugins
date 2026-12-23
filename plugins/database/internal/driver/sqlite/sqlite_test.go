@@ -303,6 +303,101 @@ func TestSQLiteEndToEndIntrospectionPaginationDMLAndReadOnly(t *testing.T) {
 	if _, err := roSess.ExecDMLBatch(ctx, []driver.ParameterizedStmt{{SQL: "DELETE FROM notes"}}); err != driver.ErrReadOnly {
 		t.Fatalf("read-only ExecDMLBatch err = %v, want ErrReadOnly", err)
 	}
+
+	// P0-3: Layer 1 blocks PRAGMA privilege escalation / ATTACH / VACUUM in read-only mode.
+	for _, blocked := range []string{
+		`PRAGMA query_only(0)`,
+		`PRAGMA query_only = OFF`,
+		`PRAGMA writable_schema = ON`,
+		`ATTACH DATABASE ':memory:' AS aux`,
+		`VACUUM`,
+		`SELECT 1; DELETE FROM notes`,
+	} {
+		if _, err := roSess.Query(ctx, blocked, driver.QueryOptions{}); err == nil {
+			t.Errorf("read-only SQLite must block %q via Layer 1", blocked)
+		}
+	}
+
+	// P2-1: Read-only QueryTablePage must set EditableTable == nil.
+	roPage, err := roSess.QueryTablePage(ctx, driver.TablePageRequest{Schema: "main", Table: "employees", Limit: 10})
+	if err != nil {
+		t.Fatalf("ro QueryTablePage: %v", err)
+	}
+	if roPage.EditableTable != nil {
+		t.Fatalf("read-only QueryTablePage must return EditableTable == nil, got %+v", roPage.EditableTable)
+	}
+}
+
+func TestSQLiteReadOnlyMemoryStartupSQLAndPathConversion(t *testing.T) {
+	ctx := context.Background()
+	drv := sqlite.NewDriver()
+
+	// P0-3: :memory: with ReadOnly=true enforces PRAGMA query_only = ON and Layer 1 guard.
+	memRO, err := drv.Open(ctx, driver.ConnectOptions{
+		Config: model.DataSourceConfig{
+			ID:       "mem-ro",
+			Name:     "Memory RO",
+			Engine:   model.EngineSQLite,
+			FilePath: ":memory:",
+			ReadOnly: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("open :memory: ro: %v", err)
+	}
+	defer memRO.Close()
+	if _, err := memRO.Query(ctx, "SELECT 1", driver.QueryOptions{}); err != nil {
+		t.Fatalf("select on :memory: ro failed: %v", err)
+	}
+	if _, err := memRO.Query(ctx, "CREATE TABLE x (id INT)", driver.QueryOptions{}); err == nil {
+		t.Fatal("expected write on :memory: ro to be blocked")
+	}
+
+	// P0-3: StartupSQL with non-read-only statement rejected when ReadOnly=true.
+	if _, err := drv.Open(ctx, driver.ConnectOptions{
+		Config: model.DataSourceConfig{
+			ID:         "mem-ro-startup",
+			Name:       "Memory RO Startup",
+			Engine:     model.EngineSQLite,
+			FilePath:   ":memory:",
+			ReadOnly:   true,
+			StartupSQL: "PRAGMA query_only = OFF",
+		},
+	}); err == nil {
+		t.Fatal("expected StartupSQL PRAGMA query_only = OFF to be rejected in read-only mode")
+	}
+
+	// P2-3: Windows drive-letter path conversion in BuildDSN.
+	winDSN, err := sqlite.BuildDSN(model.DataSourceConfig{
+		ID:       "win-db",
+		Name:     "Win DB",
+		Engine:   model.EngineSQLite,
+		FilePath: `C:\data\db\app#1?.db`,
+		ReadOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildDSN windows path: %v", err)
+	}
+	if !strings.HasPrefix(winDSN, "file:/C:/data/db/app%231%3F.db?") || !strings.Contains(winDSN, "mode=ro") {
+		t.Fatalf("unexpected Windows SQLite URI DSN: %s", winDSN)
+	}
+
+	// P2-3: WITHOUT ROWID with multi-whitespace / comments is detected accurately.
+	sess := openTestSQLite(t, ":memory:", false)
+	if _, err := sess.Query(ctx, `CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT) WITHOUT /* keep */
+		ROWID`, driver.QueryOptions{}); err != nil {
+		t.Fatalf("create without rowid table: %v", err)
+	}
+	if _, err := sess.Query(ctx, `INSERT INTO kv(k, v) VALUES ('a', '1')`, driver.QueryOptions{}); err != nil {
+		t.Fatalf("insert kv: %v", err)
+	}
+	kvPage, err := sess.QueryTablePage(ctx, driver.TablePageRequest{Schema: "main", Table: "kv", Limit: 10})
+	if err != nil {
+		t.Fatalf("QueryTablePage(kv): %v", err)
+	}
+	if kvPage.EditableTable == nil || kvPage.EditableTable.UseRowID {
+		t.Fatalf("expected PK-based editable table without rowid, got %+v", kvPage.EditableTable)
+	}
 }
 
 func TestSQLiteCellTruncationAndContextCancellation(t *testing.T) {

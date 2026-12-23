@@ -1,8 +1,10 @@
 package sqlengine
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,30 +21,41 @@ type GeneratedDML struct {
 }
 
 // GenerateDML builds dialect-aware parameterized UPDATE, INSERT, and DELETE statements
-// from a GridEditDelta and EditableTableMeta. Refuses edits when meta has no primary key / rowid.
+// from a GridEditDelta and EditableTableMeta. Refuses edits when meta has no primary key / rowid,
+// when column/table identifiers contain NUL bytes, when targeting non-editable columns, or when
+// row key values are truncated or malformed.
 func GenerateDML(engine model.Engine, meta *model.EditableTableMeta, delta model.GridEditDelta) (*GeneratedDML, error) {
 	if meta == nil || strings.TrimSpace(meta.Table) == "" || len(meta.KeyColumns) == 0 {
 		return nil, driver.ErrNotEditable
+	}
+	qTable, err := engine.SafeQuoteTable(meta.Schema, meta.Table)
+	if err != nil {
+		return nil, fmt.Errorf("invalid editable table metadata: %w", err)
 	}
 	if delta.IsEmpty() {
 		return &GeneratedDML{}, nil
 	}
 
-	knownCols := make(map[string]bool, len(meta.Columns))
+	colMetaByName := make(map[string]model.ColumnMeta, len(meta.Columns))
 	for _, c := range meta.Columns {
-		knownCols[c.Name] = true
+		colMetaByName[c.Name] = c
 	}
-	validateCol := func(col string) error {
-		if strings.TrimSpace(col) == "" {
-			return errors.New("column name must not be empty")
+	validateEditableCol := func(col string) error {
+		if err := model.ValidateIdent(col); err != nil {
+			return fmt.Errorf("invalid column name %q: %w", col, err)
 		}
-		if len(knownCols) > 0 && !knownCols[col] {
-			return fmt.Errorf("unknown column %q on table %s", col, meta.Table)
+		if len(colMetaByName) > 0 {
+			cm, ok := colMetaByName[col]
+			if !ok {
+				return fmt.Errorf("unknown column %q on table %s", col, meta.Table)
+			}
+			if !cm.Editable {
+				return fmt.Errorf("column %q on table %s is not editable", col, meta.Table)
+			}
 		}
 		return nil
 	}
 
-	qTable := engine.QuoteTable(meta.Schema, meta.Table)
 	var stmts []driver.ParameterizedStmt
 	var previews []string
 
@@ -56,7 +69,7 @@ func GenerateDML(engine model.Engine, meta *model.EditableTableMeta, delta model
 		byRow := make(map[int]*rowUpdate)
 		var rowOrder []int
 		for _, ce := range delta.ModifiedCells {
-			if err := validateCol(ce.Column); err != nil {
+			if err := validateEditableCol(ce.Column); err != nil {
 				return nil, err
 			}
 			ru, ok := byRow[ce.RowIndex]
@@ -91,7 +104,10 @@ func GenerateDML(engine model.Engine, meta *model.EditableTableMeta, delta model
 
 			for _, col := range cols {
 				ce := ru.edits[col]
-				qCol := engine.QuoteIdent(col)
+				qCol, err := engine.SafeQuoteIdent(col)
+				if err != nil {
+					return nil, err
+				}
 				if ce.SetNull {
 					setParts = append(setParts, qCol+" = NULL")
 					previewSetParts = append(previewSetParts, qCol+" = NULL")
@@ -132,7 +148,7 @@ func GenerateDML(engine model.Engine, meta *model.EditableTableMeta, delta model
 		}
 		cols := make([]string, 0, len(colSet))
 		for c := range colSet {
-			if err := validateCol(c); err != nil {
+			if err := validateEditableCol(c); err != nil {
 				return nil, err
 			}
 			cols = append(cols, c)
@@ -146,7 +162,11 @@ func GenerateDML(engine model.Engine, meta *model.EditableTableMeta, delta model
 		paramIdx := 1
 
 		for idx, c := range cols {
-			qCols[idx] = engine.QuoteIdent(c)
+			qCol, err := engine.SafeQuoteIdent(c)
+			if err != nil {
+				return nil, err
+			}
+			qCols[idx] = qCol
 			if ins.NullColumns[c] {
 				placeholders[idx] = "NULL"
 				previewVals[idx] = "NULL"
@@ -192,46 +212,74 @@ func buildKeyWhere(engine model.Engine, keyColumns []string, keyValues map[strin
 	paramIdx := startParam
 
 	for _, kc := range keyColumns {
+		qCol, err := engine.SafeQuoteIdent(kc)
+		if err != nil {
+			return "", "", nil, fmt.Errorf("invalid key column %q: %w", kc, err)
+		}
 		kv, ok := keyValues[kc]
 		if !ok {
 			return "", "", nil, fmt.Errorf("missing key value for column %q", kc)
 		}
-		qCol := engine.QuoteIdent(kc)
+		if kv.Truncated {
+			return "", "", nil, fmt.Errorf("key value for column %q is truncated; cannot safely match row", kc)
+		}
 		if kv.IsNull {
 			parts = append(parts, qCol+" IS NULL")
 			previewParts = append(previewParts, qCol+" IS NULL")
 			continue
 		}
+		argVal, err := typedKeyArg(kv)
+		if err != nil {
+			return "", "", nil, fmt.Errorf("key column %q: %w", kc, err)
+		}
 		parts = append(parts, fmt.Sprintf("%s = %s", qCol, engine.Placeholder(paramIdx)))
 		previewParts = append(previewParts, fmt.Sprintf("%s = %s", qCol, formatSQLPreviewLiteral(kv.Display, kv.RawKind)))
-		args = append(args, typedKeyArg(kv))
+		args = append(args, argVal)
 		paramIdx++
 	}
 	return strings.Join(parts, " AND "), strings.Join(previewParts, " AND "), args, nil
 }
 
-func typedKeyArg(cv model.CellValue) any {
+func typedKeyArg(cv model.CellValue) (any, error) {
 	switch cv.RawKind {
 	case model.KindInt:
 		if n, err := strconv.ParseInt(cv.Display, 10, 64); err == nil {
-			return n
+			return n, nil
 		}
 	case model.KindFloat:
-		if f, err := strconv.ParseFloat(cv.Display, 64); err == nil {
-			return f
+		if f, err := strconv.ParseFloat(cv.Display, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return f, nil
 		}
 	case model.KindBool:
 		if b, err := strconv.ParseBool(cv.Display); err == nil {
-			return b
+			return b, nil
 		}
+	case model.KindBytes:
+		raw := strings.TrimSpace(cv.Display)
+		if !strings.HasPrefix(raw, "0x") && !strings.HasPrefix(raw, "0X") {
+			return nil, fmt.Errorf("binary key value must have 0x hex prefix")
+		}
+		hexPart := raw[2:]
+		if len(hexPart)%2 != 0 {
+			return nil, fmt.Errorf("binary key hex value has odd length")
+		}
+		decoded, err := hex.DecodeString(hexPart)
+		if err != nil {
+			return nil, fmt.Errorf("invalid binary key hex value: %w", err)
+		}
+		return decoded, nil
 	}
-	return cv.Display
+	return cv.Display, nil
 }
 
 func formatSQLPreviewLiteral(val string, kind model.RawKind) string {
 	switch kind {
-	case model.KindInt, model.KindFloat:
-		if _, err := strconv.ParseFloat(val, 64); err == nil {
+	case model.KindInt:
+		if _, err := strconv.ParseInt(val, 10, 64); err == nil {
+			return val
+		}
+	case model.KindFloat:
+		if f, err := strconv.ParseFloat(val, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 			return val
 		}
 	case model.KindBool:

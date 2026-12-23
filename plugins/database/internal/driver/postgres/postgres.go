@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/driver"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/model"
+	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/sqlengine"
 )
 
 // Driver implements driver.Driver for PostgreSQL using pure-Go github.com/jackc/pgx/v5.
@@ -26,8 +28,8 @@ func NewDriver() *Driver { return &Driver{} }
 // Engine returns model.EnginePostgres.
 func (d *Driver) Engine() model.Engine { return model.EnginePostgres }
 
-// BuildConnConfig constructs a pgx.ConnConfig honoring custom SSH dialers, TLS/mTLS,
-// ephemeral runtime passwords, and server-side default_transaction_read_only.
+// BuildConnConfig constructs a pgx.ConnConfig isolated from ambient PG* environment variables
+// and honoring custom SSH dialers, TLS/mTLS, ephemeral runtime passwords, and server-side read-only.
 func BuildConnConfig(opts driver.ConnectOptions) (*pgx.ConnConfig, error) {
 	cfg := opts.Config
 	cfg.ApplyDefaults()
@@ -35,7 +37,8 @@ func BuildConnConfig(opts driver.ConnectOptions) (*pgx.ConnConfig, error) {
 		return nil, err
 	}
 
-	cc, err := pgx.ParseConfig("")
+	// Pass an explicit base DSN so pgx does not inherit ambient PGHOST/PGPORT/PGDATABASE/PGUSER/PGSSLMODE/PGPASSFILE.
+	cc, err := pgx.ParseConfig("host=127.0.0.1 port=5432 dbname=postgres user=postgres sslmode=disable")
 	if err != nil {
 		return nil, fmt.Errorf("init pgx config: %w", err)
 	}
@@ -45,6 +48,11 @@ func BuildConnConfig(opts driver.ConnectOptions) (*pgx.ConnConfig, error) {
 	cc.User = cfg.Username
 	cc.Password = opts.Credentials.Password
 	cc.ConnectTimeout = time.Duration(cfg.QueryTimeoutSec) * time.Second
+	// Explicitly clear any environment-derived fallbacks and runtime parameters (e.g. PGOPTIONS).
+	cc.Fallbacks = nil
+	cc.RuntimeParams = map[string]string{
+		"application_name": "NativeIDEA Database",
+	}
 
 	if opts.DialContext != nil {
 		cc.DialFunc = pgconn.DialFunc(opts.DialContext)
@@ -65,10 +73,6 @@ func BuildConnConfig(opts driver.ConnectOptions) (*pgx.ConnConfig, error) {
 		}
 	}
 
-	if cc.RuntimeParams == nil {
-		cc.RuntimeParams = map[string]string{}
-	}
-	cc.RuntimeParams["application_name"] = "NativeIDEA Database"
 	if cfg.ReadOnly {
 		cc.RuntimeParams["default_transaction_read_only"] = "on"
 	}
@@ -172,41 +176,62 @@ type Session struct {
 	cfg  model.DataSourceConfig
 	conn pgConn
 
-	txMu sync.Mutex
+	opMu sync.Mutex // serializes single-connection pgx operations
 	tx   pgTx
 
-	cancelMu     sync.Mutex
-	activeCancel context.CancelFunc
-	closed       bool
+	cancelSeq     atomic.Uint64
+	cancelMu      sync.Mutex
+	activeCancels map[uint64]context.CancelFunc
+	closed        bool
 }
 
 func newSession(ctx context.Context, cfg model.DataSourceConfig, conn pgConn) (*Session, error) {
 	cfg.ApplyDefaults()
-	s := &Session{cfg: cfg, conn: conn}
+	s := &Session{
+		cfg:           cfg,
+		conn:          conn,
+		activeCancels: make(map[uint64]context.CancelFunc),
+	}
 
 	if cfg.ReadOnly {
-		if err := s.verifyReadOnly(ctx); err != nil {
+		if err := s.verifyReadOnly(ctx, true); err != nil {
 			_ = conn.Close(ctx)
 			return nil, err
 		}
 	}
 
 	if stmt := strings.TrimSpace(cfg.StartupSQL); stmt != "" {
+		if cfg.ReadOnly {
+			cls := sqlengine.Classify(stmt, model.EnginePostgres)
+			if !cls.IsReadOnly {
+				_ = conn.Close(ctx)
+				return nil, fmt.Errorf("%w: startup sql is not read-only (%s)", driver.ErrReadOnly, cls.PrimaryVerb)
+			}
+		}
 		if _, err := conn.Exec(ctx, stmt); err != nil {
 			_ = conn.Close(ctx)
 			return nil, fmt.Errorf("execute startup sql: %w", err)
+		}
+		if cfg.ReadOnly {
+			if err := s.verifyReadOnly(ctx, false); err != nil {
+				_ = conn.Close(ctx)
+				return nil, fmt.Errorf("post-startup read-only verification failed: %w", err)
+			}
 		}
 	}
 
 	return s, nil
 }
 
-func (s *Session) verifyReadOnly(ctx context.Context) error {
+func (s *Session) verifyReadOnly(ctx context.Context, allowSet bool) error {
 	var state string
 	if err := s.conn.QueryRow(ctx, "SHOW transaction_read_only").Scan(&state); err != nil {
 		return fmt.Errorf("verify postgres read-only state: %w", err)
 	}
 	if !strings.EqualFold(strings.TrimSpace(state), "on") {
+		if !allowSet {
+			return fmt.Errorf("postgres read-only state was weakened (transaction_read_only=%q)", state)
+		}
 		if _, err := s.conn.Exec(ctx, "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"); err != nil {
 			return fmt.Errorf("set postgres session read-only: %w", err)
 		}
@@ -225,51 +250,44 @@ func (s *Session) Engine() model.Engine { return model.EnginePostgres }
 
 func (s *Session) withCancel(ctx context.Context) (context.Context, func()) {
 	cctx, cancel := context.WithCancel(ctx)
+	id := s.cancelSeq.Add(1)
 	s.cancelMu.Lock()
-	s.activeCancel = cancel
+	if s.closed {
+		s.cancelMu.Unlock()
+		cancel()
+		return cctx, func() {}
+	}
+	s.activeCancels[id] = cancel
 	s.cancelMu.Unlock()
 	return cctx, func() {
 		s.cancelMu.Lock()
-		s.activeCancel = nil
+		delete(s.activeCancels, id)
 		s.cancelMu.Unlock()
 		cancel()
 	}
 }
 
-func (s *Session) query(ctx context.Context, sql string, args ...any) (pgRows, error) {
-	s.txMu.Lock()
-	tx := s.tx
-	s.txMu.Unlock()
-	if tx != nil {
-		return tx.Query(ctx, sql, args...)
+func (s *Session) queryLocked(ctx context.Context, sql string, args ...any) (pgRows, error) {
+	if s.tx != nil {
+		return s.tx.Query(ctx, sql, args...)
 	}
 	return s.conn.Query(ctx, sql, args...)
 }
 
-func (s *Session) queryRow(ctx context.Context, sql string, args ...any) pgRow {
-	s.txMu.Lock()
-	tx := s.tx
-	s.txMu.Unlock()
-	if tx != nil {
-		return tx.QueryRow(ctx, sql, args...)
+func (s *Session) queryRowLocked(ctx context.Context, sql string, args ...any) pgRow {
+	if s.tx != nil {
+		return s.tx.QueryRow(ctx, sql, args...)
 	}
 	return s.conn.QueryRow(ctx, sql, args...)
 }
 
-func (s *Session) exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-	s.txMu.Lock()
-	tx := s.tx
-	s.txMu.Unlock()
-	if tx != nil {
-		return tx.Exec(ctx, sql, args...)
-	}
-	return s.conn.Exec(ctx, sql, args...)
-}
-
 // TestConnection verifies PostgreSQL connectivity and retrieves server version and read-only status.
 func (s *Session) TestConnection(ctx context.Context) (*driver.ServerInfo, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
 	var version, dbName, ro string
-	err := s.queryRow(ctx, `SELECT version(), current_database(), current_setting('transaction_read_only')`).Scan(&version, &dbName, &ro)
+	err := s.queryRowLocked(ctx, `SELECT version(), current_database(), current_setting('transaction_read_only')`).Scan(&version, &dbName, &ro)
 	if err != nil {
 		return nil, fmt.Errorf("postgres test connection: %w", err)
 	}
@@ -379,7 +397,10 @@ ORDER BY con.conname ASC`
 
 // IntrospectSchemas lists non-temporary PostgreSQL schemas.
 func (s *Session) IntrospectSchemas(ctx context.Context) ([]model.SchemaInfo, error) {
-	rows, err := s.query(ctx, SQLIntrospectSchemas)
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	rows, err := s.queryLocked(ctx, SQLIntrospectSchemas)
 	if err != nil {
 		return nil, fmt.Errorf("postgres introspect schemas: %w", err)
 	}
@@ -399,8 +420,11 @@ func (s *Session) IntrospectSchemas(ctx context.Context) ([]model.SchemaInfo, er
 
 // IntrospectTables lists tables, views, and materialized views in schema.
 func (s *Session) IntrospectTables(ctx context.Context, schema string) ([]model.TableInfo, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
 	schema = normalizePGSchema(schema)
-	rows, err := s.query(ctx, SQLIntrospectTables, schema)
+	rows, err := s.queryLocked(ctx, SQLIntrospectTables, schema)
 	if err != nil {
 		return nil, fmt.Errorf("postgres introspect tables: %w", err)
 	}
@@ -433,21 +457,31 @@ func (s *Session) IntrospectTables(ctx context.Context, schema string) ([]model.
 
 // IntrospectTableDetails loads columns, indexes, and foreign keys for schema.table.
 func (s *Session) IntrospectTableDetails(ctx context.Context, schema, table string) (*model.TableInfo, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	info, _, err := s.introspectTableDetailsWithRelkindLocked(ctx, schema, table)
+	return info, err
+}
+
+func (s *Session) introspectTableDetailsWithRelkindLocked(ctx context.Context, schema, table string) (*model.TableInfo, string, error) {
 	schema = normalizePGSchema(schema)
-	if strings.TrimSpace(table) == "" {
-		return nil, errors.New("table name is required")
+	if err := model.ValidateIdent(table); err != nil {
+		return nil, "", err
+	}
+	if strings.ContainsRune(schema, '\x00') {
+		return nil, "", errors.New("schema identifier must not contain null byte")
 	}
 
 	var relkind, comment string
 	var rowEst int64
-	err := s.queryRow(ctx, `
+	err := s.queryRowLocked(ctx, `
 SELECT c.relkind::text, COALESCE(d.description, ''), GREATEST(c.reltuples::bigint, 0)
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_catalog.pg_description d ON d.objoid = c.oid AND d.objsubid = 0
 WHERE n.nspname = $1 AND c.relname = $2`, schema, table).Scan(&relkind, &comment, &rowEst)
 	if err != nil {
-		return nil, fmt.Errorf("postgres table %s.%s not found: %w", schema, table, err)
+		return nil, "", fmt.Errorf("postgres table %s.%s not found: %w", schema, table, err)
 	}
 
 	kind := model.TableKindTable
@@ -466,10 +500,9 @@ WHERE n.nspname = $1 AND c.relname = $2`, schema, table).Scan(&relkind, &comment
 		DetailsLoaded: true,
 	}
 
-	// Columns
-	crows, err := s.query(ctx, SQLIntrospectColumns, schema, table)
+	crows, err := s.queryLocked(ctx, SQLIntrospectColumns, schema, table)
 	if err != nil {
-		return nil, fmt.Errorf("postgres introspect columns: %w", err)
+		return nil, "", fmt.Errorf("postgres introspect columns: %w", err)
 	}
 	for crows.Next() {
 		var col model.ColumnInfo
@@ -480,49 +513,47 @@ WHERE n.nspname = $1 AND c.relname = $2`, schema, table).Scan(&relkind, &comment
 			&col.Comment, &col.Ordinal,
 		); err != nil {
 			crows.Close()
-			return nil, err
+			return nil, "", err
 		}
 		info.Columns = append(info.Columns, col)
 	}
 	if err := crows.Err(); err != nil {
 		crows.Close()
-		return nil, err
+		return nil, "", err
 	}
 	crows.Close()
 
-	// Indexes
 	if kind == model.TableKindTable || kind == model.TableKindMaterializedView {
-		irows, err := s.query(ctx, SQLIntrospectIndexes, schema, table)
+		irows, err := s.queryLocked(ctx, SQLIntrospectIndexes, schema, table)
 		if err != nil {
-			return nil, fmt.Errorf("postgres introspect indexes: %w", err)
+			return nil, "", fmt.Errorf("postgres introspect indexes: %w", err)
 		}
 		for irows.Next() {
 			var idx model.IndexInfo
 			if err := irows.Scan(&idx.Name, &idx.Unique, &idx.Primary, &idx.Type, &idx.Columns); err != nil {
 				irows.Close()
-				return nil, err
+				return nil, "", err
 			}
 			info.Indexes = append(info.Indexes, idx)
 		}
 		if err := irows.Err(); err != nil {
 			irows.Close()
-			return nil, err
+			return nil, "", err
 		}
 		irows.Close()
 	}
 
-	// Foreign keys
 	if kind == model.TableKindTable {
-		frows, err := s.query(ctx, SQLIntrospectForeignKeys, schema, table)
+		frows, err := s.queryLocked(ctx, SQLIntrospectForeignKeys, schema, table)
 		if err != nil {
-			return nil, fmt.Errorf("postgres introspect foreign keys: %w", err)
+			return nil, "", fmt.Errorf("postgres introspect foreign keys: %w", err)
 		}
 		for frows.Next() {
 			var fk model.ForeignKeyInfo
 			var updCode, delCode string
 			if err := frows.Scan(&fk.Name, &fk.Columns, &fk.RefSchema, &fk.RefTable, &fk.RefColumns, &updCode, &delCode); err != nil {
 				frows.Close()
-				return nil, err
+				return nil, "", err
 			}
 			fk.OnUpdate = decodePGFKAction(updCode)
 			fk.OnDelete = decodePGFKAction(delCode)
@@ -530,36 +561,41 @@ WHERE n.nspname = $1 AND c.relname = $2`, schema, table).Scan(&relkind, &comment
 		}
 		if err := frows.Err(); err != nil {
 			frows.Close()
-			return nil, err
+			return nil, "", err
 		}
 		frows.Close()
 	}
 
-	return info, nil
+	return info, relkind, nil
 }
 
 // TableDDL synthesizes CREATE TABLE DDL (with constraints and indexes) or returns view DDL.
 func (s *Session) TableDDL(ctx context.Context, schema, table string) (string, error) {
-	info, err := s.IntrospectTableDetails(ctx, schema, table)
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	info, _, err := s.introspectTableDetailsWithRelkindLocked(ctx, schema, table)
 	if err != nil {
 		return "", err
 	}
 	if info.Kind == model.TableKindView || info.Kind == model.TableKindMaterializedView {
+		qTarget, err := model.EnginePostgres.SafeQuoteTable(info.Schema, info.Name)
+		if err != nil {
+			return "", err
+		}
 		var def string
-		if err := s.queryRow(ctx, `SELECT pg_catalog.pg_get_viewdef($1::regclass, true)`,
-			model.EnginePostgres.QuoteTable(info.Schema, info.Name),
-		).Scan(&def); err != nil {
+		if err := s.queryRowLocked(ctx, `SELECT pg_catalog.pg_get_viewdef($1::regclass, true)`, qTarget).Scan(&def); err != nil {
 			return "", fmt.Errorf("postgres view ddl: %w", err)
 		}
 		prefix := "CREATE VIEW"
 		if info.Kind == model.TableKindMaterializedView {
 			prefix = "CREATE MATERIALIZED VIEW"
 		}
-		return fmt.Sprintf("%s %s AS\n%s;", prefix, model.EnginePostgres.QuoteTable(info.Schema, info.Name), strings.TrimRight(strings.TrimSpace(def), ";")), nil
+		return fmt.Sprintf("%s %s AS\n%s;", prefix, qTarget, strings.TrimRight(strings.TrimSpace(def), ";")), nil
 	}
 
 	var indexDefs []string
-	rows, err := s.query(ctx, `
+	rows, err := s.queryLocked(ctx, `
 SELECT pg_catalog.pg_get_indexdef(i.indexrelid)
 FROM pg_catalog.pg_index i
 JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
@@ -664,21 +700,31 @@ func SynthesizeTableDDL(info *model.TableInfo, indexDefs []string) string {
 	return b.String()
 }
 
-// Query executes an ad-hoc SQL statement on PostgreSQL with pg_type metadata and row/cell bounds.
+// Query executes an ad-hoc SQL statement on PostgreSQL with Layer 1 read-only guard,
+// pg_type metadata, and row/cell bounds.
 func (s *Session) Query(ctx context.Context, sqlText string, opts driver.QueryOptions) (*model.QueryResult, error) {
 	trimmed := strings.TrimSpace(sqlText)
 	if trimmed == "" {
 		return nil, errors.New("empty sql statement")
 	}
+	if s.cfg.ReadOnly {
+		cls := sqlengine.Classify(trimmed, model.EnginePostgres)
+		if !cls.IsReadOnly {
+			return nil, fmt.Errorf("%w: statement %q blocked in read-only mode", driver.ErrReadOnly, cls.PrimaryVerb)
+		}
+	}
 
 	limit := driver.NormalizePageLimit(opts.PageSize)
 	maxCell := driver.NormalizeMaxCellBytes(opts.MaxCellBytes)
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 
 	cctx, done := s.withCancel(ctx)
 	defer done()
 
 	start := time.Now()
-	rows, err := s.query(cctx, trimmed)
+	rows, err := s.queryLocked(cctx, trimmed)
 	if err != nil {
 		return nil, err
 	}
@@ -694,12 +740,15 @@ func (s *Session) Query(ctx context.Context, sqlText string, opts driver.QueryOp
 	return res, nil
 }
 
-// QueryTablePage executes a paginated table/view query with PK or ctid editable metadata.
+// QueryTablePage executes a paginated table/view query with PK or heap-table ctid editable metadata.
 func (s *Session) QueryTablePage(ctx context.Context, req driver.TablePageRequest) (*model.QueryResult, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
 	schema := normalizePGSchema(req.Schema)
 	req.Schema = schema
 
-	info, err := s.IntrospectTableDetails(ctx, schema, req.Table)
+	info, relkind, err := s.introspectTableDetailsWithRelkindLocked(ctx, schema, req.Table)
 	if err != nil {
 		return nil, err
 	}
@@ -715,14 +764,16 @@ func (s *Session) QueryTablePage(ctx context.Context, req driver.TablePageReques
 
 	var editable *model.EditableTableMeta
 	selectCols := "*"
-	if info.Kind == model.TableKindTable {
+	if !s.cfg.ReadOnly && info.Kind == model.TableKindTable {
 		if len(keyCols) > 0 {
 			editable = &model.EditableTableMeta{
 				Schema:     schema,
 				Table:      req.Table,
 				KeyColumns: keyCols,
 			}
-		} else {
+		} else if relkind == "r" {
+			// Only ordinary heap tables ('r') support safe ctid row identification;
+			// partitioned ('p') and foreign ('f') tables do not.
 			editable = &model.EditableTableMeta{
 				Schema:     schema,
 				Table:      req.Table,
@@ -743,7 +794,7 @@ func (s *Session) QueryTablePage(ctx context.Context, req driver.TablePageReques
 	defer done()
 
 	start := time.Now()
-	rows, err := s.query(cctx, dataSQL)
+	rows, err := s.queryLocked(cctx, dataSQL)
 	if err != nil {
 		return nil, err
 	}
@@ -778,7 +829,7 @@ func (s *Session) QueryTablePage(ctx context.Context, req driver.TablePageReques
 	}
 
 	var total int64 = -1
-	if err := s.queryRow(cctx, countSQL).Scan(&total); err == nil {
+	if err := s.queryRowLocked(cctx, countSQL).Scan(&total); err == nil {
 		res.TotalRows = total
 	}
 	res.PageOffset = req.Offset
@@ -793,11 +844,15 @@ func (s *Session) Explain(ctx context.Context, sqlText string) (*driver.ExplainP
 	if trimmed == "" {
 		return nil, errors.New("empty sql statement")
 	}
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
 	cctx, done := s.withCancel(ctx)
 	defer done()
 
 	var raw string
-	if err := s.queryRow(cctx, "EXPLAIN (FORMAT JSON) "+trimmed).Scan(&raw); err != nil {
+	if err := s.queryRowLocked(cctx, "EXPLAIN (FORMAT JSON) "+trimmed).Scan(&raw); err != nil {
 		return nil, err
 	}
 	return ParseExplainJSON(raw)
@@ -878,29 +933,28 @@ func (s *Session) ExecDMLBatch(ctx context.Context, stmts []driver.Parameterized
 		return 0, nil
 	}
 
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
 	cctx, done := s.withCancel(ctx)
 	defer done()
 
-	s.txMu.Lock()
-	existingTx := s.tx
-	s.txMu.Unlock()
-
-	if existingTx != nil {
+	if s.tx != nil {
 		const sp = "nativeidea_dml_batch"
-		if _, err := existingTx.Exec(cctx, "SAVEPOINT "+sp); err != nil {
+		if _, err := s.tx.Exec(cctx, "SAVEPOINT "+sp); err != nil {
 			return 0, fmt.Errorf("create savepoint: %w", err)
 		}
 		var total int64
 		for i, st := range stmts {
-			tag, err := existingTx.Exec(cctx, st.SQL, st.Args...)
+			tag, err := s.tx.Exec(cctx, st.SQL, st.Args...)
 			if err != nil {
-				_, _ = existingTx.Exec(context.Background(), "ROLLBACK TO SAVEPOINT "+sp)
-				_, _ = existingTx.Exec(context.Background(), "RELEASE SAVEPOINT "+sp)
+				_, _ = s.tx.Exec(context.Background(), "ROLLBACK TO SAVEPOINT "+sp)
+				_, _ = s.tx.Exec(context.Background(), "RELEASE SAVEPOINT "+sp)
 				return 0, fmt.Errorf("statement %d failed: %w", i+1, err)
 			}
 			total += tag.RowsAffected()
 		}
-		if _, err := existingTx.Exec(cctx, "RELEASE SAVEPOINT "+sp); err != nil {
+		if _, err := s.tx.Exec(cctx, "RELEASE SAVEPOINT "+sp); err != nil {
 			return 0, fmt.Errorf("release savepoint: %w", err)
 		}
 		return total, nil
@@ -927,8 +981,8 @@ func (s *Session) ExecDMLBatch(ctx context.Context, stmts []driver.Parameterized
 
 // Begin starts a manual transaction.
 func (s *Session) Begin(ctx context.Context) error {
-	s.txMu.Lock()
-	defer s.txMu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if s.tx != nil {
 		return driver.ErrTransactionActive
 	}
@@ -946,8 +1000,8 @@ func (s *Session) Begin(ctx context.Context) error {
 
 // Commit commits the active manual transaction.
 func (s *Session) Commit(ctx context.Context) error {
-	s.txMu.Lock()
-	defer s.txMu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if s.tx == nil {
 		return driver.ErrNoActiveTransaction
 	}
@@ -958,8 +1012,8 @@ func (s *Session) Commit(ctx context.Context) error {
 
 // Rollback rolls back the active manual transaction.
 func (s *Session) Rollback(ctx context.Context) error {
-	s.txMu.Lock()
-	defer s.txMu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if s.tx == nil {
 		return driver.ErrNoActiveTransaction
 	}
@@ -970,18 +1024,26 @@ func (s *Session) Rollback(ctx context.Context) error {
 
 // InTransaction reports whether a manual transaction is active.
 func (s *Session) InTransaction() bool {
-	s.txMu.Lock()
-	defer s.txMu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	return s.tx != nil
 }
 
-// Cancel sends a PostgreSQL server-side CancelRequest and cancels the local query context.
+// Cancel sends a PostgreSQL server-side CancelRequest and cancels all active local query contexts.
 func (s *Session) Cancel(ctx context.Context) error {
 	s.cancelMu.Lock()
-	cancel := s.activeCancel
+	if s.closed {
+		s.cancelMu.Unlock()
+		return nil
+	}
+	cancels := make([]context.CancelFunc, 0, len(s.activeCancels))
+	for _, fn := range s.activeCancels {
+		cancels = append(cancels, fn)
+	}
 	s.cancelMu.Unlock()
-	if cancel != nil {
-		cancel()
+
+	for _, fn := range cancels {
+		fn()
 	}
 	return s.conn.CancelRequest(ctx)
 }
@@ -989,27 +1051,32 @@ func (s *Session) Cancel(ctx context.Context) error {
 // Close closes any open transaction and the underlying PostgreSQL connection.
 func (s *Session) Close() error {
 	s.cancelMu.Lock()
-	if s.activeCancel != nil {
-		s.activeCancel()
-		s.activeCancel = nil
-	}
 	if s.closed {
 		s.cancelMu.Unlock()
 		return nil
 	}
 	s.closed = true
+	cancels := make([]context.CancelFunc, 0, len(s.activeCancels))
+	for k, fn := range s.activeCancels {
+		cancels = append(cancels, fn)
+		delete(s.activeCancels, k)
+	}
 	s.cancelMu.Unlock()
+
+	for _, fn := range cancels {
+		fn()
+	}
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	s.txMu.Lock()
 	if s.tx != nil {
 		_ = s.tx.Rollback(ctx)
 		s.tx = nil
 	}
-	s.txMu.Unlock()
-
 	return s.conn.Close(ctx)
 }
 

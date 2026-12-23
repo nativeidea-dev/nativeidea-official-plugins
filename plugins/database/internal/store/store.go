@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/model"
 )
@@ -21,8 +22,18 @@ const (
 	// FilePerm restricts plugin config, history, and cache files to the owning user.
 	FilePerm os.FileMode = 0o600
 
+	// SharedDirPerm and SharedFilePerm are used for workspace-shared files like .nativeidea/datasources.yaml.
+	SharedDirPerm  os.FileMode = 0o755
+	SharedFilePerm os.FileMode = 0o644
+
 	// DefaultMaxHistoryEntries bounds history.jsonl to prevent unbounded growth.
 	DefaultMaxHistoryEntries = 2000
+	// DefaultHistoryCompactSlack avoids rewriting history.jsonl on every append (hysteresis).
+	DefaultHistoryCompactSlack = 100
+	// MaxHistorySQLBytes caps stored SQL per history entry well below the 4 MiB scanner limit.
+	MaxHistorySQLBytes = 256 * 1024
+	// MaxHistoryErrBytes caps stored error text per history entry.
+	MaxHistoryErrBytes = 32 * 1024
 
 	configFormatVersion = 1
 )
@@ -43,10 +54,13 @@ type dataSourcesFile struct {
 
 // Store manages user-local data source configs, project bindings, bounded query history, and schema caches.
 type Store struct {
-	mu                sync.Mutex
-	dataDir           string
-	cacheDir          string
-	maxHistoryEntries int
+	mu                  sync.Mutex
+	dataDir             string
+	cacheDir            string
+	maxHistoryEntries   int
+	historyCompactSlack int
+	historyLineCount    int
+	historyCountKnown   bool
 }
 
 // New creates a Store rooted at dataDir and cacheDir.
@@ -58,9 +72,10 @@ func New(dataDir, cacheDir string) (*Store, error) {
 		cacheDir = filepath.Join(dataDir, "cache")
 	}
 	return &Store{
-		dataDir:           filepath.Clean(dataDir),
-		cacheDir:          filepath.Clean(cacheDir),
-		maxHistoryEntries: DefaultMaxHistoryEntries,
+		dataDir:             filepath.Clean(dataDir),
+		cacheDir:            filepath.Clean(cacheDir),
+		maxHistoryEntries:   DefaultMaxHistoryEntries,
+		historyCompactSlack: DefaultHistoryCompactSlack,
 	}, nil
 }
 
@@ -70,6 +85,15 @@ func (s *Store) SetMaxHistoryEntries(n int) {
 	defer s.mu.Unlock()
 	if n > 0 {
 		s.maxHistoryEntries = n
+	}
+}
+
+// SetHistoryCompactSlack configures the hysteresis slack above maxHistoryEntries before compaction rewrites the file.
+func (s *Store) SetHistoryCompactSlack(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n >= 0 {
+		s.historyCompactSlack = n
 	}
 }
 
@@ -251,10 +275,15 @@ func (s *Store) SaveProjectBinding(projectRoot string, binding ProjectBinding) e
 	return atomicWriteFile(s.projectBindingPath(projectRoot), data)
 }
 
-// AppendHistory appends a query history entry to history.jsonl and compacts when exceeding the bound.
+// AppendHistory appends a bounded, UTF-8-safe query history entry to history.jsonl.
+// Normal appends use O_APPEND without rewriting the file; compaction runs only when
+// line count exceeds maxHistoryEntries + historyCompactSlack.
 func (s *Store) AppendHistory(entry model.HistoryEntry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	entry.SQL = truncateHistoryText(entry.SQL, MaxHistorySQLBytes)
+	entry.ErrText = truncateHistoryText(entry.ErrText, MaxHistoryErrBytes)
 
 	path := s.historyPath()
 	if err := ensurePrivateDir(filepath.Dir(path)); err != nil {
@@ -265,6 +294,13 @@ func (s *Store) AppendHistory(entry model.HistoryEntry) error {
 		return fmt.Errorf("encode history entry: %w", err)
 	}
 	line = append(line, '\n')
+
+	if !s.historyCountKnown {
+		if existing, rerr := s.readAllHistoryLocked(); rerr == nil {
+			s.historyLineCount = len(existing)
+			s.historyCountKnown = true
+		}
+	}
 
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, FilePerm)
 	if err != nil {
@@ -282,7 +318,27 @@ func (s *Store) AppendHistory(entry model.HistoryEntry) error {
 		return fmt.Errorf("close history: %w", err)
 	}
 
-	return s.compactHistoryLocked()
+	s.historyLineCount++
+	if s.historyLineCount > s.maxHistoryEntries+s.historyCompactSlack {
+		return s.compactHistoryLocked()
+	}
+	return nil
+}
+
+func truncateHistoryText(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	const suffix = "...[truncated]"
+	limit := maxBytes - len(suffix)
+	if limit <= 0 {
+		return suffix[:maxBytes]
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + suffix
 }
 
 func (s *Store) compactHistoryLocked() error {
@@ -291,10 +347,17 @@ func (s *Store) compactHistoryLocked() error {
 		return err
 	}
 	if len(entries) <= s.maxHistoryEntries {
+		s.historyLineCount = len(entries)
+		s.historyCountKnown = true
 		return nil
 	}
 	entries = entries[len(entries)-s.maxHistoryEntries:]
-	return s.writeAllHistoryLocked(entries)
+	if err := s.writeAllHistoryLocked(entries); err != nil {
+		return err
+	}
+	s.historyLineCount = len(entries)
+	s.historyCountKnown = true
+	return nil
 }
 
 func (s *Store) readAllHistoryLocked() ([]model.HistoryEntry, error) {
@@ -318,7 +381,6 @@ func (s *Store) readAllHistoryLocked() ([]model.HistoryEntry, error) {
 		}
 		var e model.HistoryEntry
 		if err := json.Unmarshal([]byte(raw), &e); err != nil {
-			// Skip corrupted lines rather than breaking history loading.
 			continue
 		}
 		entries = append(entries, e)
@@ -342,9 +404,8 @@ func (s *Store) writeAllHistoryLocked(entries []model.HistoryEntry) error {
 	return atomicWriteFile(s.historyPath(), []byte(buf.String()))
 }
 
-// LoadHistory returns history entries in reverse chronological order (newest first).
-// If dataSourceID is non-empty, only entries for that data source are returned.
-// If limit > 0, at most limit entries are returned.
+// LoadHistory returns history entries in reverse chronological order (newest first),
+// bounded by maxHistoryEntries (and limit when limit > 0).
 func (s *Store) LoadHistory(dataSourceID string, limit int) ([]model.HistoryEntry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -353,6 +414,14 @@ func (s *Store) LoadHistory(dataSourceID string, limit int) ([]model.HistoryEntr
 	if err != nil {
 		return nil, err
 	}
+	s.historyLineCount = len(all)
+	s.historyCountKnown = true
+
+	// Cap visible history to the most recent maxHistoryEntries even between compactions.
+	if len(all) > s.maxHistoryEntries {
+		all = all[len(all)-s.maxHistoryEntries:]
+	}
+
 	var out []model.HistoryEntry
 	for i := len(all) - 1; i >= 0; i-- {
 		if dataSourceID != "" && all[i].DataSourceID != dataSourceID {
@@ -373,6 +442,8 @@ func (s *Store) ClearHistory(dataSourceID string) error {
 
 	if dataSourceID == "" {
 		err := os.Remove(s.historyPath())
+		s.historyLineCount = 0
+		s.historyCountKnown = true
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
@@ -388,7 +459,12 @@ func (s *Store) ClearHistory(dataSourceID string) error {
 			kept = append(kept, e)
 		}
 	}
-	return s.writeAllHistoryLocked(kept)
+	if err := s.writeAllHistoryLocked(kept); err != nil {
+		return err
+	}
+	s.historyLineCount = len(kept)
+	s.historyCountKnown = true
+	return nil
 }
 
 // SaveSchemaCache atomically persists an introspected SchemaCatalog under cacheDir.
@@ -448,12 +524,28 @@ func ensurePrivateDir(dir string) error {
 	return nil
 }
 
-// atomicWriteFile writes data via a temporary file in the same directory and renames it atomically.
+// atomicWriteFile writes user-private data with 0700 dir / 0600 file permissions atomically.
 func atomicWriteFile(path string, data []byte) error {
+	return atomicWriteFileWithPerm(path, data, DirPerm, FilePerm, true)
+}
+
+// atomicWriteSharedFile writes workspace-shared files (e.g. .nativeidea/datasources.yaml) with 0755/0644 permissions.
+func atomicWriteSharedFile(path string, data []byte) error {
+	return atomicWriteFileWithPerm(path, data, SharedDirPerm, SharedFilePerm, false)
+}
+
+func atomicWriteFileWithPerm(path string, data []byte, dirPerm, filePerm os.FileMode, forceDirChmod bool) error {
 	dir := filepath.Dir(path)
-	if err := ensurePrivateDir(dir); err != nil {
-		return err
+	if forceDirChmod {
+		if err := ensurePrivateDir(dir); err != nil {
+			return err
+		}
+	} else {
+		if err := os.MkdirAll(dir, dirPerm); err != nil {
+			return fmt.Errorf("mkdir %s: %w", dir, err)
+		}
 	}
+
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
@@ -466,7 +558,7 @@ func atomicWriteFile(path string, data []byte) error {
 		}
 	}()
 
-	if err := tmp.Chmod(FilePerm); err != nil {
+	if err := tmp.Chmod(filePerm); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("chmod temp file: %w", err)
 	}

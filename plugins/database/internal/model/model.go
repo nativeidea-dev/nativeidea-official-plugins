@@ -68,13 +68,48 @@ func (e Engine) DisplayName() string {
 	}
 }
 
+// ValidateIdent validates that a SQL identifier is non-empty and free of NUL bytes.
+func ValidateIdent(ident string) error {
+	if strings.TrimSpace(ident) == "" {
+		return errors.New("identifier must not be empty")
+	}
+	if strings.ContainsRune(ident, '\x00') {
+		return errors.New("identifier must not contain null byte")
+	}
+	return nil
+}
+
+// SafeQuoteIdent validates ident (rejecting empty or NUL bytes) and quotes it for e's dialect.
+func (e Engine) SafeQuoteIdent(ident string) (string, error) {
+	if err := ValidateIdent(ident); err != nil {
+		return "", err
+	}
+	return e.QuoteIdent(ident), nil
+}
+
+// SafeQuoteTable validates schema (if non-empty) and table (rejecting NUL bytes) and quotes them.
+func (e Engine) SafeQuoteTable(schema, table string) (string, error) {
+	if err := ValidateIdent(table); err != nil {
+		return "", fmt.Errorf("invalid table identifier: %w", err)
+	}
+	if strings.TrimSpace(schema) == "" {
+		return e.QuoteIdent(table), nil
+	}
+	if strings.ContainsRune(schema, '\x00') {
+		return "", errors.New("schema identifier must not contain null byte")
+	}
+	return e.QuoteIdent(schema) + "." + e.QuoteIdent(table), nil
+}
+
 // QuoteIdent quotes a SQL identifier according to the engine's dialect rules.
+// Any NUL bytes are stripped defensively; callers accepting untrusted input should use SafeQuoteIdent.
 func (e Engine) QuoteIdent(ident string) string {
+	clean := strings.ReplaceAll(ident, "\x00", "")
 	switch e {
 	case EngineMySQL:
-		return "`" + strings.ReplaceAll(ident, "`", "``") + "`"
+		return "`" + strings.ReplaceAll(clean, "`", "``") + "`"
 	default:
-		return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
+		return `"` + strings.ReplaceAll(clean, `"`, `""`) + `"`
 	}
 }
 

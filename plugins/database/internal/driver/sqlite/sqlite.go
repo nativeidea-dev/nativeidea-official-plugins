@@ -6,10 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/ncruces/go-sqlite3/driver"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/driver"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/model"
+	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/sqlengine"
 )
 
 // Driver implements driver.Driver for SQLite using pure-Go Wasm/wazero (github.com/ncruces/go-sqlite3).
@@ -28,11 +28,14 @@ func NewDriver() *Driver { return &Driver{} }
 // Engine returns model.EngineSQLite.
 func (d *Driver) Engine() model.Engine { return model.EngineSQLite }
 
-// BuildDSN constructs a SQLite URI DSN honoring read-only and PRAGMA settings.
+// BuildDSN constructs a SQLite URI DSN honoring read-only, cross-platform paths, and PRAGMA settings.
 func BuildDSN(cfg model.DataSourceConfig) (string, error) {
 	fp := strings.TrimSpace(cfg.FilePath)
 	if fp == "" {
 		return "", errors.New("sqlite filePath is required")
+	}
+	if strings.ContainsRune(fp, '\x00') {
+		return "", errors.New("sqlite filePath contains null byte")
 	}
 
 	params := url.Values{}
@@ -50,9 +53,19 @@ func BuildDSN(cfg model.DataSourceConfig) (string, error) {
 		params.Set("mode", "ro")
 	}
 
-	slashed := filepath.ToSlash(fp)
-	escapedPath := escapeSQLiteURIPath(slashed)
-	return "file:" + escapedPath + "?" + params.Encode(), nil
+	uriPath := sqlitePathToURI(fp)
+	return "file:" + uriPath + "?" + params.Encode(), nil
+}
+
+// sqlitePathToURI converts local POSIX or Windows paths into a valid SQLite file: URI path segment.
+func sqlitePathToURI(fp string) string {
+	// Normalize Windows backslashes regardless of host OS so cross-platform paths work uniformly.
+	slashed := strings.ReplaceAll(fp, `\`, `/`)
+	// Convert Windows drive paths like "C:/dir/app.db" to RFC 8089 "/C:/dir/app.db" for SQLite URI.
+	if len(slashed) >= 2 && ((slashed[0] >= 'A' && slashed[0] <= 'Z') || (slashed[0] >= 'a' && slashed[0] <= 'z')) && slashed[1] == ':' {
+		slashed = "/" + slashed
+	}
+	return escapeSQLiteURIPath(slashed)
 }
 
 func escapeSQLiteURIPath(p string) string {
@@ -96,28 +109,52 @@ func (d *Driver) Open(ctx context.Context, opts driver.ConnectOptions) (driver.S
 	}
 
 	if cfg.ReadOnly {
-		if _, err := db.ExecContext(ctx, "PRAGMA query_only = ON"); err != nil {
+		if err := enforceAndVerifySQLiteReadOnly(ctx, db); err != nil {
 			_ = db.Close()
-			return nil, fmt.Errorf("enforce sqlite query_only: %w", err)
-		}
-		var qo int
-		if err := db.QueryRowContext(ctx, "PRAGMA query_only").Scan(&qo); err != nil || qo != 1 {
-			_ = db.Close()
-			return nil, fmt.Errorf("verify sqlite query_only failed (value=%d, err=%v)", qo, err)
+			return nil, err
 		}
 	}
 
 	if stmt := strings.TrimSpace(cfg.StartupSQL); stmt != "" {
+		if cfg.ReadOnly {
+			cls := sqlengine.Classify(stmt, model.EngineSQLite)
+			if !cls.IsReadOnly {
+				_ = db.Close()
+				return nil, fmt.Errorf("%w: startup sql is not read-only (%s)", driver.ErrReadOnly, cls.PrimaryVerb)
+			}
+		}
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("execute startup sql: %w", err)
 		}
+		if cfg.ReadOnly {
+			if err := verifySQLiteReadOnly(ctx, db); err != nil {
+				_ = db.Close()
+				return nil, fmt.Errorf("post-startup read-only verification failed: %w", err)
+			}
+		}
 	}
 
 	return &Session{
-		cfg: cfg,
-		db:  db,
+		cfg:           cfg,
+		db:            db,
+		activeCancels: make(map[uint64]context.CancelFunc),
 	}, nil
+}
+
+func enforceAndVerifySQLiteReadOnly(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, "PRAGMA query_only = ON"); err != nil {
+		return fmt.Errorf("enforce sqlite query_only: %w", err)
+	}
+	return verifySQLiteReadOnly(ctx, db)
+}
+
+func verifySQLiteReadOnly(ctx context.Context, db *sql.DB) error {
+	var qo int
+	if err := db.QueryRowContext(ctx, "PRAGMA query_only").Scan(&qo); err != nil || qo != 1 {
+		return fmt.Errorf("verify sqlite query_only failed (value=%d, err=%v)", qo, err)
+	}
+	return nil
 }
 
 // Session implements driver.Session for SQLite.
@@ -125,12 +162,13 @@ type Session struct {
 	cfg model.DataSourceConfig
 	db  *sql.DB
 
-	txMu sync.Mutex
+	opMu sync.Mutex // serializes single-connection operations
 	tx   *sql.Tx
 
-	cancelMu     sync.Mutex
-	activeCancel context.CancelFunc
-	closed       bool
+	cancelSeq     atomic.Uint64
+	cancelMu      sync.Mutex
+	activeCancels map[uint64]context.CancelFunc
+	closed        bool
 }
 
 // Engine returns model.EngineSQLite.
@@ -142,9 +180,7 @@ type queryRunner interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
-func (s *Session) runner() queryRunner {
-	s.txMu.Lock()
-	defer s.txMu.Unlock()
+func (s *Session) runnerLocked() queryRunner {
 	if s.tx != nil {
 		return s.tx
 	}
@@ -153,12 +189,18 @@ func (s *Session) runner() queryRunner {
 
 func (s *Session) withCancel(ctx context.Context) (context.Context, func()) {
 	cctx, cancel := context.WithCancel(ctx)
+	id := s.cancelSeq.Add(1)
 	s.cancelMu.Lock()
-	s.activeCancel = cancel
+	if s.closed {
+		s.cancelMu.Unlock()
+		cancel()
+		return cctx, func() {}
+	}
+	s.activeCancels[id] = cancel
 	s.cancelMu.Unlock()
 	return cctx, func() {
 		s.cancelMu.Lock()
-		s.activeCancel = nil
+		delete(s.activeCancels, id)
 		s.cancelMu.Unlock()
 		cancel()
 	}
@@ -166,12 +208,15 @@ func (s *Session) withCancel(ctx context.Context) (context.Context, func()) {
 
 // TestConnection verifies connectivity and returns SQLite version & read-only status.
 func (s *Session) TestConnection(ctx context.Context) (*driver.ServerInfo, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
 	var version string
-	if err := s.runner().QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&version); err != nil {
+	if err := s.runnerLocked().QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&version); err != nil {
 		return nil, fmt.Errorf("sqlite version check: %w", err)
 	}
 	var qo int
-	_ = s.runner().QueryRowContext(ctx, "PRAGMA query_only").Scan(&qo)
+	_ = s.runnerLocked().QueryRowContext(ctx, "PRAGMA query_only").Scan(&qo)
 	return &driver.ServerInfo{
 		Engine:   model.EngineSQLite,
 		Version:  version,
@@ -182,7 +227,10 @@ func (s *Session) TestConnection(ctx context.Context) (*driver.ServerInfo, error
 
 // IntrospectSchemas lists attached SQLite databases ("main", "temp", etc.).
 func (s *Session) IntrospectSchemas(ctx context.Context) ([]model.SchemaInfo, error) {
-	rows, err := s.runner().QueryContext(ctx, "PRAGMA database_list")
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	rows, err := s.runnerLocked().QueryContext(ctx, "PRAGMA database_list")
 	if err != nil {
 		return nil, fmt.Errorf("sqlite database_list: %w", err)
 	}
@@ -216,11 +264,18 @@ func normalizeSQLiteSchema(schema string) string {
 
 // IntrospectTables returns all user tables and views in the given schema.
 func (s *Session) IntrospectTables(ctx context.Context, schema string) ([]model.TableInfo, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
 	schema = normalizeSQLiteSchema(schema)
-	master := model.EngineSQLite.QuoteIdent(schema) + ".sqlite_master"
+	qSchema, err := model.EngineSQLite.SafeQuoteIdent(schema)
+	if err != nil {
+		return nil, err
+	}
+	master := qSchema + ".sqlite_master"
 	q := fmt.Sprintf(`SELECT name, type FROM %s WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%%' ORDER BY name`, master)
 
-	rows, err := s.runner().QueryContext(ctx, q)
+	rows, err := s.runnerLocked().QueryContext(ctx, q)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite introspect tables: %w", err)
 	}
@@ -250,15 +305,25 @@ func (s *Session) IntrospectTables(ctx context.Context, schema string) ([]model.
 
 // IntrospectTableDetails loads columns, indexes, and foreign keys for a table or view.
 func (s *Session) IntrospectTableDetails(ctx context.Context, schema, table string) (*model.TableInfo, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.introspectTableDetailsLocked(ctx, schema, table)
+}
+
+func (s *Session) introspectTableDetailsLocked(ctx context.Context, schema, table string) (*model.TableInfo, error) {
 	schema = normalizeSQLiteSchema(schema)
-	if strings.TrimSpace(table) == "" {
-		return nil, errors.New("table name is required")
+	qSchema, err := model.EngineSQLite.SafeQuoteIdent(schema)
+	if err != nil {
+		return nil, err
+	}
+	if err := model.ValidateIdent(table); err != nil {
+		return nil, err
 	}
 
-	master := model.EngineSQLite.QuoteIdent(schema) + ".sqlite_master"
+	master := qSchema + ".sqlite_master"
 	var objType string
 	var ddl sql.NullString
-	err := s.runner().QueryRowContext(ctx,
+	err = s.runnerLocked().QueryRowContext(ctx,
 		fmt.Sprintf(`SELECT type, sql FROM %s WHERE type IN ('table', 'view') AND name = ?`, master),
 		table,
 	).Scan(&objType, &ddl)
@@ -279,21 +344,20 @@ func (s *Session) IntrospectTableDetails(ctx context.Context, schema, table stri
 
 	autoInc := strings.Contains(strings.ToUpper(ddl.String), "AUTOINCREMENT")
 
-	// Columns via PRAGMA table_info.
-	cols, err := s.introspectColumns(ctx, schema, table, autoInc)
+	cols, err := s.introspectColumnsLocked(ctx, schema, table, autoInc)
 	if err != nil {
 		return nil, err
 	}
 	info.Columns = cols
 
 	if kind == model.TableKindTable {
-		idxs, err := s.introspectIndexes(ctx, schema, table)
+		idxs, err := s.introspectIndexesLocked(ctx, schema, table)
 		if err != nil {
 			return nil, err
 		}
 		info.Indexes = idxs
 
-		fks, err := s.introspectForeignKeys(ctx, schema, table)
+		fks, err := s.introspectForeignKeysLocked(ctx, schema, table)
 		if err != nil {
 			return nil, err
 		}
@@ -303,9 +367,17 @@ func (s *Session) IntrospectTableDetails(ctx context.Context, schema, table stri
 	return info, nil
 }
 
-func (s *Session) introspectColumns(ctx context.Context, schema, table string, hasAutoInc bool) ([]model.ColumnInfo, error) {
-	q := fmt.Sprintf("PRAGMA %s.table_info(%s)", model.EngineSQLite.QuoteIdent(schema), model.EngineSQLite.QuoteIdent(table))
-	rows, err := s.runner().QueryContext(ctx, q)
+func (s *Session) introspectColumnsLocked(ctx context.Context, schema, table string, hasAutoInc bool) ([]model.ColumnInfo, error) {
+	qSchema, err := model.EngineSQLite.SafeQuoteIdent(schema)
+	if err != nil {
+		return nil, err
+	}
+	qTable, err := model.EngineSQLite.SafeQuoteIdent(table)
+	if err != nil {
+		return nil, err
+	}
+	q := fmt.Sprintf("PRAGMA %s.table_info(%s)", qSchema, qTable)
+	rows, err := s.runnerLocked().QueryContext(ctx, q)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite table_info: %w", err)
 	}
@@ -339,9 +411,17 @@ func (s *Session) introspectColumns(ctx context.Context, schema, table string, h
 	return cols, rows.Err()
 }
 
-func (s *Session) introspectIndexes(ctx context.Context, schema, table string) ([]model.IndexInfo, error) {
-	q := fmt.Sprintf("PRAGMA %s.index_list(%s)", model.EngineSQLite.QuoteIdent(schema), model.EngineSQLite.QuoteIdent(table))
-	rows, err := s.runner().QueryContext(ctx, q)
+func (s *Session) introspectIndexesLocked(ctx context.Context, schema, table string) ([]model.IndexInfo, error) {
+	qSchema, err := model.EngineSQLite.SafeQuoteIdent(schema)
+	if err != nil {
+		return nil, err
+	}
+	qTable, err := model.EngineSQLite.SafeQuoteIdent(table)
+	if err != nil {
+		return nil, err
+	}
+	q := fmt.Sprintf("PRAGMA %s.index_list(%s)", qSchema, qTable)
+	rows, err := s.runnerLocked().QueryContext(ctx, q)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite index_list: %w", err)
 	}
@@ -372,8 +452,12 @@ func (s *Session) introspectIndexes(ctx context.Context, schema, table string) (
 
 	indexes := make([]model.IndexInfo, 0, len(rawList))
 	for _, ri := range rawList {
-		iq := fmt.Sprintf("PRAGMA %s.index_info(%s)", model.EngineSQLite.QuoteIdent(schema), model.EngineSQLite.QuoteIdent(ri.name))
-		irows, err := s.runner().QueryContext(ctx, iq)
+		qIdx, err := model.EngineSQLite.SafeQuoteIdent(ri.name)
+		if err != nil {
+			return nil, err
+		}
+		iq := fmt.Sprintf("PRAGMA %s.index_info(%s)", qSchema, qIdx)
+		irows, err := s.runnerLocked().QueryContext(ctx, iq)
 		if err != nil {
 			return nil, fmt.Errorf("sqlite index_info(%s): %w", ri.name, err)
 		}
@@ -406,9 +490,17 @@ func (s *Session) introspectIndexes(ctx context.Context, schema, table string) (
 	return indexes, nil
 }
 
-func (s *Session) introspectForeignKeys(ctx context.Context, schema, table string) ([]model.ForeignKeyInfo, error) {
-	q := fmt.Sprintf("PRAGMA %s.foreign_key_list(%s)", model.EngineSQLite.QuoteIdent(schema), model.EngineSQLite.QuoteIdent(table))
-	rows, err := s.runner().QueryContext(ctx, q)
+func (s *Session) introspectForeignKeysLocked(ctx context.Context, schema, table string) ([]model.ForeignKeyInfo, error) {
+	qSchema, err := model.EngineSQLite.SafeQuoteIdent(schema)
+	if err != nil {
+		return nil, err
+	}
+	qTable, err := model.EngineSQLite.SafeQuoteIdent(table)
+	if err != nil {
+		return nil, err
+	}
+	q := fmt.Sprintf("PRAGMA %s.foreign_key_list(%s)", qSchema, qTable)
+	rows, err := s.runnerLocked().QueryContext(ctx, q)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite foreign_key_list: %w", err)
 	}
@@ -448,12 +540,25 @@ func (s *Session) introspectForeignKeys(ctx context.Context, schema, table strin
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	sort.Ints(ids)
+	// Deterministic ordering by FK id.
+	for i := 0; i < len(ids); i++ {
+		for j := i + 1; j < len(ids); j++ {
+			if ids[j] < ids[i] {
+				ids[i], ids[j] = ids[j], ids[i]
+			}
+		}
+	}
 
 	fks := make([]model.ForeignKeyInfo, 0, len(ids))
 	for _, id := range ids {
 		parts := grouped[id]
-		sort.Slice(parts, func(i, j int) bool { return parts[i].seq < parts[j].seq })
+		for i := 0; i < len(parts); i++ {
+			for j := i + 1; j < len(parts); j++ {
+				if parts[j].seq < parts[i].seq {
+					parts[i], parts[j] = parts[j], parts[i]
+				}
+			}
+		}
 		fk := model.ForeignKeyInfo{
 			Name:      fmt.Sprintf("fk_%s_%d", table, id),
 			RefSchema: schema,
@@ -472,11 +577,24 @@ func (s *Session) introspectForeignKeys(ctx context.Context, schema, table strin
 
 // TableDDL returns the CREATE TABLE / CREATE VIEW statement plus index DDL from sqlite_master.
 func (s *Session) TableDDL(ctx context.Context, schema, table string) (string, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.tableDDLLocked(ctx, schema, table)
+}
+
+func (s *Session) tableDDLLocked(ctx context.Context, schema, table string) (string, error) {
 	schema = normalizeSQLiteSchema(schema)
-	master := model.EngineSQLite.QuoteIdent(schema) + ".sqlite_master"
+	qSchema, err := model.EngineSQLite.SafeQuoteIdent(schema)
+	if err != nil {
+		return "", err
+	}
+	if err := model.ValidateIdent(table); err != nil {
+		return "", err
+	}
+	master := qSchema + ".sqlite_master"
 
 	var mainDDL sql.NullString
-	err := s.runner().QueryRowContext(ctx,
+	err = s.runnerLocked().QueryRowContext(ctx,
 		fmt.Sprintf(`SELECT sql FROM %s WHERE type IN ('table', 'view') AND name = ?`, master),
 		table,
 	).Scan(&mainDDL)
@@ -490,7 +608,7 @@ func (s *Session) TableDDL(ctx context.Context, schema, table string) (string, e
 		b.WriteByte(';')
 	}
 
-	rows, err := s.runner().QueryContext(ctx,
+	rows, err := s.runnerLocked().QueryContext(ctx,
 		fmt.Sprintf(`SELECT sql FROM %s WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL ORDER BY name`, master),
 		table,
 	)
@@ -517,22 +635,31 @@ func (s *Session) TableDDL(ctx context.Context, schema, table string) (string, e
 	return b.String(), nil
 }
 
-// Query executes an ad-hoc SQL statement with row-limit and cell-byte caps.
+// Query executes an ad-hoc SQL statement with Layer 1 read-only guard, row-limit, and cell-byte caps.
 func (s *Session) Query(ctx context.Context, sqlText string, opts driver.QueryOptions) (*model.QueryResult, error) {
 	trimmed := strings.TrimSpace(sqlText)
 	if trimmed == "" {
 		return nil, errors.New("empty sql statement")
 	}
+	if s.cfg.ReadOnly {
+		cls := sqlengine.Classify(trimmed, model.EngineSQLite)
+		if !cls.IsReadOnly {
+			return nil, fmt.Errorf("%w: statement %q blocked in read-only mode", driver.ErrReadOnly, cls.PrimaryVerb)
+		}
+	}
 
 	limit := driver.NormalizePageLimit(opts.PageSize)
 	maxCell := driver.NormalizeMaxCellBytes(opts.MaxCellBytes)
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 
 	cctx, done := s.withCancel(ctx)
 	defer done()
 
 	start := time.Now()
 	if expectsRows(trimmed) {
-		rows, err := s.runner().QueryContext(cctx, trimmed)
+		rows, err := s.runnerLocked().QueryContext(cctx, trimmed)
 		if err != nil {
 			return nil, err
 		}
@@ -548,7 +675,7 @@ func (s *Session) Query(ctx context.Context, sqlText string, opts driver.QueryOp
 		return res, nil
 	}
 
-	execRes, err := s.runner().ExecContext(cctx, trimmed)
+	execRes, err := s.runnerLocked().ExecContext(cctx, trimmed)
 	if err != nil {
 		return nil, err
 	}
@@ -563,16 +690,18 @@ func (s *Session) Query(ctx context.Context, sqlText string, opts driver.QueryOp
 
 // QueryTablePage fetches a server-side paginated page of a table/view with optional sort and WHERE filter.
 func (s *Session) QueryTablePage(ctx context.Context, req driver.TablePageRequest) (*model.QueryResult, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
 	schema := normalizeSQLiteSchema(req.Schema)
 	req.Schema = schema
 
-	info, err := s.IntrospectTableDetails(ctx, schema, req.Table)
+	info, err := s.introspectTableDetailsLocked(ctx, schema, req.Table)
 	if err != nil {
 		return nil, err
 	}
 
 	allowedCols := make(map[string]bool, len(info.Columns)+1)
-	pkSet := make(map[string]bool)
 	var keyCols []string
 	hasExplicitRowIDCol := false
 	for _, col := range info.Columns {
@@ -581,14 +710,13 @@ func (s *Session) QueryTablePage(ctx context.Context, req driver.TablePageReques
 			hasExplicitRowIDCol = true
 		}
 		if col.PrimaryKey {
-			pkSet[col.Name] = true
 			keyCols = append(keyCols, col.Name)
 		}
 	}
 
 	var editable *model.EditableTableMeta
 	selectCols := "*"
-	if info.Kind == model.TableKindTable {
+	if !s.cfg.ReadOnly && info.Kind == model.TableKindTable {
 		if len(keyCols) > 0 {
 			editable = &model.EditableTableMeta{
 				Schema:     schema,
@@ -596,8 +724,8 @@ func (s *Session) QueryTablePage(ctx context.Context, req driver.TablePageReques
 				KeyColumns: keyCols,
 			}
 		} else {
-			ddl, _ := s.TableDDL(ctx, schema, req.Table)
-			if !strings.Contains(strings.ToUpper(ddl), "WITHOUT ROWID") {
+			ddl, _ := s.tableDDLLocked(ctx, schema, req.Table)
+			if !isWithoutRowID(ddl) {
 				editable = &model.EditableTableMeta{
 					Schema:     schema,
 					Table:      req.Table,
@@ -621,7 +749,7 @@ func (s *Session) QueryTablePage(ctx context.Context, req driver.TablePageReques
 	defer done()
 
 	start := time.Now()
-	rows, err := s.runner().QueryContext(cctx, dataSQL)
+	rows, err := s.runnerLocked().QueryContext(cctx, dataSQL)
 	if err != nil {
 		return nil, err
 	}
@@ -632,7 +760,6 @@ func (s *Session) QueryTablePage(ctx context.Context, req driver.TablePageReques
 		return nil, err
 	}
 
-	// Enrich column metadata with introspected nullability, PK, and editability.
 	colByName := make(map[string]model.ColumnInfo, len(info.Columns))
 	for _, c := range info.Columns {
 		colByName[c.Name] = c
@@ -659,7 +786,7 @@ func (s *Session) QueryTablePage(ctx context.Context, req driver.TablePageReques
 	}
 
 	var total int64 = -1
-	if err := s.runner().QueryRowContext(cctx, countSQL).Scan(&total); err == nil {
+	if err := s.runnerLocked().QueryRowContext(cctx, countSQL).Scan(&total); err == nil {
 		res.TotalRows = total
 	}
 	res.PageOffset = req.Offset
@@ -674,10 +801,13 @@ func (s *Session) Explain(ctx context.Context, sqlText string) (*driver.ExplainP
 	if trimmed == "" {
 		return nil, errors.New("empty sql statement")
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
 	cctx, done := s.withCancel(ctx)
 	defer done()
 
-	rows, err := s.runner().QueryContext(cctx, "EXPLAIN QUERY PLAN "+trimmed)
+	rows, err := s.runnerLocked().QueryContext(cctx, "EXPLAIN QUERY PLAN "+trimmed)
 	if err != nil {
 		return nil, err
 	}
@@ -717,30 +847,29 @@ func (s *Session) ExecDMLBatch(ctx context.Context, stmts []driver.Parameterized
 		return 0, nil
 	}
 
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
 	cctx, done := s.withCancel(ctx)
 	defer done()
 
-	s.txMu.Lock()
-	existingTx := s.tx
-	s.txMu.Unlock()
-
-	if existingTx != nil {
+	if s.tx != nil {
 		const sp = "nativeidea_dml_batch"
-		if _, err := existingTx.ExecContext(cctx, "SAVEPOINT "+sp); err != nil {
+		if _, err := s.tx.ExecContext(cctx, "SAVEPOINT "+sp); err != nil {
 			return 0, fmt.Errorf("create savepoint: %w", err)
 		}
 		var total int64
 		for i, st := range stmts {
-			res, err := existingTx.ExecContext(cctx, st.SQL, st.Args...)
+			res, err := s.tx.ExecContext(cctx, st.SQL, st.Args...)
 			if err != nil {
-				_, _ = existingTx.ExecContext(context.Background(), "ROLLBACK TO SAVEPOINT "+sp)
-				_, _ = existingTx.ExecContext(context.Background(), "RELEASE SAVEPOINT "+sp)
+				_, _ = s.tx.ExecContext(context.Background(), "ROLLBACK TO SAVEPOINT "+sp)
+				_, _ = s.tx.ExecContext(context.Background(), "RELEASE SAVEPOINT "+sp)
 				return 0, fmt.Errorf("statement %d failed: %w", i+1, err)
 			}
 			aff, _ := res.RowsAffected()
 			total += aff
 		}
-		if _, err := existingTx.ExecContext(cctx, "RELEASE SAVEPOINT "+sp); err != nil {
+		if _, err := s.tx.ExecContext(cctx, "RELEASE SAVEPOINT "+sp); err != nil {
 			return 0, fmt.Errorf("release savepoint: %w", err)
 		}
 		return total, nil
@@ -768,8 +897,8 @@ func (s *Session) ExecDMLBatch(ctx context.Context, stmts []driver.Parameterized
 
 // Begin starts an explicit manual transaction on the session.
 func (s *Session) Begin(ctx context.Context) error {
-	s.txMu.Lock()
-	defer s.txMu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if s.tx != nil {
 		return driver.ErrTransactionActive
 	}
@@ -783,8 +912,8 @@ func (s *Session) Begin(ctx context.Context) error {
 
 // Commit commits the active manual transaction.
 func (s *Session) Commit(_ context.Context) error {
-	s.txMu.Lock()
-	defer s.txMu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if s.tx == nil {
 		return driver.ErrNoActiveTransaction
 	}
@@ -795,8 +924,8 @@ func (s *Session) Commit(_ context.Context) error {
 
 // Rollback rolls back the active manual transaction.
 func (s *Session) Rollback(_ context.Context) error {
-	s.txMu.Lock()
-	defer s.txMu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if s.tx == nil {
 		return driver.ErrNoActiveTransaction
 	}
@@ -807,18 +936,26 @@ func (s *Session) Rollback(_ context.Context) error {
 
 // InTransaction reports whether a manual transaction is currently active.
 func (s *Session) InTransaction() bool {
-	s.txMu.Lock()
-	defer s.txMu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	return s.tx != nil
 }
 
-// Cancel interrupts the currently executing query via context cancellation.
+// Cancel interrupts all currently executing queries via context cancellation.
 func (s *Session) Cancel(_ context.Context) error {
 	s.cancelMu.Lock()
-	cancel := s.activeCancel
+	if s.closed {
+		s.cancelMu.Unlock()
+		return nil
+	}
+	cancels := make([]context.CancelFunc, 0, len(s.activeCancels))
+	for _, fn := range s.activeCancels {
+		cancels = append(cancels, fn)
+	}
 	s.cancelMu.Unlock()
-	if cancel != nil {
-		cancel()
+
+	for _, fn := range cancels {
+		fn()
 	}
 	return nil
 }
@@ -826,24 +963,28 @@ func (s *Session) Cancel(_ context.Context) error {
 // Close rolls back any active transaction and closes the underlying database handle.
 func (s *Session) Close() error {
 	s.cancelMu.Lock()
-	if s.activeCancel != nil {
-		s.activeCancel()
-		s.activeCancel = nil
-	}
 	if s.closed {
 		s.cancelMu.Unlock()
 		return nil
 	}
 	s.closed = true
+	cancels := make([]context.CancelFunc, 0, len(s.activeCancels))
+	for k, fn := range s.activeCancels {
+		cancels = append(cancels, fn)
+		delete(s.activeCancels, k)
+	}
 	s.cancelMu.Unlock()
 
-	s.txMu.Lock()
+	for _, fn := range cancels {
+		fn()
+	}
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if s.tx != nil {
 		_ = s.tx.Rollback()
 		s.tx = nil
 	}
-	s.txMu.Unlock()
-
 	return s.db.Close()
 }
 
@@ -901,6 +1042,68 @@ func scanSQLRows(rows *sql.Rows, limit, maxCellBytes int) (*model.QueryResult, e
 	return result, nil
 }
 
+// isWithoutRowID detects WITHOUT ROWID table option even across arbitrary whitespace, newlines, or comments.
+func isWithoutRowID(ddl string) bool {
+	words := extractUnquotedWords(ddl)
+	for i := 0; i+1 < len(words); i++ {
+		if words[i] == "WITHOUT" && words[i+1] == "ROWID" {
+			return true
+		}
+	}
+	return false
+}
+
+func extractUnquotedWords(s string) []string {
+	var words []string
+	n := len(s)
+	i := 0
+	for i < n {
+		c := s[i]
+		if c == '\'' || c == '"' || c == '`' {
+			q := c
+			i++
+			for i < n {
+				if s[i] == q {
+					if i+1 < n && s[i+1] == q {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == '-' && i+1 < n && s[i+1] == '-' {
+			i += 2
+			for i < n && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < n && s[i+1] == '*' {
+			i += 2
+			for i+1 < n && !(s[i] == '*' && s[i+1] == '/') {
+				i++
+			}
+			i += 2
+			continue
+		}
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' {
+			start := i
+			i++
+			for i < n && isIdentChar(s[i]) {
+				i++
+			}
+			words = append(words, strings.ToUpper(s[start:i]))
+			continue
+		}
+		i++
+	}
+	return words
+}
+
 func expectsRows(sqlText string) bool {
 	s := stripLeadingComments(sqlText)
 	upper := strings.ToUpper(s)
@@ -909,13 +1112,12 @@ func expectsRows(sqlText string) bool {
 	case "SELECT", "EXPLAIN", "VALUES":
 		return true
 	case "PRAGMA":
-		// PRAGMA foo = bar sets a value; PRAGMA foo or PRAGMA foo(...) returns rows.
-		return !strings.Contains(upper, "=")
+		// PRAGMA foo = bar sets a value; PRAGMA foo or PRAGMA foo('a=b') returns rows.
+		return !containsCharOutsideQuotes(s, '=')
 	case "WITH":
 		if containsWordOutsideQuotes(upper, "RETURNING") {
 			return true
 		}
-		// Check whether CTE is followed by INSERT/UPDATE/DELETE rather than SELECT.
 		for _, kw := range []string{"INSERT", "UPDATE", "DELETE"} {
 			if hasTopLevelWriteVerb(upper, kw) {
 				return false
@@ -927,6 +1129,47 @@ func expectsRows(sqlText string) bool {
 	default:
 		return false
 	}
+}
+
+func containsCharOutsideQuotes(s string, target byte) bool {
+	n := len(s)
+	for i := 0; i < n; i++ {
+		c := s[i]
+		if c == '\'' || c == '"' || c == '`' {
+			q := c
+			i++
+			for i < n {
+				if s[i] == q {
+					if i+1 < n && s[i+1] == q {
+						i++
+						continue
+					}
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == '-' && i+1 < n && s[i+1] == '-' {
+			i += 2
+			for i < n && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < n && s[i+1] == '*' {
+			i += 2
+			for i+1 < n && !(s[i] == '*' && s[i+1] == '/') {
+				i++
+			}
+			i++
+			continue
+		}
+		if c == target {
+			return true
+		}
+	}
+	return false
 }
 
 func stripLeadingComments(s string) string {

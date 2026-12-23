@@ -3,6 +3,7 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	sqldriver "database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/driver"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/model"
+	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/sqlengine"
 )
 
 var (
@@ -63,6 +65,12 @@ func BuildConfig(opts driver.ConnectOptions, dialKey, tlsKey string) (*gomysql.C
 	mc.WriteTimeout = time.Duration(cfg.QueryTimeoutSec) * time.Second
 	mc.InterpolateParams = false
 	mc.MultiStatements = false
+
+	if cfg.ReadOnly {
+		mc.Params = map[string]string{
+			"transaction_read_only": "1",
+		}
+	}
 
 	mode := strings.ToLower(strings.TrimSpace(cfg.SSL.Mode))
 	switch {
@@ -178,63 +186,138 @@ func needsCustomTLS(ssl model.SSLConfig) bool {
 }
 
 // Session implements driver.Session for MySQL and MariaDB.
+// A pinned *sql.Conn is held under opMu so session read-only state and CONNECTION_ID()
+// are strictly re-initialized on every connect or reconnect.
 type Session struct {
 	cfg        model.DataSourceConfig
 	db         *sql.DB
 	dsn        string
 	dialKey    string
 	tlsKey     string
-	connID     int64
 	killOpenFn func() (*sql.DB, error) // optional override for testing Cancel()
 
-	txMu sync.Mutex
-	tx   *sql.Tx
+	opMu   sync.Mutex
+	conn   *sql.Conn
+	tx     *sql.Tx
+	connID int64
 
-	cancelMu     sync.Mutex
-	activeCancel context.CancelFunc
-	closed       bool
+	cancelSeq     atomic.Uint64
+	cancelMu      sync.Mutex
+	activeCancels map[uint64]context.CancelFunc
+	closed        bool
 }
 
 func newSession(ctx context.Context, cfg model.DataSourceConfig, db *sql.DB, dsn, dialKey, tlsKey string, killOpenFn func() (*sql.DB, error)) (*Session, error) {
-	if err := db.PingContext(ctx); err != nil {
-		return nil, fmt.Errorf("ping mysql: %w", err)
-	}
-
 	s := &Session{
-		cfg:        cfg,
-		db:         db,
-		dsn:        dsn,
-		dialKey:    dialKey,
-		tlsKey:     tlsKey,
-		killOpenFn: killOpenFn,
+		cfg:           cfg,
+		db:            db,
+		dsn:           dsn,
+		dialKey:       dialKey,
+		tlsKey:        tlsKey,
+		killOpenFn:    killOpenFn,
+		activeCancels: make(map[uint64]context.CancelFunc),
 	}
 
-	// Record connection ID for server-side KILL QUERY support.
-	_ = db.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&s.connID)
-
-	if cfg.ReadOnly {
-		if err := s.enforceReadOnly(ctx); err != nil {
-			return nil, err
-		}
+	if err := s.acquireConnLocked(ctx); err != nil {
+		return nil, err
 	}
 
 	if stmt := strings.TrimSpace(cfg.StartupSQL); stmt != "" {
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
+		if cfg.ReadOnly {
+			cls := sqlengine.Classify(stmt, model.EngineMySQL)
+			if !cls.IsReadOnly {
+				_ = s.conn.Close()
+				s.conn = nil
+				return nil, fmt.Errorf("%w: startup sql is not read-only (%s)", driver.ErrReadOnly, cls.PrimaryVerb)
+			}
+		}
+		if _, err := s.conn.ExecContext(ctx, stmt); err != nil {
+			_ = s.conn.Close()
+			s.conn = nil
 			return nil, fmt.Errorf("execute startup sql: %w", err)
+		}
+		if cfg.ReadOnly {
+			if err := verifyMySQLReadOnly(ctx, s.conn); err != nil {
+				_ = s.conn.Close()
+				s.conn = nil
+				return nil, fmt.Errorf("post-startup read-only verification failed: %w", err)
+			}
 		}
 	}
 	return s, nil
 }
 
-func (s *Session) enforceReadOnly(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, "SET SESSION TRANSACTION READ ONLY"); err != nil {
+// acquireConnLocked obtains a fresh pinned *sql.Conn, refreshes CONNECTION_ID(),
+// and enforces + verifies session read-only mode when cfg.ReadOnly is true.
+func (s *Session) acquireConnLocked(ctx context.Context) error {
+	if s.conn != nil {
+		_ = s.conn.Close()
+		s.conn = nil
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire mysql conn: %w", err)
+	}
+	if err := conn.PingContext(ctx); err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("ping mysql: %w", err)
+	}
+
+	var cid int64
+	_ = conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&cid)
+
+	if s.cfg.ReadOnly {
+		if err := enforceMySQLReadOnly(ctx, conn); err != nil {
+			_ = conn.Close()
+			return err
+		}
+	}
+
+	s.conn = conn
+	s.cancelMu.Lock()
+	s.connID = cid
+	s.cancelMu.Unlock()
+	return nil
+}
+
+// ensureConnLocked ensures the pinned *sql.Conn is alive; if dropped outside a transaction,
+// reconnects and re-applies session read-only + refreshes CONNECTION_ID().
+func (s *Session) ensureConnLocked(ctx context.Context) error {
+	if s.conn == nil {
+		return s.acquireConnLocked(ctx)
+	}
+	if s.tx != nil {
+		return nil
+	}
+	if err := s.conn.PingContext(ctx); err != nil {
+		return s.acquireConnLocked(ctx)
+	}
+	return nil
+}
+
+// Reconnect explicitly replaces the pinned *sql.Conn (re-enforcing read-only and refreshing CONNECTION_ID()).
+func (s *Session) Reconnect(ctx context.Context) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.tx != nil {
+		_ = s.tx.Rollback()
+		s.tx = nil
+	}
+	return s.acquireConnLocked(ctx)
+}
+
+func enforceMySQLReadOnly(ctx context.Context, conn *sql.Conn) error {
+	if _, err := conn.ExecContext(ctx, "SET SESSION TRANSACTION READ ONLY"); err != nil {
 		return fmt.Errorf("set mysql session read-only: %w", err)
 	}
+	return verifyMySQLReadOnly(ctx, conn)
+}
+
+func verifyMySQLReadOnly(ctx context.Context, conn *sql.Conn) error {
 	var ro int
-	err := s.db.QueryRowContext(ctx, "SELECT @@SESSION.transaction_read_only").Scan(&ro)
+	err := conn.QueryRowContext(ctx, "SELECT @@SESSION.transaction_read_only").Scan(&ro)
 	if err != nil {
-		// Fallback for older MySQL 5.7 / MariaDB variable name.
-		if err2 := s.db.QueryRowContext(ctx, "SELECT @@SESSION.tx_read_only").Scan(&ro); err2 != nil {
+		if err2 := conn.QueryRowContext(ctx, "SELECT @@SESSION.tx_read_only").Scan(&ro); err2 != nil {
 			return fmt.Errorf("verify mysql session read-only: %w", err)
 		}
 	}
@@ -253,23 +336,27 @@ type queryRunner interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
-func (s *Session) runner() queryRunner {
-	s.txMu.Lock()
-	defer s.txMu.Unlock()
+func (s *Session) runnerLocked() queryRunner {
 	if s.tx != nil {
 		return s.tx
 	}
-	return s.db
+	return s.conn
 }
 
 func (s *Session) withCancel(ctx context.Context) (context.Context, func()) {
 	cctx, cancel := context.WithCancel(ctx)
+	id := s.cancelSeq.Add(1)
 	s.cancelMu.Lock()
-	s.activeCancel = cancel
+	if s.closed {
+		s.cancelMu.Unlock()
+		cancel()
+		return cctx, func() {}
+	}
+	s.activeCancels[id] = cancel
 	s.cancelMu.Unlock()
 	return cctx, func() {
 		s.cancelMu.Lock()
-		s.activeCancel = nil
+		delete(s.activeCancels, id)
 		s.cancelMu.Unlock()
 		cancel()
 	}
@@ -277,9 +364,15 @@ func (s *Session) withCancel(ctx context.Context) (context.Context, func()) {
 
 // TestConnection verifies MySQL connectivity and returns server version & database info.
 func (s *Session) TestConnection(ctx context.Context) (*driver.ServerInfo, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if err := s.ensureConnLocked(ctx); err != nil {
+		return nil, err
+	}
+
 	var version string
 	var dbName sql.NullString
-	if err := s.runner().QueryRowContext(ctx, "SELECT VERSION(), DATABASE()").Scan(&version, &dbName); err != nil {
+	if err := s.runnerLocked().QueryRowContext(ctx, "SELECT VERSION(), DATABASE()").Scan(&version, &dbName); err != nil {
 		return nil, fmt.Errorf("mysql test connection: %w", err)
 	}
 	return &driver.ServerInfo{
@@ -350,7 +443,13 @@ ORDER BY kcu.CONSTRAINT_NAME ASC, kcu.ORDINAL_POSITION ASC`
 
 // IntrospectSchemas lists databases/schemas from information_schema.SCHEMATA.
 func (s *Session) IntrospectSchemas(ctx context.Context) ([]model.SchemaInfo, error) {
-	rows, err := s.runner().QueryContext(ctx, SQLIntrospectSchemas)
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if err := s.ensureConnLocked(ctx); err != nil {
+		return nil, err
+	}
+
+	rows, err := s.runnerLocked().QueryContext(ctx, SQLIntrospectSchemas)
 	if err != nil {
 		return nil, fmt.Errorf("mysql introspect schemas: %w", err)
 	}
@@ -380,8 +479,14 @@ func (s *Session) resolveSchema(schema string) string {
 
 // IntrospectTables lists tables and views in schema.
 func (s *Session) IntrospectTables(ctx context.Context, schema string) ([]model.TableInfo, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if err := s.ensureConnLocked(ctx); err != nil {
+		return nil, err
+	}
+
 	schema = s.resolveSchema(schema)
-	rows, err := s.runner().QueryContext(ctx, SQLIntrospectTables, schema)
+	rows, err := s.runnerLocked().QueryContext(ctx, SQLIntrospectTables, schema)
 	if err != nil {
 		return nil, fmt.Errorf("mysql introspect tables: %w", err)
 	}
@@ -411,14 +516,26 @@ func (s *Session) IntrospectTables(ctx context.Context, schema string) ([]model.
 
 // IntrospectTableDetails loads columns, indexes, and foreign keys for schema.table.
 func (s *Session) IntrospectTableDetails(ctx context.Context, schema, table string) (*model.TableInfo, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if err := s.ensureConnLocked(ctx); err != nil {
+		return nil, err
+	}
+	return s.introspectTableDetailsLocked(ctx, schema, table)
+}
+
+func (s *Session) introspectTableDetailsLocked(ctx context.Context, schema, table string) (*model.TableInfo, error) {
 	schema = s.resolveSchema(schema)
-	if strings.TrimSpace(table) == "" {
-		return nil, errors.New("table name is required")
+	if err := model.ValidateIdent(table); err != nil {
+		return nil, err
+	}
+	if strings.ContainsRune(schema, '\x00') {
+		return nil, errors.New("schema identifier must not contain null byte")
 	}
 
 	var tableType, comment string
 	var rowEst int64
-	err := s.runner().QueryRowContext(ctx,
+	err := s.runnerLocked().QueryRowContext(ctx,
 		`SELECT TABLE_TYPE, COALESCE(TABLE_COMMENT, ''), COALESCE(TABLE_ROWS, 0) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`,
 		schema, table,
 	).Scan(&tableType, &comment, &rowEst)
@@ -439,8 +556,7 @@ func (s *Session) IntrospectTableDetails(ctx context.Context, schema, table stri
 		DetailsLoaded: true,
 	}
 
-	// Columns
-	crows, err := s.runner().QueryContext(ctx, SQLIntrospectColumns, schema, table)
+	crows, err := s.runnerLocked().QueryContext(ctx, SQLIntrospectColumns, schema, table)
 	if err != nil {
 		return nil, fmt.Errorf("mysql introspect columns: %w", err)
 	}
@@ -468,9 +584,8 @@ func (s *Session) IntrospectTableDetails(ctx context.Context, schema, table stri
 	}
 	crows.Close()
 
-	// Indexes
 	if kind == model.TableKindTable {
-		irows, err := s.runner().QueryContext(ctx, SQLIntrospectIndexes, schema, table)
+		irows, err := s.runnerLocked().QueryContext(ctx, SQLIntrospectIndexes, schema, table)
 		if err != nil {
 			return nil, fmt.Errorf("mysql introspect indexes: %w", err)
 		}
@@ -502,8 +617,7 @@ func (s *Session) IntrospectTableDetails(ctx context.Context, schema, table stri
 		}
 		irows.Close()
 
-		// Foreign keys
-		frows, err := s.runner().QueryContext(ctx, SQLIntrospectForeignKeys, schema, table)
+		frows, err := s.runnerLocked().QueryContext(ctx, SQLIntrospectForeignKeys, schema, table)
 		if err != nil {
 			return nil, fmt.Errorf("mysql introspect foreign keys: %w", err)
 		}
@@ -543,9 +657,18 @@ func (s *Session) IntrospectTableDetails(ctx context.Context, schema, table stri
 
 // TableDDL returns SHOW CREATE TABLE output for schema.table.
 func (s *Session) TableDDL(ctx context.Context, schema, table string) (string, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if err := s.ensureConnLocked(ctx); err != nil {
+		return "", err
+	}
+
 	schema = s.resolveSchema(schema)
-	target := model.EngineMySQL.QuoteTable(schema, table)
-	rows, err := s.runner().QueryContext(ctx, "SHOW CREATE TABLE "+target)
+	target, err := model.EngineMySQL.SafeQuoteTable(schema, table)
+	if err != nil {
+		return "", err
+	}
+	rows, err := s.runnerLocked().QueryContext(ctx, "SHOW CREATE TABLE "+target)
 	if err != nil {
 		return "", fmt.Errorf("mysql show create table: %w", err)
 	}
@@ -580,21 +703,39 @@ func (s *Session) TableDDL(ctx context.Context, schema, table string) (string, e
 	return ddl, nil
 }
 
-// Query executes an ad-hoc SQL statement with row-limit and cell-byte caps.
+// Query executes an ad-hoc SQL statement with Layer 1 read-only guard, row-limit, and cell-byte caps.
 func (s *Session) Query(ctx context.Context, sqlText string, opts driver.QueryOptions) (*model.QueryResult, error) {
 	trimmed := strings.TrimSpace(sqlText)
 	if trimmed == "" {
 		return nil, errors.New("empty sql statement")
 	}
+	if s.cfg.ReadOnly {
+		cls := sqlengine.Classify(trimmed, model.EngineMySQL)
+		if !cls.IsReadOnly {
+			return nil, fmt.Errorf("%w: statement %q blocked in read-only mode", driver.ErrReadOnly, cls.PrimaryVerb)
+		}
+	}
+
 	limit := driver.NormalizePageLimit(opts.PageSize)
 	maxCell := driver.NormalizeMaxCellBytes(opts.MaxCellBytes)
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if err := s.ensureConnLocked(ctx); err != nil {
+		return nil, err
+	}
 
 	cctx, done := s.withCancel(ctx)
 	defer done()
 
 	start := time.Now()
 	if mysqlExpectsRows(trimmed) {
-		rows, err := s.runner().QueryContext(cctx, trimmed)
+		rows, err := s.runnerLocked().QueryContext(cctx, trimmed)
+		if errors.Is(err, sqldriver.ErrBadConn) && s.tx == nil {
+			if rerr := s.acquireConnLocked(ctx); rerr == nil {
+				rows, err = s.runnerLocked().QueryContext(cctx, trimmed)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -610,7 +751,12 @@ func (s *Session) Query(ctx context.Context, sqlText string, opts driver.QueryOp
 		return res, nil
 	}
 
-	execRes, err := s.runner().ExecContext(cctx, trimmed)
+	execRes, err := s.runnerLocked().ExecContext(cctx, trimmed)
+	if errors.Is(err, sqldriver.ErrBadConn) && s.tx == nil {
+		if rerr := s.acquireConnLocked(ctx); rerr == nil {
+			execRes, err = s.runnerLocked().ExecContext(cctx, trimmed)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -625,10 +771,16 @@ func (s *Session) Query(ctx context.Context, sqlText string, opts driver.QueryOp
 
 // QueryTablePage executes a paginated table query with PK editable detection.
 func (s *Session) QueryTablePage(ctx context.Context, req driver.TablePageRequest) (*model.QueryResult, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if err := s.ensureConnLocked(ctx); err != nil {
+		return nil, err
+	}
+
 	schema := s.resolveSchema(req.Schema)
 	req.Schema = schema
 
-	info, err := s.IntrospectTableDetails(ctx, schema, req.Table)
+	info, err := s.introspectTableDetailsLocked(ctx, schema, req.Table)
 	if err != nil {
 		return nil, err
 	}
@@ -643,7 +795,7 @@ func (s *Session) QueryTablePage(ctx context.Context, req driver.TablePageReques
 	}
 
 	var editable *model.EditableTableMeta
-	if info.Kind == model.TableKindTable && len(keyCols) > 0 {
+	if !s.cfg.ReadOnly && info.Kind == model.TableKindTable && len(keyCols) > 0 {
 		editable = &model.EditableTableMeta{
 			Schema:     schema,
 			Table:      req.Table,
@@ -660,7 +812,7 @@ func (s *Session) QueryTablePage(ctx context.Context, req driver.TablePageReques
 	defer done()
 
 	start := time.Now()
-	rows, err := s.runner().QueryContext(cctx, dataSQL)
+	rows, err := s.runnerLocked().QueryContext(cctx, dataSQL)
 	if err != nil {
 		return nil, err
 	}
@@ -690,7 +842,7 @@ func (s *Session) QueryTablePage(ctx context.Context, req driver.TablePageReques
 	}
 
 	var total int64 = -1
-	if err := s.runner().QueryRowContext(cctx, countSQL).Scan(&total); err == nil {
+	if err := s.runnerLocked().QueryRowContext(cctx, countSQL).Scan(&total); err == nil {
 		res.TotalRows = total
 	}
 	res.PageOffset = req.Offset
@@ -705,11 +857,18 @@ func (s *Session) Explain(ctx context.Context, sqlText string) (*driver.ExplainP
 	if trimmed == "" {
 		return nil, errors.New("empty sql statement")
 	}
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if err := s.ensureConnLocked(ctx); err != nil {
+		return nil, err
+	}
+
 	cctx, done := s.withCancel(ctx)
 	defer done()
 
 	var raw string
-	if err := s.runner().QueryRowContext(cctx, "EXPLAIN FORMAT=JSON "+trimmed).Scan(&raw); err != nil {
+	if err := s.runnerLocked().QueryRowContext(cctx, "EXPLAIN FORMAT=JSON "+trimmed).Scan(&raw); err != nil {
 		return nil, err
 	}
 	return ParseExplainJSON(raw)
@@ -823,36 +982,38 @@ func (s *Session) ExecDMLBatch(ctx context.Context, stmts []driver.Parameterized
 		return 0, nil
 	}
 
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if err := s.ensureConnLocked(ctx); err != nil {
+		return 0, err
+	}
+
 	cctx, done := s.withCancel(ctx)
 	defer done()
 
-	s.txMu.Lock()
-	existingTx := s.tx
-	s.txMu.Unlock()
-
-	if existingTx != nil {
+	if s.tx != nil {
 		const sp = "nativeidea_dml_batch"
-		if _, err := existingTx.ExecContext(cctx, "SAVEPOINT "+sp); err != nil {
+		if _, err := s.tx.ExecContext(cctx, "SAVEPOINT "+sp); err != nil {
 			return 0, fmt.Errorf("create savepoint: %w", err)
 		}
 		var total int64
 		for i, st := range stmts {
-			res, err := existingTx.ExecContext(cctx, st.SQL, st.Args...)
+			res, err := s.tx.ExecContext(cctx, st.SQL, st.Args...)
 			if err != nil {
-				_, _ = existingTx.ExecContext(context.Background(), "ROLLBACK TO SAVEPOINT "+sp)
-				_, _ = existingTx.ExecContext(context.Background(), "RELEASE SAVEPOINT "+sp)
+				_, _ = s.tx.ExecContext(context.Background(), "ROLLBACK TO SAVEPOINT "+sp)
+				_, _ = s.tx.ExecContext(context.Background(), "RELEASE SAVEPOINT "+sp)
 				return 0, fmt.Errorf("statement %d failed: %w", i+1, err)
 			}
 			aff, _ := res.RowsAffected()
 			total += aff
 		}
-		if _, err := existingTx.ExecContext(cctx, "RELEASE SAVEPOINT "+sp); err != nil {
+		if _, err := s.tx.ExecContext(cctx, "RELEASE SAVEPOINT "+sp); err != nil {
 			return 0, fmt.Errorf("release savepoint: %w", err)
 		}
 		return total, nil
 	}
 
-	tx, err := s.db.BeginTx(cctx, nil)
+	tx, err := s.conn.BeginTx(cctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("begin mysql dml batch: %w", err)
 	}
@@ -872,14 +1033,17 @@ func (s *Session) ExecDMLBatch(ctx context.Context, stmts []driver.Parameterized
 	return total, nil
 }
 
-// Begin starts a manual transaction.
+// Begin starts a manual transaction on the pinned *sql.Conn.
 func (s *Session) Begin(ctx context.Context) error {
-	s.txMu.Lock()
-	defer s.txMu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if s.tx != nil {
 		return driver.ErrTransactionActive
 	}
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: s.cfg.ReadOnly})
+	if err := s.ensureConnLocked(ctx); err != nil {
+		return err
+	}
+	tx, err := s.conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: s.cfg.ReadOnly})
 	if err != nil {
 		return err
 	}
@@ -889,8 +1053,8 @@ func (s *Session) Begin(ctx context.Context) error {
 
 // Commit commits the active manual transaction.
 func (s *Session) Commit(_ context.Context) error {
-	s.txMu.Lock()
-	defer s.txMu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if s.tx == nil {
 		return driver.ErrNoActiveTransaction
 	}
@@ -901,8 +1065,8 @@ func (s *Session) Commit(_ context.Context) error {
 
 // Rollback rolls back the active manual transaction.
 func (s *Session) Rollback(_ context.Context) error {
-	s.txMu.Lock()
-	defer s.txMu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if s.tx == nil {
 		return driver.ErrNoActiveTransaction
 	}
@@ -913,20 +1077,27 @@ func (s *Session) Rollback(_ context.Context) error {
 
 // InTransaction reports whether a manual transaction is active.
 func (s *Session) InTransaction() bool {
-	s.txMu.Lock()
-	defer s.txMu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	return s.tx != nil
 }
 
-// Cancel cancels the local query context and issues server-side KILL QUERY <CONNECTION_ID()>.
+// Cancel cancels all active local query contexts and issues server-side KILL QUERY <CONNECTION_ID()>.
 func (s *Session) Cancel(ctx context.Context) error {
 	s.cancelMu.Lock()
-	cancel := s.activeCancel
+	if s.closed {
+		s.cancelMu.Unlock()
+		return nil
+	}
+	cancels := make([]context.CancelFunc, 0, len(s.activeCancels))
+	for _, fn := range s.activeCancels {
+		cancels = append(cancels, fn)
+	}
 	connID := s.connID
 	s.cancelMu.Unlock()
 
-	if cancel != nil {
-		cancel()
+	for _, fn := range cancels {
+		fn()
 	}
 	if connID <= 0 {
 		return nil
@@ -950,32 +1121,40 @@ func (s *Session) Cancel(ctx context.Context) error {
 	return err
 }
 
-// Close closes the session and cleanly deregisters any per-session dialer and TLS configs.
+// Close closes the pinned connection, DB handle, and cleanly deregisters per-session dialer and TLS configs.
 func (s *Session) Close() error {
 	s.cancelMu.Lock()
-	if s.activeCancel != nil {
-		s.activeCancel()
-		s.activeCancel = nil
-	}
 	if s.closed {
 		s.cancelMu.Unlock()
 		return nil
 	}
 	s.closed = true
+	cancels := make([]context.CancelFunc, 0, len(s.activeCancels))
+	for k, fn := range s.activeCancels {
+		cancels = append(cancels, fn)
+		delete(s.activeCancels, k)
+	}
 	dialKey := s.dialKey
 	tlsKey := s.tlsKey
 	s.dialKey = ""
 	s.tlsKey = ""
 	s.cancelMu.Unlock()
 
-	s.txMu.Lock()
+	for _, fn := range cancels {
+		fn()
+	}
+
+	s.opMu.Lock()
 	if s.tx != nil {
 		_ = s.tx.Rollback()
 		s.tx = nil
 	}
-	s.txMu.Unlock()
-
+	if s.conn != nil {
+		_ = s.conn.Close()
+		s.conn = nil
+	}
 	err := s.db.Close()
+	s.opMu.Unlock()
 
 	if dialKey != "" {
 		gomysql.DeregisterDialContext(dialKey)
@@ -1065,9 +1244,14 @@ func mysqlExpectsRows(sqlText string) bool {
 	for i < len(s) && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') || s[i] == '_') {
 		i++
 	}
-	switch strings.ToUpper(s[:i]) {
-	case "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "HELP", "TABLE", "VALUES", "WITH":
+	verb := strings.ToUpper(s[:i])
+	switch verb {
+	case "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "HELP", "TABLE", "VALUES":
 		return true
+	case "WITH":
+		// MySQL 8.0 supports WITH ... UPDATE / DELETE; route writes to ExecContext to preserve AffectedRows.
+		cls := sqlengine.Classify(sqlText, model.EngineMySQL)
+		return cls.Kind == sqlengine.KindRead
 	default:
 		return false
 	}

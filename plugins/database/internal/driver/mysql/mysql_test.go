@@ -39,6 +39,26 @@ func TestBuildDSNAndZeroGlobalLeakOnOpenFailure(t *testing.T) {
 		}
 	}
 
+	// BuildDSN with ReadOnly=true includes transaction_read_only=1.
+	roDSN, err := BuildDSN(driver.ConnectOptions{
+		Config: model.DataSourceConfig{
+			ID:       "my-ro-dsn",
+			Name:     "MySQL RO",
+			Engine:   model.EngineMySQL,
+			Host:     "127.0.0.1",
+			Port:     3306,
+			Database: "shop",
+			Username: "ro",
+			ReadOnly: true,
+		},
+	}, "", "")
+	if err != nil {
+		t.Fatalf("BuildDSN ro: %v", err)
+	}
+	if !strings.Contains(roDSN, "transaction_read_only=1") {
+		t.Fatalf("expected transaction_read_only=1 in read-only MySQL DSN: %s", roDSN)
+	}
+
 	// Verify Open failure with custom DialContext + custom TLS deregisters both cleanly (zero global leak).
 	beforeDials, beforeTLS := ActiveRegistrations()
 	drv := NewDriver()
@@ -54,7 +74,7 @@ func TestBuildDSNAndZeroGlobalLeakOnOpenFailure(t *testing.T) {
 			Port:     3306,
 			Database: "test",
 			Username: "root",
-			SSL:      model.SSLConfig{Mode: model.SSLModeVerifyFull, InsecureSkipVerify: true},
+			SSL:      model.SSLConfig{Mode: model.SSLModeRequire, InsecureSkipVerify: true},
 		},
 		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
 			return nil, errors.New("simulated dial error")
@@ -104,10 +124,11 @@ func TestParseExplainJSON(t *testing.T) {
 // --- Fake sql/driver to verify MySQL Session read-only, KILL QUERY, introspection & SHOW CREATE TABLE ---
 
 type fakeMySQLState struct {
-	mu          sync.Mutex
-	readOnlySet bool
-	killedQuery string
-	connID      int64
+	mu           sync.Mutex
+	readOnlySet  bool
+	readOnlySets int
+	killedQuery  string
+	connID       int64
 }
 
 type fakeMySQLDriver struct {
@@ -133,6 +154,7 @@ func (c *fakeMySQLConn) ExecContext(_ context.Context, query string, _ []sqldriv
 	defer c.state.mu.Unlock()
 	if strings.Contains(query, "SET SESSION TRANSACTION READ ONLY") {
 		c.state.readOnlySet = true
+		c.state.readOnlySets++
 	}
 	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "KILL QUERY ") {
 		c.state.killedQuery = strings.TrimSpace(query)
@@ -144,7 +166,10 @@ func (c *fakeMySQLConn) QueryContext(_ context.Context, query string, _ []sqldri
 	q := strings.TrimSpace(query)
 	switch {
 	case strings.Contains(q, "CONNECTION_ID()"):
-		return newFakeRows([]string{"CONNECTION_ID()"}, [][]sqldriver.Value{{c.state.connID}}), nil
+		c.state.mu.Lock()
+		cid := c.state.connID
+		c.state.mu.Unlock()
+		return newFakeRows([]string{"CONNECTION_ID()"}, [][]sqldriver.Value{{cid}}), nil
 	case strings.Contains(q, "@@SESSION.transaction_read_only"):
 		val := int64(0)
 		c.state.mu.Lock()
@@ -157,8 +182,17 @@ func (c *fakeMySQLConn) QueryContext(_ context.Context, query string, _ []sqldri
 		return newFakeRows([]string{"VERSION()", "DATABASE()"}, [][]sqldriver.Value{{"8.4.3", "shop"}}), nil
 	case strings.Contains(q, "information_schema.SCHEMATA"):
 		return newFakeRows([]string{"SCHEMA_NAME", "is_default"}, [][]sqldriver.Value{{"shop", int64(1)}, {"information_schema", int64(0)}}), nil
+	case strings.Contains(q, "information_schema.TABLES"):
+		return newFakeRows([]string{"TABLE_TYPE", "TABLE_COMMENT", "TABLE_ROWS"}, [][]sqldriver.Value{{"BASE TABLE", "", int64(1)}}), nil
+	case strings.Contains(q, "information_schema.COLUMNS"):
+		return newFakeRows([]string{"COLUMN_NAME", "COLUMN_TYPE", "IS_NULLABLE", "COLUMN_DEFAULT", "COLUMN_KEY", "EXTRA", "COLUMN_COMMENT", "ORDINAL_POSITION"},
+			[][]sqldriver.Value{{"id", "bigint", "NO", nil, "PRI", "", "", int64(1)}}), nil
+	case strings.Contains(q, "information_schema.STATISTICS"), strings.Contains(q, "information_schema.KEY_COLUMN_USAGE"):
+		return newFakeRows([]string{"x"}, nil), nil
 	case strings.Contains(q, "SHOW CREATE TABLE"):
 		return newFakeRows([]string{"Table", "Create Table"}, [][]sqldriver.Value{{"users", "CREATE TABLE `users` (`id` bigint NOT NULL PRIMARY KEY)"}}), nil
+	case strings.Contains(q, "COUNT(*)"):
+		return newFakeRows([]string{"cnt"}, [][]sqldriver.Value{{int64(1)}}), nil
 	default:
 		return newFakeRows([]string{"id"}, [][]sqldriver.Value{{int64(1)}}), nil
 	}
@@ -238,10 +272,75 @@ func TestMySQLSessionReadOnlyKillQueryAndDDL(t *testing.T) {
 		t.Fatalf("expected ErrReadOnly, got %v", err)
 	}
 
+	// P0-2: Layer 1 blocks SET / START TRANSACTION READ WRITE / writes in read-only mode.
+	for _, blocked := range []string{
+		"SET SESSION TRANSACTION READ WRITE",
+		"START TRANSACTION READ WRITE",
+		"UPDATE users SET name = 'x' WHERE id = 1",
+		"SELECT 1; DELETE FROM users",
+	} {
+		if _, err := sess.Query(ctx, blocked, driver.QueryOptions{}); !errors.Is(err, driver.ErrReadOnly) {
+			t.Errorf("read-only MySQL Query(%q) err = %v, want ErrReadOnly", blocked, err)
+		}
+	}
+
+	// P0-2: StartupSQL rejecting non-read-only SQL when ReadOnly=true.
+	if _, err := newSession(ctx, model.DataSourceConfig{
+		ID:         "my-ro-startup",
+		Name:       "MySQL RO Startup",
+		Engine:     model.EngineMySQL,
+		Database:   "shop",
+		ReadOnly:   true,
+		StartupSQL: "SET SESSION TRANSACTION READ WRITE",
+	}, db, "", "", "", killOpen); !errors.Is(err, driver.ErrReadOnly) {
+		t.Fatalf("expected ErrReadOnly for non-read-only StartupSQL, got %v", err)
+	}
+
+	// P2-1: ReadOnly QueryTablePage must set EditableTable == nil.
+	pageRes, err := sess.QueryTablePage(ctx, driver.TablePageRequest{Schema: "shop", Table: "users", Limit: 10})
+	if err != nil {
+		t.Fatalf("ro QueryTablePage: %v", err)
+	}
+	if pageRes.EditableTable != nil {
+		t.Fatalf("read-only MySQL QueryTablePage must set EditableTable == nil, got %+v", pageRes.EditableTable)
+	}
+
+	// P0-2: Reconnect re-enforces SET SESSION TRANSACTION READ ONLY and refreshes CONNECTION_ID().
 	if err := sess.Cancel(ctx); err != nil {
 		t.Fatalf("Cancel: %v", err)
 	}
 	if state.killedQuery != "KILL QUERY 4242" {
 		t.Fatalf("expected KILL QUERY 4242, got %q", state.killedQuery)
+	}
+	state.mu.Lock()
+	state.connID = 9009
+	beforeSets := state.readOnlySets
+	state.mu.Unlock()
+	if err := sess.Reconnect(ctx); err != nil {
+		t.Fatalf("Reconnect: %v", err)
+	}
+	state.mu.Lock()
+	afterSets := state.readOnlySets
+	state.mu.Unlock()
+	if afterSets <= beforeSets {
+		t.Fatalf("expected Reconnect to re-apply SET SESSION TRANSACTION READ ONLY: %d -> %d", beforeSets, afterSets)
+	}
+	if err := sess.Cancel(ctx); err != nil {
+		t.Fatalf("Cancel after reconnect: %v", err)
+	}
+	if state.killedQuery != "KILL QUERY 9009" {
+		t.Fatalf("expected refreshed KILL QUERY 9009 after reconnect, got %q", state.killedQuery)
+	}
+}
+
+func TestMySQLExpectsRowsWithCTE(t *testing.T) {
+	if !mysqlExpectsRows("WITH c AS (SELECT 1) SELECT * FROM c") {
+		t.Fatal("expected WITH ... SELECT to expect rows")
+	}
+	if mysqlExpectsRows("WITH c AS (SELECT id FROM users) DELETE FROM users WHERE id IN (SELECT id FROM c)") {
+		t.Fatal("expected MySQL 8.0 WITH ... DELETE to route to Exec (expectsRows=false)")
+	}
+	if mysqlExpectsRows("WITH c AS (SELECT id FROM users) UPDATE users SET active = 0 WHERE id IN (SELECT id FROM c)") {
+		t.Fatal("expected MySQL 8.0 WITH ... UPDATE to route to Exec (expectsRows=false)")
 	}
 }

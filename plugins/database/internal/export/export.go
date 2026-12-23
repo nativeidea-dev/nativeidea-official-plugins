@@ -223,14 +223,14 @@ func marshalJSONCell(c model.CellValue) ([]byte, error) {
 			return []byte("false"), nil
 		}
 	case model.KindInt:
-		if _, err := strconv.ParseInt(c.Display, 10, 64); err == nil {
+		if _, err := strconv.ParseInt(c.Display, 10, 64); err == nil && json.Valid([]byte(c.Display)) {
 			return []byte(c.Display), nil
 		}
-		if _, err := strconv.ParseUint(c.Display, 10, 64); err == nil {
+		if _, err := strconv.ParseUint(c.Display, 10, 64); err == nil && json.Valid([]byte(c.Display)) {
 			return []byte(c.Display), nil
 		}
 	case model.KindFloat:
-		if f, err := strconv.ParseFloat(c.Display, 64); err == nil && isFiniteJSONNumber(f, c.Display) {
+		if f, err := strconv.ParseFloat(c.Display, 64); err == nil && isFiniteJSONNumber(f, c.Display) && json.Valid([]byte(c.Display)) {
 			return []byte(c.Display), nil
 		}
 	case model.KindJSON:
@@ -325,19 +325,69 @@ func formatSQLLiteral(c model.CellValue, engine model.Engine) string {
 	case model.KindBytes:
 		if strings.HasPrefix(c.Display, "0x") || strings.HasPrefix(c.Display, "0X") {
 			hexPart := c.Display[2:]
-			switch engine {
-			case model.EnginePostgres:
-				return `'\x` + hexPart + `'`
-			default:
-				return "X'" + hexPart + "'"
+			if isValidEvenHex(hexPart) {
+				switch engine {
+				case model.EnginePostgres:
+					return `'\x` + hexPart + `'`
+				default:
+					return "X'" + hexPart + "'"
+				}
 			}
 		}
 	}
-	escaped := strings.ReplaceAll(c.Display, "'", "''")
-	if engine == model.EngineMySQL {
-		escaped = strings.ReplaceAll(escaped, `\`, `\\`)
+	return formatSQLStringLiteral(c.Display, engine)
+}
+
+func isValidEvenHex(s string) bool {
+	if len(s) == 0 || len(s)%2 != 0 {
+		return false
 	}
-	return "'" + escaped + "'"
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		isHex := (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+func formatSQLStringLiteral(s string, engine model.Engine) string {
+	if !strings.ContainsRune(s, '\x00') {
+		escaped := strings.ReplaceAll(s, "'", "''")
+		if engine == model.EngineMySQL {
+			escaped = strings.ReplaceAll(escaped, `\`, `\\`)
+		}
+		return "'" + escaped + "'"
+	}
+	switch engine {
+	case model.EngineMySQL:
+		escaped := strings.ReplaceAll(s, `\`, `\\`)
+		escaped = strings.ReplaceAll(escaped, "'", "''")
+		escaped = strings.ReplaceAll(escaped, "\x00", `\0`)
+		return "'" + escaped + "'"
+	case model.EngineSQLite:
+		return joinNullParts(s, "char(0)")
+	default:
+		return joinNullParts(s, "chr(0)")
+	}
+}
+
+func joinNullParts(s, zeroExpr string) string {
+	parts := strings.Split(s, "\x00")
+	var out []string
+	for i, p := range parts {
+		if p != "" {
+			out = append(out, "'"+strings.ReplaceAll(p, "'", "''")+"'")
+		}
+		if i < len(parts)-1 {
+			out = append(out, zeroExpr)
+		}
+	}
+	if len(out) == 0 {
+		return "''"
+	}
+	return strings.Join(out, " || ")
 }
 
 // WriteMarkdown streams res as a GitHub-flavored Markdown table.

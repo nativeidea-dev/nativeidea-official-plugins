@@ -10,6 +10,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5/pgtype"
+
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/model"
 )
 
@@ -68,6 +70,30 @@ func FormatCellValue(v any, maxBytes int) model.CellValue {
 		return model.CellValue{Display: strconv.FormatFloat(val, 'g', -1, 64), RawKind: model.KindFloat}
 	case time.Time:
 		return model.CellValue{Display: val.Format(time.RFC3339Nano), RawKind: model.KindTime}
+	case [16]byte:
+		return model.CellValue{Display: formatUUIDBytes(val), RawKind: model.KindUUID}
+	case *[16]byte:
+		if val == nil {
+			return model.NullCell()
+		}
+		return model.CellValue{Display: formatUUIDBytes(*val), RawKind: model.KindUUID}
+	case pgtype.UUID:
+		if !val.Valid {
+			return model.NullCell()
+		}
+		return model.CellValue{Display: formatUUIDBytes(val.Bytes), RawKind: model.KindUUID}
+	case *pgtype.UUID:
+		if val == nil || !val.Valid {
+			return model.NullCell()
+		}
+		return model.CellValue{Display: formatUUIDBytes(val.Bytes), RawKind: model.KindUUID}
+	case pgtype.Numeric:
+		return formatPGNumericCell(val, maxBytes)
+	case *pgtype.Numeric:
+		if val == nil {
+			return model.NullCell()
+		}
+		return formatPGNumericCell(*val, maxBytes)
 	case []byte:
 		return formatBytesCell(val, maxBytes)
 	case string:
@@ -78,6 +104,45 @@ func FormatCellValue(v any, maxBytes int) model.CellValue {
 		c.RawKind = model.KindOther
 		return c
 	}
+}
+
+func formatUUIDBytes(b [16]byte) string {
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func formatPGNumericCell(n pgtype.Numeric, maxBytes int) model.CellValue {
+	if !n.Valid {
+		return model.NullCell()
+	}
+	if n.NaN {
+		return model.CellValue{Display: "NaN", RawKind: model.KindFloat}
+	}
+	if n.InfinityModifier == pgtype.Infinity {
+		return model.CellValue{Display: "Infinity", RawKind: model.KindFloat}
+	}
+	if n.InfinityModifier == pgtype.NegativeInfinity {
+		return model.CellValue{Display: "-Infinity", RawKind: model.KindFloat}
+	}
+	val, err := n.Value()
+	if err != nil || val == nil {
+		return model.NullCell()
+	}
+	s := fmt.Sprint(val)
+	kind := model.KindFloat
+	if !strings.ContainsAny(s, ".eE") {
+		if _, err := strconv.ParseInt(s, 10, 64); err == nil {
+			kind = model.KindInt
+		}
+	}
+	if len(s) > maxBytes {
+		return model.CellValue{
+			Display:       truncateUTF8(s, maxBytes),
+			RawKind:       kind,
+			Truncated:     true,
+			OriginalBytes: len(s),
+		}
+	}
+	return model.CellValue{Display: s, RawKind: kind}
 }
 
 func formatStringCell(s string, maxBytes int) model.CellValue {
@@ -147,8 +212,10 @@ func truncateUTF8(s string, maxBytes int) string {
 	return s[:cut]
 }
 
-// disallowedFilterKeywords blocks dangerous SQL statements/clauses inside grid WHERE filter boxes.
+// disallowedFilterKeywords blocks subqueries and dangerous SQL statements/clauses inside grid WHERE filters.
 var disallowedFilterKeywords = map[string]struct{}{
+	"SELECT":   {},
+	"WITH":     {},
 	"UNION":    {},
 	"INSERT":   {},
 	"UPDATE":   {},
@@ -171,11 +238,14 @@ var disallowedFilterKeywords = map[string]struct{}{
 	"VACUUM":   {},
 	"COMMIT":   {},
 	"ROLLBACK": {},
+	"SET":      {},
+	"RESET":    {},
 }
 
-// ValidateWhereFilter verifies that a user-entered WHERE filter expression cannot break out
-// of the WHERE clause via statement terminators, comments, or write/union keywords.
-func ValidateWhereFilter(filter string) error {
+// ValidateWhereFilter performs dialect-aware validation on a user-entered WHERE filter expression
+// so it cannot break out of the WHERE clause via string escape mismatches, dollar-quoting,
+// subqueries, statement terminators, or comments.
+func ValidateWhereFilter(engine model.Engine, filter string) error {
 	f := strings.TrimSpace(filter)
 	if f == "" {
 		return nil
@@ -189,34 +259,39 @@ func ValidateWhereFilter(filter string) error {
 	n := len(f)
 	for i < n {
 		ch := f[i]
-		// Skip single-quoted SQL string literals (handling '' and \' escapes).
-		if ch == '\'' {
-			i++
-			closed := false
-			for i < n {
-				if f[i] == '\'' {
-					if i+1 < n && f[i+1] == '\'' {
-						i += 2
-						continue
-					}
-					i++
-					closed = true
-					break
+
+		// PostgreSQL E'...' / e'...' escape string literal: backslash escape is active here.
+		if engine == model.EnginePostgres && (ch == 'E' || ch == 'e') && i+1 < n && f[i+1] == '\'' {
+			prevOK := i == 0 || !(unicode.IsLetter(rune(f[i-1])) || unicode.IsDigit(rune(f[i-1])) || f[i-1] == '_')
+			if prevOK {
+				nextIdx, closed := scanFilterSingleQuoted(f, i+1, true)
+				if !closed {
+					return fmt.Errorf("%w: unterminated escape string literal", ErrUnsafeFilter)
 				}
-				if f[i] == '\\' && i+1 < n {
-					i += 2
-					continue
-				}
-				i++
+				i = nextIdx
+				continue
 			}
+		}
+
+		// Single-quoted SQL string literal.
+		// Only MySQL treats backslash (\') as an escape inside standard '...' literals;
+		// PostgreSQL standard '...' and SQLite '...' ONLY recognize doubled '' escapes.
+		if ch == '\'' {
+			allowBackslash := engine == model.EngineMySQL
+			nextIdx, closed := scanFilterSingleQuoted(f, i, allowBackslash)
 			if !closed {
 				return fmt.Errorf("%w: unterminated string literal", ErrUnsafeFilter)
 			}
+			i = nextIdx
 			continue
 		}
-		// Skip double-quoted or backtick-quoted identifiers.
+
+		// Double-quoted or backtick-quoted identifiers.
 		if ch == '"' || ch == '`' {
 			quote := ch
+			if quote == '`' && engine == model.EnginePostgres {
+				return fmt.Errorf("%w: backtick quoting is not allowed in PostgreSQL filter", ErrUnsafeFilter)
+			}
 			i++
 			closed := false
 			for i < n {
@@ -237,6 +312,11 @@ func ValidateWhereFilter(filter string) error {
 			continue
 		}
 
+		// Explicitly reject PostgreSQL dollar-quoting ($$...$$ or $tag$...$tag$).
+		if ch == '$' && isDollarQuoteStart(f, i) {
+			return fmt.Errorf("%w: dollar-quoted strings are not allowed in filter", ErrUnsafeFilter)
+		}
+
 		// Reject statement separators and comments outside literals.
 		if ch == ';' {
 			return fmt.Errorf("%w: statement separator ';' is not allowed", ErrUnsafeFilter)
@@ -245,6 +325,9 @@ func ValidateWhereFilter(filter string) error {
 			return fmt.Errorf("%w: SQL line comments are not allowed", ErrUnsafeFilter)
 		}
 		if ch == '/' && i+1 < n && f[i+1] == '*' {
+			return fmt.Errorf("%w: SQL block comments are not allowed", ErrUnsafeFilter)
+		}
+		if ch == '*' && i+1 < n && f[i+1] == '/' {
 			return fmt.Errorf("%w: SQL block comments are not allowed", ErrUnsafeFilter)
 		}
 		if ch == '#' {
@@ -283,13 +366,56 @@ func ValidateWhereFilter(filter string) error {
 	return nil
 }
 
+func scanFilterSingleQuoted(f string, start int, allowBackslash bool) (nextIdx int, closed bool) {
+	n := len(f)
+	i := start + 1
+	for i < n {
+		if allowBackslash && f[i] == '\\' && i+1 < n {
+			i += 2
+			continue
+		}
+		if f[i] == '\'' {
+			if i+1 < n && f[i+1] == '\'' {
+				i += 2
+				continue
+			}
+			return i + 1, true
+		}
+		i++
+	}
+	return n, false
+}
+
+func isDollarQuoteStart(s string, pos int) bool {
+	n := len(s)
+	if pos >= n || s[pos] != '$' {
+		return false
+	}
+	if pos+1 < n && s[pos+1] == '$' {
+		return true
+	}
+	i := pos + 1
+	if i >= n {
+		return false
+	}
+	if !((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') || s[i] == '_' || s[i] >= 0x80) {
+		return false
+	}
+	i++
+	for i < n && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') || (s[i] >= '0' && s[i] <= '9') || s[i] == '_' || s[i] >= 0x80) {
+		i++
+	}
+	return i < n && s[i] == '$'
+}
+
 // BuildTablePageSQL builds a safe paginated SELECT query and matching COUNT(*) query.
 // When allowedCols is non-nil, every SortSpec column must exist in allowedCols.
 func BuildTablePageSQL(engine model.Engine, req TablePageRequest, selectCols string, allowedCols map[string]bool) (dataSQL string, countSQL string, limit int, err error) {
-	if strings.TrimSpace(req.Table) == "" {
-		return "", "", 0, fmt.Errorf("table name is required")
+	target, err := engine.SafeQuoteTable(req.Schema, req.Table)
+	if err != nil {
+		return "", "", 0, err
 	}
-	if err := ValidateWhereFilter(req.WhereFilter); err != nil {
+	if err := ValidateWhereFilter(engine, req.WhereFilter); err != nil {
 		return "", "", 0, err
 	}
 	limit = NormalizePageLimit(req.Limit)
@@ -301,7 +427,6 @@ func BuildTablePageSQL(engine model.Engine, req TablePageRequest, selectCols str
 		selectCols = "*"
 	}
 
-	target := engine.QuoteTable(req.Schema, req.Table)
 	var whereClause string
 	if trimmed := strings.TrimSpace(req.WhereFilter); trimmed != "" {
 		whereClause = " WHERE (" + trimmed + ")"
@@ -311,6 +436,9 @@ func BuildTablePageSQL(engine model.Engine, req TablePageRequest, selectCols str
 	if len(req.Sort) > 0 {
 		parts := make([]string, 0, len(req.Sort))
 		for _, s := range req.Sort {
+			if strings.ContainsRune(s.Column, '\x00') {
+				return "", "", 0, fmt.Errorf("sort column contains null byte")
+			}
 			col := strings.TrimSpace(s.Column)
 			if col == "" {
 				continue
@@ -318,11 +446,15 @@ func BuildTablePageSQL(engine model.Engine, req TablePageRequest, selectCols str
 			if allowedCols != nil && !allowedCols[col] {
 				return "", "", 0, fmt.Errorf("unknown sort column %q", col)
 			}
+			qCol, err := engine.SafeQuoteIdent(col)
+			if err != nil {
+				return "", "", 0, err
+			}
 			dir := "ASC"
 			if s.Desc {
 				dir = "DESC"
 			}
-			parts = append(parts, engine.QuoteIdent(col)+" "+dir)
+			parts = append(parts, qCol+" "+dir)
 		}
 		if len(parts) > 0 {
 			orderClause = " ORDER BY " + strings.Join(parts, ", ")
