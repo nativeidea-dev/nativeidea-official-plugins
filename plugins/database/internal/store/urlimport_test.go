@@ -154,6 +154,39 @@ SPRING_DATASOURCE_PASSWORD=erp_secret`,
 			wantPass:    "erp_secret",
 			wantSSLMode: model.SSLModeDisable,
 		},
+		{
+			name:        "dotenv quoted value with trailing comment and export tab",
+			input:       "export\tDATABASE_URL=\"postgres://u:pw@db.local:5432/mydb\" # primary prod db",
+			wantEngine:  model.EnginePostgres,
+			wantHost:    "db.local",
+			wantPort:    5432,
+			wantDB:      "mydb",
+			wantUser:    "u",
+			wantPass:    "pw",
+			wantSSLMode: model.SSLModeDisable,
+		},
+		{
+			name:        "dotenv REDIS_USERNAME and unquoted trailing comment",
+			input:       "REDIS_URL=redis://127.0.0.1:6379/2 # local cache\nREDIS_USERNAME=cache_user\nREDIS_PASSWORD=cache_pw",
+			wantEngine:  model.EngineRedis,
+			wantHost:    "127.0.0.1",
+			wantPort:    6379,
+			wantDB:      "2",
+			wantUser:    "cache_user",
+			wantPass:    "cache_pw",
+			wantSSLMode: model.SSLModeDisable,
+		},
+		{
+			name:        "query password preserves leading and trailing spaces",
+			input:       "jdbc:postgresql://pg.local:5432/app?user=u&password=%20spaced%20pass%20",
+			wantEngine:  model.EnginePostgres,
+			wantHost:    "pg.local",
+			wantPort:    5432,
+			wantDB:      "app",
+			wantUser:    "u",
+			wantPass:    " spaced pass ",
+			wantSSLMode: model.SSLModeDisable,
+		},
 	}
 
 	for _, tc := range tests {
@@ -218,6 +251,8 @@ func TestParseConnectionURLInvalid(t *testing.T) {
 		"postgres://user:secret@host:99999/db",
 		"redis://host:6379/99",
 		"sqlite://",
+		"sqlite:///tmp/evil%00.db",
+		"jdbc:sqlite:/tmp/evil%00.db",
 		"DATABASE_URL=not-a-valid-url",
 	}
 	for _, raw := range invalid {

@@ -132,7 +132,9 @@ func (cHostCaller) InvokeHost(service, method string, payload []byte, cb plugina
 		defer C.free(cPay)
 	}
 
-	cbReg.evictForHostCall(service, method, payload, cb != nil)
+	unlockKey := cbReg.lockReplaceKey(service, method, payload)
+	defer unlockKey()
+
 	cbID, prevCBID, replaceKey := cbReg.register(service, method, payload, cb)
 
 	bufCap := uint64(initialInvokeBufCap)
@@ -165,6 +167,7 @@ func (cHostCaller) InvokeHost(service, method string, payload []byte, cb plugina
 			C.free(unsafe.Pointer(cOut))
 			C.free(cOutBuf)
 			cbReg.commitReplace(prevCBID)
+			cbReg.evictForHostCall(service, method, payload, cb != nil)
 			return pluginapi.Handle(req.out_handle), outCopy, nil
 		}
 		C.free(unsafe.Pointer(cOut))

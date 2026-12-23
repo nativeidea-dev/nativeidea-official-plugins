@@ -28,6 +28,8 @@ type miniRedisServer struct {
 	username           string
 	password           string
 	disableMemoryUsage bool
+	disableKeepTTL     bool
+	failPTTL           bool
 	closed             bool
 	conns              map[net.Conn]struct{}
 	wg                 sync.WaitGroup
@@ -312,6 +314,10 @@ func (s *miniRedisServer) handleCommand(w *bufio.Writer, curDB *int, cmd string,
 		}
 		writeRESPInt(w, rem)
 	case "PTTL":
+		if s.failPTTL {
+			writeRESPError(w, "ERR simulated PTTL failure")
+			return
+		}
 		key := args[1]
 		purgeExpired(key)
 		if keyTypeInDB(d, key) == "none" {
@@ -380,16 +386,32 @@ func (s *miniRedisServer) handleCommand(w *bufio.Writer, curDB *int, cmd string,
 		}
 	case "SET":
 		key, val := args[1], args[2]
+		keepTTL := false
+		for i := 3; i < len(args); i++ {
+			if strings.EqualFold(args[i], "KEEPTTL") {
+				if s.disableKeepTTL {
+					writeRESPError(w, "ERR syntax error")
+					return
+				}
+				keepTTL = true
+			}
+		}
+		prevExp, hadExp := d.expires[key]
 		deleteKeyFromDB(d, key)
 		d.strings[key] = val
-		for i := 3; i+1 < len(args); i += 2 {
+		if keepTTL && hadExp {
+			d.expires[key] = prevExp
+		}
+		for i := 3; i+1 < len(args); i++ {
 			switch strings.ToUpper(args[i]) {
 			case "EX":
 				secs, _ := strconv.ParseInt(args[i+1], 10, 64)
 				d.expires[key] = time.Now().Add(time.Duration(secs) * time.Second)
+				i++
 			case "PX":
 				ms, _ := strconv.ParseInt(args[i+1], 10, 64)
 				d.expires[key] = time.Now().Add(time.Duration(ms) * time.Millisecond)
+				i++
 			}
 		}
 		writeRESPSimple(w, "OK")
@@ -435,6 +457,39 @@ func (s *miniRedisServer) handleCommand(w *bufio.Writer, curDB *int, cmd string,
 			}
 		}
 		writeRESPNull(w)
+	case "HLEN":
+		writeRESPInt(w, int64(len(d.hashes[args[1]])))
+	case "HSCAN":
+		h := d.hashes[args[1]]
+		cursor, _ := strconv.Atoi(args[2])
+		count := 10
+		for i := 3; i+1 < len(args); i += 2 {
+			if strings.EqualFold(args[i], "COUNT") {
+				if c, err := strconv.Atoi(args[i+1]); err == nil && c > 0 {
+					count = c
+				}
+			}
+		}
+		fks := make([]string, 0, len(h))
+		for k := range h {
+			fks = append(fks, k)
+		}
+		sort.Strings(fks)
+		if cursor >= len(fks) {
+			writeRESPScan(w, "0", nil)
+			return
+		}
+		end := cursor + count
+		nextCur := end
+		if end >= len(fks) {
+			end = len(fks)
+			nextCur = 0
+		}
+		flat := make([]string, 0, (end-cursor)*2)
+		for _, k := range fks[cursor:end] {
+			flat = append(flat, k, h[k])
+		}
+		writeRESPScan(w, strconv.Itoa(nextCur), flat)
 	case "HGETALL":
 		h := d.hashes[args[1]]
 		keys := make([]string, 0, len(h))
@@ -496,6 +551,22 @@ func (s *miniRedisServer) handleCommand(w *bufio.Writer, curDB *int, cmd string,
 		}
 		l[idx] = args[3]
 		writeRESPSimple(w, "OK")
+	case "LREM":
+		key := args[1]
+		cnt, _ := strconv.Atoi(args[2])
+		val := args[3]
+		l := d.lists[key]
+		var kept []string
+		var removed int64
+		for _, item := range l {
+			if item == val && (cnt == 0 || removed < int64(cnt)) {
+				removed++
+				continue
+			}
+			kept = append(kept, item)
+		}
+		d.lists[key] = kept
+		writeRESPInt(w, removed)
 	case "SADD":
 		key := args[1]
 		st := d.sets[key]
@@ -579,6 +650,14 @@ func (s *miniRedisServer) handleCommand(w *bufio.Writer, curDB *int, cmd string,
 		writeRESPInt(w, n)
 	case "ZCARD":
 		writeRESPInt(w, int64(len(d.zsets[args[1]])))
+	case "ZSCORE":
+		if zs, ok := d.zsets[args[1]]; ok {
+			if sc, exists := zs[args[2]]; exists {
+				writeRESPBulk(w, strconv.FormatFloat(sc, 'g', -1, 64))
+				return
+			}
+		}
+		writeRESPNull(w)
 	case "ZRANGE":
 		zs := d.zsets[args[1]]
 		start, _ := strconv.Atoi(args[2])
@@ -852,7 +931,6 @@ HSET user:profile "first name" "Bob\nSmith"
 		{"EXISTS", "k"},
 		{"OBJECT", "ENCODING", "k"},
 		{"CLIENT", "ID"},
-		{"CONFIG", "GET", "maxmemory"},
 		{"TIME"},
 	}
 	for _, tc := range readOnlyCases {
@@ -875,6 +953,12 @@ HSET user:profile "first name" "Bob\nSmith"
 		{"EVALSHA", "abc", "0"},
 		{"MIGRATE", "host", "6379", "k", "0", "1000"},
 		{"CONFIG", "SET", "save", ""},
+		{"CONFIG", "GET", "requirepass"},
+		{"CONFIG", "GET", "*"},
+		{"CONFIG", "REWRITE"},
+		{"FUNCTION", "FLUSH"},
+		{"ACL", "DELUSER", "alice"},
+		{"RESTORE", "k", "0", "dump"},
 		{"SHUTDOWN"},
 		{"SCRIPT", "FLUSH"},
 		{"SCRIPT", "LOAD", "return 1"},
@@ -904,13 +988,76 @@ HSET user:profile "first name" "Bob\nSmith"
 		{"UNLINK", "k"},
 		{"RENAME", "a", "b"},
 		{"CONFIG", "SET", "maxmemory", "0"},
+		{"CONFIG", "REWRITE"},
 		{"SCRIPT", "FLUSH"},
+		{"FUNCTION", "FLUSH"},
+		{"RESTORE", "k", "0", "dump"},
+		{"ACL", "DELUSER", "bob"},
 	}
 	for _, tc := range destructiveCases {
 		cls := ClassifyCommand(tc)
 		if !cls.IsDestructive || cls.DestructiveReason == "" {
 			t.Errorf("expected %v to be classified destructive", tc)
 		}
+	}
+
+	// KEYS is read-only but requires production confirmation recommending SCAN.
+	keysCls := ClassifyCommand([]string{"KEYS", "*"})
+	if !keysCls.IsReadOnly || !keysCls.RequiresProdConfirmation || !strings.Contains(keysCls.ProdWarningReason, "SCAN") {
+		t.Fatalf("unexpected KEYS classification: %+v", keysCls)
+	}
+
+	// Session-mutating command detection.
+	for _, tc := range [][]string{
+		{"SELECT", "5"},
+		{"AUTH", "secret"},
+		{"HELLO", "3"},
+		{"MULTI"},
+		{"EXEC"},
+		{"DISCARD"},
+		{"WATCH", "k"},
+		{"UNWATCH"},
+		{"CLIENT", "SETNAME", "foo"},
+		{"READONLY"},
+		{"READWRITE"},
+	} {
+		if !IsSessionMutatingCommand(tc) {
+			t.Errorf("expected %v to be flagged as session-mutating", tc)
+		}
+	}
+	if IsSessionMutatingCommand([]string{"GET", "k"}) {
+		t.Error("GET should not be flagged as session-mutating")
+	}
+}
+
+func TestRedactSensitiveCommands(t *testing.T) {
+	cases := []struct {
+		in          string
+		mustNotHave string
+		mustHave    string
+	}{
+		{"AUTH topsecret", "topsecret", "AUTH [REDACTED]"},
+		{"AUTH alice topsecret", "topsecret", "AUTH alice [REDACTED]"},
+		{"HELLO 3 AUTH alice mypass SETNAME app", "mypass", "HELLO 3 AUTH alice [REDACTED] SETNAME app"},
+		{"CONFIG SET requirepass superpw", "superpw", "CONFIG SET requirepass [REDACTED]"},
+		{"CONFIG SET masterauth mpw maxmemory 100mb", "mpw", "CONFIG SET masterauth [REDACTED] maxmemory 100mb"},
+		{"ACL SETUSER bob on >bobpass #deadbeef +@read", "bobpass", "ACL SETUSER bob on [REDACTED] [REDACTED] +@read"},
+		{"MIGRATE 10.0.0.1 6379 k 0 1000 AUTH migpw", "migpw", "MIGRATE 10.0.0.1 6379 k 0 1000 AUTH [REDACTED]"},
+		{"MIGRATE 10.0.0.1 6379 k 0 1000 AUTH2 u1 migpw2", "migpw2", "MIGRATE 10.0.0.1 6379 k 0 1000 AUTH2 u1 [REDACTED]"},
+	}
+	for _, tc := range cases {
+		got := RedactSensitiveCommand(tc.in)
+		if strings.Contains(got, tc.mustNotHave) {
+			t.Errorf("RedactSensitiveCommand(%q) leaked secret: %q", tc.in, got)
+		}
+		if got != tc.mustHave {
+			t.Errorf("RedactSensitiveCommand(%q) = %q, want %q", tc.in, got, tc.mustHave)
+		}
+	}
+
+	// Non-sensitive commands remain untouched.
+	if got := RedactSensitiveCommand(`SET "user:1" "hello"`); got != `SET "user:1" "hello"` {
+		t.Errorf("non-sensitive command was modified: %q", got)
 	}
 }
 
@@ -1193,6 +1340,16 @@ func TestRedisDriverEndToEndAllSixTypesAndReadOnly(t *testing.T) {
 	if _, err := roSess.Query(ctx, `FLUSHDB`, driver.QueryOptions{}); !errors.Is(err, driver.ErrReadOnly) {
 		t.Fatalf("expected ErrReadOnly for FLUSHDB, got %v", err)
 	}
+	// P1-5: CONFIG GET must be blocked in read-only mode (both Query and Layer-3 hook).
+	if _, err := roSess.Query(ctx, `CONFIG GET requirepass`, driver.QueryOptions{}); !errors.Is(err, driver.ErrReadOnly) {
+		t.Fatalf("expected ErrReadOnly for CONFIG GET requirepass, got %v", err)
+	}
+	if _, err := roSess.Query(ctx, `CONFIG GET *`, driver.QueryOptions{}); !errors.Is(err, driver.ErrReadOnly) {
+		t.Fatalf("expected ErrReadOnly for CONFIG GET *, got %v", err)
+	}
+	if err := roSess.client.Do(ctx, "CONFIG", "GET", "requirepass").Err(); !errors.Is(err, driver.ErrReadOnly) {
+		t.Fatalf("expected Layer-3 readOnlyHook to block CONFIG GET requirepass, got %v", err)
+	}
 	if err := roSess.SetStringKeepTTL(ctx, 0, "app:config:json", "nope"); !errors.Is(err, driver.ErrReadOnly) {
 		t.Fatalf("expected ErrReadOnly for SetStringKeepTTL, got %v", err)
 	}
@@ -1246,5 +1403,129 @@ func TestRedisSessionCloseZeroGoroutineLeaks(t *testing.T) {
 	after := runtime.NumGoroutine()
 	if after > before+2 {
 		t.Fatalf("possible goroutine leak after Close(): before=%d after=%d", before, after)
+	}
+}
+
+func TestRedisSelectPoolIsolationAndP2Fixes(t *testing.T) {
+	srv := startMiniRedisServer(t)
+	srv.mu.Lock()
+	srv.db(0).strings["shared:key"] = "from-db0"
+	srv.db(5).strings["shared:key"] = "from-db5"
+	srv.db(5).strings["only:db5"] = "must-stay-untouched"
+	srv.db(0).lists["mylist"] = []string{"a", "b", "c", "d"}
+	srv.db(0).zsets["myzset"] = map[string]float64{"m1": 10.5, "m2": 20}
+	srv.db(0).hashes["bighash"] = map[string]string{"f1": "v1", "f2": "v2", "f3": "v3", "f4": "v4", "f5": "v5"}
+	srv.db(0).strings["ttlkey"] = "v0"
+	srv.db(0).expires["ttlkey"] = time.Now().Add(90 * time.Second)
+	srv.mu.Unlock()
+
+	host, port := srv.hostPort()
+	drv := NewDriver()
+	ctx := context.Background()
+
+	sessIface, err := drv.Open(ctx, driver.ConnectOptions{
+		Config: model.DataSourceConfig{
+			ID: "r-iso", Name: "Iso", Engine: model.EngineRedis,
+			Host: host, Port: port, Database: "0",
+		},
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	sess := sessIface.(*Session)
+	defer sess.Close()
+
+	// P1-2: Execute SELECT 5 in console on db0 session; shared db0 pool must remain strictly on db0.
+	if _, err := sess.Query(ctx, "SELECT 5", driver.QueryOptions{Schema: "db0"}); err != nil {
+		t.Fatalf("SELECT 5 failed: %v", err)
+	}
+
+	page, err := sess.ScanKeys(ctx, 0, "*", 0, 50)
+	if err != nil {
+		t.Fatalf("ScanKeys db0 after SELECT 5: %v", err)
+	}
+	for _, km := range page.Keys {
+		if km.Key == "only:db5" {
+			t.Fatalf("db0 SCAN polluted by SELECT 5: saw db5 key %q", km.Key)
+		}
+	}
+	insp, err := sess.InspectKey(ctx, 0, "shared:key", 10, 0, 65536)
+	if err != nil || insp.Result.Rows[0][1].Display != "from-db0" {
+		t.Fatalf("expected InspectKey db0 to return from-db0, got err=%v rows=%+v", err, insp)
+	}
+	if _, err := sess.DeleteKey(ctx, 0, "shared:key"); err != nil {
+		t.Fatalf("DeleteKey db0: %v", err)
+	}
+	// Verify db5's shared:key was NOT deleted!
+	insp5, err := sess.InspectKey(ctx, 5, "shared:key", 10, 0, 65536)
+	if err != nil || insp5.Result.Rows[0][1].Display != "from-db5" {
+		t.Fatalf("db5 key was unexpectedly touched by db0 DeleteKey: err=%v insp=%+v", err, insp5)
+	}
+
+	// P1-1: Verify qr.Statement redacts sensitive command.
+	resCfg, err := sess.Query(ctx, "CONFIG SET requirepass should_not_leak", driver.QueryOptions{})
+	if err != nil {
+		t.Fatalf("CONFIG SET query: %v", err)
+	}
+	if strings.Contains(resCfg.Statement, "should_not_leak") || !strings.Contains(resCfg.Statement, RedactedPlaceholder) {
+		t.Fatalf("qr.Statement leaked secret: %q", resCfg.Statement)
+	}
+
+	// P2-1: List DeletedRows + ZSet member rename.
+	if _, err := sess.ApplyKeyDelta(ctx, 0, "mylist", "list", model.GridEditDelta{
+		DeletedRows: []model.RowDelete{
+			{RowIndex: 1, KeyValues: map[string]model.CellValue{"index": {Display: "1"}}},
+			{RowIndex: 3, KeyValues: map[string]model.CellValue{"index": {Display: "3"}}},
+		},
+	}); err != nil {
+		t.Fatalf("list delete rows: %v", err)
+	}
+	listInsp, _ := sess.InspectKey(ctx, 0, "mylist", 10, 0, 65536)
+	if len(listInsp.Result.Rows) != 2 || listInsp.Result.Rows[0][1].Display != "a" || listInsp.Result.Rows[1][1].Display != "c" {
+		t.Fatalf("unexpected list after deleting indices 1 and 3: %+v", listInsp.Result.Rows)
+	}
+
+	if _, err := sess.ApplyKeyDelta(ctx, 0, "myzset", "zset", model.GridEditDelta{
+		ModifiedCells: []model.CellEdit{
+			{RowIndex: 0, Column: "member", Value: "m1_renamed", KeyValues: map[string]model.CellValue{"member": {Display: "m1"}}},
+		},
+	}); err != nil {
+		t.Fatalf("zset member rename: %v", err)
+	}
+	zInsp, _ := sess.InspectKey(ctx, 0, "myzset", 10, 0, 65536)
+	if len(zInsp.Result.Rows) != 2 || zInsp.Result.Rows[0][0].Display != "m1_renamed" || zInsp.Result.Rows[0][1].Display != "10.5" {
+		t.Fatalf("unexpected zset after member rename: %+v", zInsp.Result.Rows)
+	}
+
+	// P2-2: Large hash bounded HSCAN path.
+	origThresh := largeHashScanThreshold
+	largeHashScanThreshold = 2
+	defer func() { largeHashScanThreshold = origThresh }()
+	hInsp, err := sess.InspectKey(ctx, 0, "bighash", 3, 0, 65536)
+	if err != nil || hInsp.Result.TotalRows != 5 || len(hInsp.Result.Rows) != 3 || !hInsp.Result.HasMore {
+		t.Fatalf("large hash HSCAN failed: err=%v res=%+v", err, hInsp)
+	}
+
+	// P2-2: SetStringKeepTTL uses atomic KEEPTTL, and fails cleanly if fallback PTTL errors.
+	if err := sess.SetStringKeepTTL(ctx, 0, "ttlkey", "v1"); err != nil {
+		t.Fatalf("SetStringKeepTTL atomic: %v", err)
+	}
+	ttlInsp, _ := sess.InspectKey(ctx, 0, "ttlkey", 10, 0, 65536)
+	if ttlInsp.Result.Rows[0][1].Display != "v1" || ttlInsp.Meta.TTLSeconds <= 0 {
+		t.Fatalf("expected atomic KEEPTTL to preserve TTL, got val=%q ttl=%d", ttlInsp.Result.Rows[0][1].Display, ttlInsp.Meta.TTLSeconds)
+	}
+	srv.mu.Lock()
+	srv.disableKeepTTL = true
+	srv.failPTTL = true
+	srv.mu.Unlock()
+	if err := sess.SetStringKeepTTL(ctx, 0, "ttlkey", "v2_should_fail"); err == nil {
+		t.Fatal("expected SetStringKeepTTL to fail when KEEPTTL unsupported and PTTL fails")
+	}
+	srv.mu.Lock()
+	srv.failPTTL = false
+	srv.mu.Unlock()
+	ttlAfterErr, _ := sess.InspectKey(ctx, 0, "ttlkey", 10, 0, 65536)
+	if ttlAfterErr.Result.Rows[0][1].Display != "v1" || ttlAfterErr.Meta.TTLSeconds <= 0 {
+		t.Fatalf("expected value and TTL untouched after PTTL error, got val=%q ttl=%d", ttlAfterErr.Result.Rows[0][1].Display, ttlAfterErr.Meta.TTLSeconds)
 	}
 }

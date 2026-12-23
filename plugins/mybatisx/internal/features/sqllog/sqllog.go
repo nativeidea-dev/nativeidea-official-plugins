@@ -515,7 +515,7 @@ func (m *Manager) BuildToolWindowRoot(locale string) pluginapi.ViewNode {
 			}
 			if hasDBConsole {
 				item.ContextMenu = []pluginapi.ViewMenuItem{
-					{ID: ViewActionCopyEntry, Label: msg.SQLLogBtnCopyLatest()},
+					{ID: ViewActionCopyEntry, Label: msg.SQLLogMenuCopySQL()},
 					{ID: ViewActionOpenEntryInConsole, Label: msg.SQLLogBtnOpenInConsole()},
 				}
 			}

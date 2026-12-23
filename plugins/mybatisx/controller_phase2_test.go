@@ -448,4 +448,43 @@ func TestSQLLogOpenInDatabaseConsoleHandoff(t *testing.T) {
 	if len(host.executedActions) != 2 {
 		t.Fatalf("expected 2 handoff executions, got %d", len(host.executedActions))
 	}
+
+	// Verify per-entry context menu uses dedicated "Copy SQL" label (not "Copy Latest").
+	sqlList := root.Children[3]
+	if len(sqlList.Items) == 0 || len(sqlList.Items[0].ContextMenu) < 2 || sqlList.Items[0].ContextMenu[0].Label != "Copy SQL" {
+		t.Fatalf("expected dedicated 'Copy SQL' context menu label, got %+v", sqlList.Items)
+	}
+
+	// P2-5: Verify late Database plugin activation is picked up on WorkspaceEventProjectOpened.
+	host2 := newMockHost("/workspace/demo", true, files)
+	ctrl2 := newMybatisXController(pluginapi.NewClient(host2))
+	if err := ctrl2.activate(); err != nil {
+		t.Fatalf("activate host2: %v", err)
+	}
+	defer ctrl2.deactivate()
+	// Initially no database action -> button absent.
+	for _, ch := range host2.toolWindowRoots[sqllog.ToolWindowID].Children[1].Children {
+		if ch.ID == "btn_open_in_console" {
+			t.Fatal("did not expect btn_open_in_console before database plugin registers action")
+		}
+	}
+	// Database plugin registers action later, then ProjectOpened fires.
+	host2.externalActions[actionDatabaseOpenConsoleWithSQL] = true
+	openEv, _ := json.Marshal(pluginapi.WorkspaceEvent{
+		Event:       pluginapi.WorkspaceEventProjectOpened,
+		ProjectRoot: "/workspace/demo",
+		Trusted:     true,
+	})
+	if _, err := host2.wsEventCB(openEv); err != nil {
+		t.Fatalf("ProjectOpened wsEventCB: %v", err)
+	}
+	foundAfterOpen := false
+	for _, ch := range host2.toolWindowRoots[sqllog.ToolWindowID].Children[1].Children {
+		if ch.ID == "btn_open_in_console" {
+			foundAfterOpen = true
+		}
+	}
+	if !foundAfterOpen {
+		t.Fatal("expected btn_open_in_console to appear after ProjectOpened re-probes HasAction")
+	}
 }

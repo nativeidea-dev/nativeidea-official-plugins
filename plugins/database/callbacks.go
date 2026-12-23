@@ -18,11 +18,13 @@ type callbackEntry struct {
 
 // callbackRegistry manages host-dispatched plugin callbacks with bounded O(active) memory.
 // Replacement-style registrations (modal dialogs, editor toolbars, gutter markers, tool windows,
-// and custom editor tabs) automatically evict their superseded callback IDs.
+// and custom editor tabs) serialize same-key replacements and evict superseded callback IDs
+// only after the host call succeeds.
 type callbackRegistry struct {
 	mu           sync.Mutex
 	entries      map[uintptr]callbackEntry
 	byReplaceKey map[string]uintptr
+	keyLocks     map[string]*sync.Mutex
 	nextID       uintptr
 }
 
@@ -30,12 +32,93 @@ func newCallbackRegistry() *callbackRegistry {
 	return &callbackRegistry{
 		entries:      make(map[uintptr]callbackEntry),
 		byReplaceKey: make(map[string]uintptr),
+		keyLocks:     make(map[string]*sync.Mutex),
 		nextID:       1,
 	}
 }
 
+// replaceKeyForCall returns the canonical replacement key (if any) for a host call.
+func replaceKeyForCall(service, method string, payload []byte) string {
+	if len(payload) == 0 {
+		return ""
+	}
+	switch service {
+	case pluginapi.ServiceUI:
+		switch method {
+		case pluginapi.MethodUIShowModalDialog:
+			var req pluginapi.ShowModalDialogRequest
+			if err := json.Unmarshal(payload, &req); err == nil && req.ID != "" {
+				return "modal:" + req.ID
+			}
+		case pluginapi.MethodUICloseModalDialog:
+			var req pluginapi.CloseModalDialogRequest
+			if err := json.Unmarshal(payload, &req); err == nil && req.ID != "" {
+				return "modal:" + req.ID
+			}
+		}
+	case pluginapi.ServiceEditor:
+		switch method {
+		case pluginapi.MethodEditorSetToolbar:
+			var req pluginapi.SetEditorToolbarRequest
+			if err := json.Unmarshal(payload, &req); err == nil {
+				if req.ID != "" {
+					return "editor_toolbar:" + req.ID
+				}
+				if req.LanguageID != "" || req.DocumentID != "" {
+					return "editor_toolbar:" + req.LanguageID + ":" + req.DocumentID
+				}
+			}
+		case pluginapi.MethodEditorSetGutterMarkers:
+			var req pluginapi.SetGutterMarkersRequest
+			if err := json.Unmarshal(payload, &req); err == nil {
+				return "gutter:" + req.Namespace + ":" + req.Path
+			}
+		}
+	case pluginapi.ServiceViews:
+		switch method {
+		case pluginapi.MethodViewRegisterToolWindow:
+			var req pluginapi.RegisterToolWindowRequest
+			if err := json.Unmarshal(payload, &req); err == nil && req.ID != "" {
+				return "tool_window:" + req.ID
+			}
+		case pluginapi.MethodViewOpenEditorTab:
+			var req pluginapi.OpenEditorTabRequest
+			if err := json.Unmarshal(payload, &req); err == nil && req.ID != "" {
+				return "editor_tab:" + req.ID
+			}
+		case pluginapi.MethodViewCloseEditorTab:
+			var req pluginapi.CloseEditorTabRequest
+			if err := json.Unmarshal(payload, &req); err == nil && req.ID != "" {
+				return "editor_tab:" + req.ID
+			}
+		}
+	}
+	return ""
+}
+
+// lockReplaceKey acquires a per-key mutex for replacement-style host calls so concurrent
+// updates to the same toolbar/gutter/modal/tab execute in deterministic registration order.
+func (r *callbackRegistry) lockReplaceKey(service, method string, payload []byte) func() {
+	key := replaceKeyForCall(service, method, payload)
+	if key == "" {
+		return func() {}
+	}
+	r.mu.Lock()
+	kl, ok := r.keyLocks[key]
+	if !ok {
+		kl = &sync.Mutex{}
+		r.keyLocks[key] = kl
+	}
+	r.mu.Unlock()
+	kl.Lock()
+	return kl.Unlock
+}
+
 func buildCallbackEntry(service, method string, payload []byte, cb pluginapi.CallbackHandler) callbackEntry {
-	entry := callbackEntry{handler: cb}
+	entry := callbackEntry{
+		handler:    cb,
+		replaceKey: replaceKeyForCall(service, method, payload),
+	}
 	switch service {
 	case pluginapi.ServiceUI:
 		switch method {
@@ -44,98 +127,41 @@ func buildCallbackEntry(service, method string, payload []byte, cb pluginapi.Cal
 		case pluginapi.MethodUIShowModalDialog:
 			entry.isModal = true
 			var req pluginapi.ShowModalDialogRequest
-			if err := json.Unmarshal(payload, &req); err == nil {
-				if req.ID != "" {
-					entry.replaceKey = "modal:" + req.ID
-				}
-				if len(req.Buttons) > 0 {
-					entry.keepOpenButtons = make(map[string]bool, len(req.Buttons))
-					for _, b := range req.Buttons {
-						if b.KeepOpen {
-							entry.keepOpenButtons[b.ID] = true
-						}
+			if err := json.Unmarshal(payload, &req); err == nil && len(req.Buttons) > 0 {
+				entry.keepOpenButtons = make(map[string]bool, len(req.Buttons))
+				for _, b := range req.Buttons {
+					if b.KeepOpen {
+						entry.keepOpenButtons[b.ID] = true
 					}
 				}
 			}
 		}
-
-	case pluginapi.ServiceEditor:
-		switch method {
-		case pluginapi.MethodEditorSetToolbar:
-			var req pluginapi.SetEditorToolbarRequest
-			if err := json.Unmarshal(payload, &req); err == nil {
-				if req.ID != "" {
-					entry.replaceKey = "editor_toolbar:" + req.ID
-				} else if req.LanguageID != "" || req.DocumentID != "" {
-					entry.replaceKey = "editor_toolbar:" + req.LanguageID + ":" + req.DocumentID
-				}
-			}
-		case pluginapi.MethodEditorSetGutterMarkers:
-			var req pluginapi.SetGutterMarkersRequest
-			if err := json.Unmarshal(payload, &req); err == nil {
-				entry.replaceKey = "gutter:" + req.Namespace + ":" + req.Path
-			}
-		}
-
 	case pluginapi.ServiceViews:
-		switch method {
-		case pluginapi.MethodViewRegisterToolWindow:
-			var req pluginapi.RegisterToolWindowRequest
-			if err := json.Unmarshal(payload, &req); err == nil && req.ID != "" {
-				entry.replaceKey = "tool_window:" + req.ID
-			}
-		case pluginapi.MethodViewOpenEditorTab:
+		if method == pluginapi.MethodViewOpenEditorTab {
 			entry.isEditorTab = true
-			var req pluginapi.OpenEditorTabRequest
-			if err := json.Unmarshal(payload, &req); err == nil && req.ID != "" {
-				entry.replaceKey = "editor_tab:" + req.ID
-			}
 		}
 	}
 	return entry
 }
 
-// evictForHostCall removes stored callbacks when the plugin explicitly closes or clears a surface.
+// evictForHostCall removes stored callbacks AFTER a close/clear host call has succeeded.
 func (r *callbackRegistry) evictForHostCall(service, method string, payload []byte, hasCB bool) {
 	if len(payload) == 0 {
 		return
 	}
-	var key string
+	var shouldEvict bool
 	switch service {
 	case pluginapi.ServiceUI:
-		if method == pluginapi.MethodUICloseModalDialog {
-			var req pluginapi.CloseModalDialogRequest
-			if err := json.Unmarshal(payload, &req); err == nil && req.ID != "" {
-				key = "modal:" + req.ID
-			}
-		}
+		shouldEvict = method == pluginapi.MethodUICloseModalDialog
 	case pluginapi.ServiceViews:
-		if method == pluginapi.MethodViewCloseEditorTab {
-			var req pluginapi.CloseEditorTabRequest
-			if err := json.Unmarshal(payload, &req); err == nil && req.ID != "" {
-				key = "editor_tab:" + req.ID
-			}
-		}
+		shouldEvict = method == pluginapi.MethodViewCloseEditorTab
 	case pluginapi.ServiceEditor:
-		if !hasCB {
-			switch method {
-			case pluginapi.MethodEditorSetToolbar:
-				var req pluginapi.SetEditorToolbarRequest
-				if err := json.Unmarshal(payload, &req); err == nil {
-					if req.ID != "" {
-						key = "editor_toolbar:" + req.ID
-					} else if req.LanguageID != "" || req.DocumentID != "" {
-						key = "editor_toolbar:" + req.LanguageID + ":" + req.DocumentID
-					}
-				}
-			case pluginapi.MethodEditorSetGutterMarkers:
-				var req pluginapi.SetGutterMarkersRequest
-				if err := json.Unmarshal(payload, &req); err == nil {
-					key = "gutter:" + req.Namespace + ":" + req.Path
-				}
-			}
-		}
+		shouldEvict = !hasCB && (method == pluginapi.MethodEditorSetToolbar || method == pluginapi.MethodEditorSetGutterMarkers)
 	}
+	if !shouldEvict {
+		return
+	}
+	key := replaceKeyForCall(service, method, payload)
 	if key == "" {
 		return
 	}
@@ -148,7 +174,7 @@ func (r *callbackRegistry) evictForHostCall(service, method string, payload []by
 }
 
 // register inserts a new callback and returns its ID along with any superseded callback ID
-// (which should be evicted once the host call succeeds via commitReplace).
+// (which must be committed via commitReplace once the host call succeeds, or rolled back on error).
 func (r *callbackRegistry) register(service, method string, payload []byte, cb pluginapi.CallbackHandler) (id uintptr, prevID uintptr, replaceKey string) {
 	if cb == nil {
 		return 0, 0, ""

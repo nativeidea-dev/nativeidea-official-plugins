@@ -31,6 +31,9 @@ const (
 	DefaultNamespaceDelimiter = ":"
 )
 
+// largeHashScanThreshold controls when InspectKey switches from HGETALL to bounded HSCAN.
+var largeHashScanThreshold int64 = 1000
+
 // Driver implements driver.Driver for Redis using pure-Go github.com/redis/go-redis/v9.
 type Driver struct{}
 
@@ -194,9 +197,11 @@ func (d *Driver) Open(ctx context.Context, opts driver.ConnectOptions) (driver.S
 		return nil, fmt.Errorf("connect redis: %w", err)
 	}
 	return &Session{
-		cfg:    opts.Config,
-		client: client,
-		db:     ropts.DB,
+		cfg:       opts.Config,
+		baseOpts:  ropts,
+		client:    client,
+		db:        ropts.DB,
+		dbClients: map[int]*goredis.Client{ropts.DB: client},
 	}, nil
 }
 
@@ -355,12 +360,14 @@ func GroupKeysByNamespace(keys []KeyMeta, delimiter string) []KeyTreeNode {
 
 // Session implements driver.Session and Redis-specific key inspection/mutation operations.
 type Session struct {
-	cfg    model.DataSourceConfig
-	client *goredis.Client
-	db     int
+	cfg      model.DataSourceConfig
+	baseOpts *goredis.Options
+	client   *goredis.Client
+	db       int
 
-	mu     sync.Mutex
-	closed bool
+	mu        sync.Mutex
+	dbClients map[int]*goredis.Client
+	closed    bool
 }
 
 // Engine returns model.EngineRedis.
@@ -393,7 +400,7 @@ func (s *Session) Cancel(ctx context.Context) error {
 	return nil
 }
 
-// Close closes the underlying go-redis client cleanly.
+// Close closes the underlying go-redis client and all per-DB pooled clients cleanly.
 func (s *Session) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -401,27 +408,104 @@ func (s *Session) Close() error {
 		return nil
 	}
 	s.closed = true
-	s.mu.Unlock()
-	return s.client.Close()
-}
-
-// withDBConn checks out a pooled Redis connection, selects targetDB when needed, runs fn, and restores/closes conn.
-func (s *Session) withDBConn(ctx context.Context, targetDB int, fn func(conn *goredis.Conn) error) error {
-	conn := s.client.Conn()
-	defer func() {
-		if targetDB != s.db {
-			// Best-effort restore to default DB before returning conn to pool.
-			restoreCtx, cancel := context.WithTimeout(context.Background(), time.Second)
-			_ = conn.Select(restoreCtx, s.db).Err()
-			cancel()
-		}
-		_ = conn.Close()
-	}()
-	if targetDB != s.db {
-		if err := conn.Select(ctx, targetDB).Err(); err != nil {
-			return fmt.Errorf("select db%d: %w", targetDB, err)
+	clients := make([]*goredis.Client, 0, len(s.dbClients)+1)
+	seen := make(map[*goredis.Client]struct{}, len(s.dbClients)+1)
+	if s.client != nil {
+		clients = append(clients, s.client)
+		seen[s.client] = struct{}{}
+	}
+	for _, cl := range s.dbClients {
+		if cl != nil {
+			if _, ok := seen[cl]; !ok {
+				clients = append(clients, cl)
+				seen[cl] = struct{}{}
+			}
 		}
 	}
+	clear(s.dbClients)
+	s.mu.Unlock()
+
+	var firstErr error
+	for _, cl := range clients {
+		if err := cl.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (s *Session) cloneClientOptions(targetDB int, poolSize int) *goredis.Options {
+	cp := *s.baseOpts
+	cp.DB = targetDB
+	if poolSize > 0 {
+		cp.PoolSize = poolSize
+	}
+	if s.baseOpts.TLSConfig != nil {
+		cp.TLSConfig = s.baseOpts.TLSConfig.Clone()
+	}
+	if s.baseOpts.MaintNotificationsConfig != nil {
+		mc := *s.baseOpts.MaintNotificationsConfig
+		cp.MaintNotificationsConfig = &mc
+	}
+	return &cp
+}
+
+// clientForDB returns a dedicated go-redis client bound exclusively to targetDB,
+// eliminating cross-DB SELECT state mutation on shared pooled connections.
+func (s *Session) clientForDB(targetDB int) (*goredis.Client, error) {
+	if targetDB < 0 || targetDB > 15 {
+		return nil, fmt.Errorf("invalid redis db index %d", targetDB)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, errors.New("redis session is closed")
+	}
+	if cl, ok := s.dbClients[targetDB]; ok && cl != nil {
+		return cl, nil
+	}
+	cl := goredis.NewClient(s.cloneClientOptions(targetDB, 4))
+	if s.cfg.ReadOnly {
+		cl.AddHook(readOnlyHook{})
+	}
+	s.dbClients[targetDB] = cl
+	return cl, nil
+}
+
+// withDBConn checks out a pooled Redis connection bound natively to targetDB and runs fn.
+// Because each logical DB uses its own pool, no SELECT/restore occurs on shared connections.
+func (s *Session) withDBConn(ctx context.Context, targetDB int, fn func(conn *goredis.Conn) error) error {
+	cl, err := s.clientForDB(targetDB)
+	if err != nil {
+		return err
+	}
+	conn := cl.Conn()
+	defer conn.Close()
+	return fn(conn)
+}
+
+// withIsolatedConn runs fn on a dedicated single-connection client bound to targetDB and
+// destroys it immediately afterward so session-mutating commands (SELECT, AUTH, HELLO,
+// MULTI/EXEC/WATCH, CLIENT SETNAME, READONLY/READWRITE, etc.) never pollute shared pools.
+func (s *Session) withIsolatedConn(ctx context.Context, targetDB int, fn func(conn *goredis.Conn) error) error {
+	if targetDB < 0 || targetDB > 15 {
+		return fmt.Errorf("invalid redis db index %d", targetDB)
+	}
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return errors.New("redis session is closed")
+	}
+
+	isoClient := goredis.NewClient(s.cloneClientOptions(targetDB, 1))
+	if s.cfg.ReadOnly {
+		isoClient.AddHook(readOnlyHook{})
+	}
+	defer isoClient.Close()
+
+	conn := isoClient.Conn()
+	defer conn.Close()
 	return fn(conn)
 }
 
@@ -541,11 +625,12 @@ func (s *Session) ScanKeys(ctx context.Context, db int, pattern string, cursor u
 		matchPattern = "*"
 	}
 
-	var keys []string
+	var metas []KeyMeta
 	seen := make(map[string]struct{}, limit)
 	nextCursor := cursor
 
 	err := s.withDBConn(ctx, db, func(conn *goredis.Conn) error {
+		var keys []string
 		batchCount := int64(limit)
 		if batchCount > 250 {
 			batchCount = 250
@@ -572,7 +657,7 @@ func (s *Session) ScanKeys(ctx context.Context, db int, pattern string, cursor u
 		}
 
 		// Pipeline TYPE lookups for all keys in this page.
-		metas := make([]KeyMeta, len(keys))
+		metas = make([]KeyMeta, len(keys))
 		if len(keys) > 0 {
 			pipe := conn.Pipeline()
 			typeCmds := make([]*goredis.StatusCmd, len(keys))
@@ -599,28 +684,10 @@ func (s *Session) ScanKeys(ctx context.Context, db int, pattern string, cursor u
 		sort.Slice(metas, func(i, j int) bool {
 			return metas[i].Key < metas[j].Key
 		})
-
-		keys = nil
-		for _, m := range metas {
-			keys = append(keys, m.Key+"\x00"+m.Type)
-		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
-	}
-
-	metas := make([]KeyMeta, 0, len(keys))
-	for _, encoded := range keys {
-		k, kt, _ := strings.Cut(encoded, "\x00")
-		metas = append(metas, KeyMeta{
-			Key:         k,
-			Type:        kt,
-			TTLSeconds:  -1,
-			PTTLMs:      -1,
-			MemoryBytes: -1,
-			Length:      -1,
-		})
 	}
 
 	return &KeyScanPage{
@@ -784,24 +851,52 @@ func (s *Session) InspectKey(ctx context.Context, db int, key string, limit int,
 			}
 
 		case "hash":
-			allFields, err := conn.HGetAll(ctx, key).Result()
-			if err != nil {
-				return err
+			total, hlenErr := conn.HLen(ctx, key).Result()
+			if hlenErr != nil {
+				total = -1
 			}
+			var allFields map[string]string
+			var scanCursor uint64
+			if total >= 0 && total > largeHashScanThreshold {
+				// Use bounded HSCAN for large hashes so huge keyspaces never OOM or freeze.
+				target := int(offset) + limit + 1
+				allFields = make(map[string]string, limit)
+				for round := 0; round < MaxScanRounds && len(allFields) < target; round++ {
+					batch, nextCur, serr := conn.HScan(ctx, key, scanCursor, "*", int64(limit)).Result()
+					if serr != nil {
+						return serr
+					}
+					for i := 0; i+1 < len(batch); i += 2 {
+						allFields[batch[i]] = batch[i+1]
+					}
+					scanCursor = nextCur
+					if scanCursor == 0 {
+						break
+					}
+				}
+			} else {
+				var err error
+				allFields, err = conn.HGetAll(ctx, key).Result()
+				if err != nil {
+					return err
+				}
+				total = int64(len(allFields))
+			}
+
 			names := make([]string, 0, len(allFields))
 			for k := range allFields {
 				names = append(names, k)
 			}
 			sort.Strings(names)
-			meta.Length = int64(len(names))
+			meta.Length = total
 
-			total := int64(len(names))
+			avail := int64(len(names))
 			end := offset + int64(limit)
-			if end > total {
-				end = total
+			if end > avail {
+				end = avail
 			}
 			var rows [][]model.CellValue
-			if offset < total {
+			if offset < avail {
 				for _, field := range names[offset:end] {
 					rows = append(rows, []model.CellValue{
 						driver.FormatCellValue(field, maxCellBytes),
@@ -818,7 +913,7 @@ func (s *Session) InspectKey(ctx context.Context, db int, key string, limit int,
 				Rows:       rows,
 				TotalRows:  total,
 				PageOffset: offset,
-				HasMore:    end < total,
+				HasMore:    end < total || scanCursor != 0,
 				EditableTable: &model.EditableTableMeta{
 					Schema:     dbName,
 					Table:      key,
@@ -1070,21 +1165,26 @@ func (s *Session) Query(ctx context.Context, commandLine string, opts driver.Que
 	start := time.Now()
 	var reply any
 	var execErr error
-	err = s.withDBConn(ctx, targetDB, func(conn *goredis.Conn) error {
+	execFn := func(conn *goredis.Conn) error {
 		reply, execErr = conn.Do(ctx, anyArgs...).Result()
 		if errors.Is(execErr, goredis.Nil) {
 			reply = nil
 			execErr = nil
 		}
 		return execErr
-	})
+	}
+	if IsSessionMutatingCommand(args) {
+		err = s.withIsolatedConn(ctx, targetDB, execFn)
+	} else {
+		err = s.withDBConn(ctx, targetDB, execFn)
+	}
 	if err != nil {
 		return nil, err
 	}
 
 	qr := formatRedisReply(strings.ToUpper(args[0]), args, reply, maxCellBytes)
 	qr.ElapsedMs = time.Since(start).Milliseconds()
-	qr.Statement = commandLine
+	qr.Statement = RedactSensitiveCommand(commandLine)
 	return qr, nil
 }
 
@@ -1104,13 +1204,27 @@ func (s *Session) ExecDMLBatch(ctx context.Context, stmts []driver.Parameterized
 }
 
 // SetStringKeepTTL updates a string key's value while preserving any existing positive TTL.
+// Prefers atomic Redis 6+ SET ... KEEPTTL; falls back to PTTL+PX only on syntax/unsupported
+// errors and fails closed if PTTL itself fails so TTL is never silently cleared.
 func (s *Session) SetStringKeepTTL(ctx context.Context, db int, key, value string) error {
 	if s.cfg.ReadOnly {
 		return driver.ErrReadOnly
 	}
 	return s.withDBConn(ctx, db, func(conn *goredis.Conn) error {
-		pttl, err := conn.PTTL(ctx, key).Result()
-		if err == nil && pttl > 0 {
+		err := conn.Set(ctx, key, value, goredis.KeepTTL).Err()
+		if err == nil {
+			return nil
+		}
+		// Fall back to PTTL+PX only when the server does not support KEEPTTL (e.g. Redis < 6.0).
+		lowerErr := strings.ToLower(err.Error())
+		if !strings.Contains(lowerErr, "syntax") && !strings.Contains(lowerErr, "keepttl") {
+			return err
+		}
+		pttl, perr := conn.PTTL(ctx, key).Result()
+		if perr != nil {
+			return fmt.Errorf("read key PTTL before SET fallback: %w", perr)
+		}
+		if pttl > 0 {
 			return conn.Set(ctx, key, value, pttl).Err()
 		}
 		return conn.Set(ctx, key, value, 0).Err()
@@ -1332,6 +1446,7 @@ func (s *Session) ApplyKeyDelta(ctx context.Context, db int, key, keyType string
 		}
 
 	case "list":
+		// Apply in-place updates before deletions so indices stay valid.
 		for _, ce := range delta.ModifiedCells {
 			if ce.Column == "value" {
 				idx, err := strconv.ParseInt(strings.TrimSpace(ce.KeyValues["index"].Display), 10, 64)
@@ -1342,6 +1457,34 @@ func (s *Session) ApplyKeyDelta(ctx context.Context, db int, key, keyType string
 					return changes, err
 				}
 				changes++
+			}
+		}
+		if len(delta.DeletedRows) > 0 {
+			indices := make([]int64, 0, len(delta.DeletedRows))
+			for _, dr := range delta.DeletedRows {
+				idx, err := strconv.ParseInt(strings.TrimSpace(dr.KeyValues["index"].Display), 10, 64)
+				if err != nil {
+					return changes, fmt.Errorf("invalid list delete index: %w", err)
+				}
+				indices = append(indices, idx)
+			}
+			// Sort descending so removing an element does not shift lower indices.
+			sort.Slice(indices, func(i, j int) bool { return indices[i] > indices[j] })
+			sentinel := fmt.Sprintf("__nativeidea_del_%d__", time.Now().UnixNano())
+			err := s.withDBConn(ctx, db, func(conn *goredis.Conn) error {
+				for _, idx := range indices {
+					if serr := conn.LSet(ctx, key, idx, sentinel).Err(); serr != nil {
+						return serr
+					}
+					if rerr := conn.LRem(ctx, key, 1, sentinel).Err(); rerr != nil {
+						return rerr
+					}
+					changes++
+				}
+				return nil
+			})
+			if err != nil {
+				return changes, err
 			}
 		}
 		for _, ins := range delta.InsertedRows {
@@ -1396,18 +1539,73 @@ func (s *Session) ApplyKeyDelta(ctx context.Context, db int, key, keyType string
 				changes++
 			}
 		}
+		// Group cell edits by row so simultaneous member rename + score edit applies atomically.
+		type zsetRowEdit struct {
+			oldMember string
+			newMember string
+			hasMember bool
+			newScore  string
+			hasScore  bool
+		}
+		rowOrder := make([]int, 0)
+		byRow := make(map[int]*zsetRowEdit)
 		for _, ce := range delta.ModifiedCells {
-			member := ce.KeyValues["member"].Display
-			if ce.Column == "score" && member != "" {
-				sc, err := strconv.ParseFloat(strings.TrimSpace(ce.Value), 64)
+			re, ok := byRow[ce.RowIndex]
+			if !ok {
+				re = &zsetRowEdit{oldMember: ce.KeyValues["member"].Display}
+				byRow[ce.RowIndex] = re
+				rowOrder = append(rowOrder, ce.RowIndex)
+			}
+			if ce.Column == "member" {
+				re.newMember = ce.Value
+				re.hasMember = true
+			} else if ce.Column == "score" {
+				re.newScore = ce.Value
+				re.hasScore = true
+			}
+		}
+		for _, rowIdx := range rowOrder {
+			re := byRow[rowIdx]
+			if re.oldMember == "" {
+				continue
+			}
+			targetMember := re.oldMember
+			if re.hasMember && re.newMember != "" {
+				targetMember = re.newMember
+			}
+			var sc float64
+			if re.hasScore {
+				parsed, err := strconv.ParseFloat(strings.TrimSpace(re.newScore), 64)
 				if err != nil {
-					return changes, fmt.Errorf("invalid zset score %q: %w", ce.Value, err)
+					return changes, fmt.Errorf("invalid zset score %q: %w", re.newScore, err)
 				}
-				if err := s.ZAdd(ctx, db, key, sc, member); err != nil {
+				sc = parsed
+			} else if targetMember != re.oldMember {
+				// Preserve existing score when renaming a zset member.
+				err := s.withDBConn(ctx, db, func(conn *goredis.Conn) error {
+					v, zerr := conn.ZScore(ctx, key, re.oldMember).Result()
+					if zerr != nil {
+						return zerr
+					}
+					sc = v
+					return nil
+				})
+				if err != nil {
 					return changes, err
 				}
-				changes++
+			} else {
+				continue
 			}
+
+			if targetMember != re.oldMember {
+				if _, err := s.ZRem(ctx, db, key, re.oldMember); err != nil {
+					return changes, err
+				}
+			}
+			if err := s.ZAdd(ctx, db, key, sc, targetMember); err != nil {
+				return changes, err
+			}
+			changes++
 		}
 		for _, ins := range delta.InsertedRows {
 			member := ins.Values["member"]

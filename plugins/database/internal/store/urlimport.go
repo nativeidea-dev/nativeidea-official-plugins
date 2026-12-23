@@ -99,8 +99,8 @@ func extractEnvOrRawURL(input string) (rawURL, extraUser, extraPass string, err 
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		if strings.HasPrefix(line, "export ") {
-			line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		if strings.HasPrefix(line, "export") && len(line) > len("export") && (line[len("export")] == ' ' || line[len("export")] == '\t') {
+			line = strings.TrimSpace(line[len("export"):])
 		}
 
 		// If the line already looks like a direct URL (scheme before any '='), use it directly.
@@ -123,7 +123,7 @@ func extractEnvOrRawURL(input string) (rawURL, extraUser, extraPass string, err 
 			if candidateURL == "" && val != "" {
 				candidateURL = val
 			}
-		case "SPRING_DATASOURCE_USERNAME", "DATABASE_USER", "DB_USER", "DB_USERNAME":
+		case "SPRING_DATASOURCE_USERNAME", "DATABASE_USER", "DB_USER", "DB_USERNAME", "REDIS_USER", "REDIS_USERNAME":
 			if extraUser == "" {
 				extraUser = val
 			}
@@ -164,9 +164,26 @@ func isDirectURLPrefix(s string) bool {
 
 func unquoteEnvValue(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) >= 2 {
-		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
-			return s[1 : len(s)-1]
+	if len(s) >= 2 && (s[0] == '"' || s[0] == '\'') {
+		quote := s[0]
+		for i := 1; i < len(s); i++ {
+			if quote == '"' && s[i] == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if s[i] == quote {
+				rest := strings.TrimSpace(s[i+1:])
+				if rest == "" || strings.HasPrefix(rest, "#") {
+					return s[1:i]
+				}
+				break
+			}
+		}
+	}
+	// Strip trailing inline "# comment" when preceded by whitespace on unquoted values.
+	for i := 1; i < len(s); i++ {
+		if s[i] == '#' && (s[i-1] == ' ' || s[i-1] == '\t') {
+			return strings.TrimSpace(s[:i])
 		}
 	}
 	return s
@@ -207,7 +224,7 @@ func parseNetworkURL(rawURL string, engine model.Engine, source string) (ParsedC
 		}
 	}
 	if password == "" {
-		if qp := firstQueryParam(q, "password", "pass"); qp != "" {
+		if qp := firstRawQueryParam(q, "password", "pass"); qp != "" {
 			password = qp
 		}
 	}
@@ -265,7 +282,7 @@ func parseRedisURL(rawURL string, isTLS bool, source string) (ParsedConnectionUR
 		username = firstQueryParam(q, "user", "username")
 	}
 	if password == "" {
-		password = firstQueryParam(q, "password", "pass")
+		password = firstRawQueryParam(q, "password", "pass")
 	}
 
 	dbStr := strings.TrimPrefix(strings.TrimSpace(u.Path), "/")
@@ -324,6 +341,9 @@ func parseSQLiteURL(rest, source string) (ParsedConnectionURL, error) {
 
 	if unesc, err := url.PathUnescape(pathPart); err == nil {
 		pathPart = unesc
+	}
+	if strings.ContainsRune(pathPart, '\x00') {
+		return ParsedConnectionURL{}, fmt.Errorf("%s contains null byte in file path", source)
 	}
 	pathPart = strings.TrimSpace(pathPart)
 	if pathPart == "" {
@@ -398,6 +418,22 @@ func firstQueryParam(q url.Values, keys ...string) string {
 		for qk, vals := range q {
 			if strings.EqualFold(qk, k) && len(vals) > 0 && strings.TrimSpace(vals[0]) != "" {
 				return strings.TrimSpace(vals[0])
+			}
+		}
+	}
+	return ""
+}
+
+// firstRawQueryParam returns the first non-empty query param value without trimming whitespace
+// (used for passwords so leading/trailing spaces are preserved verbatim).
+func firstRawQueryParam(q url.Values, keys ...string) string {
+	for _, k := range keys {
+		if vals, ok := q[k]; ok && len(vals) > 0 && vals[0] != "" {
+			return vals[0]
+		}
+		for qk, vals := range q {
+			if strings.EqualFold(qk, k) && len(vals) > 0 && vals[0] != "" {
+				return vals[0]
 			}
 		}
 	}

@@ -36,7 +36,7 @@ func (c *databaseController) handleOpenConsoleWithSQL(ev pluginapi.ActionInvokeE
 	}
 	dsID := strings.TrimSpace(args.DataSourceID)
 	if dsID == "" {
-		dsID = c.resolveDefaultDataSourceID()
+		dsID = c.resolveDefaultSQLDataSourceID()
 	}
 	if dsID == "" {
 		return pluginapi.ActionInvokeResult{OK: false, Message: errNoDataSource.Error()}, nil
@@ -45,6 +45,46 @@ func (c *databaseController) handleOpenConsoleWithSQL(ev pluginapi.ActionInvokeE
 		return pluginapi.ActionInvokeResult{OK: false, Message: err.Error()}, nil
 	}
 	return pluginapi.ActionInvokeResult{OK: true}, nil
+}
+
+// resolveDefaultSQLDataSourceID prefers a SQL data source (active, selected, or first SQL DS)
+// before falling back to any configured data source. Used by SQL handoffs such as MybatisX.
+func (c *databaseController) resolveDefaultSQLDataSourceID() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	findSQLByID := func(id string) string {
+		if id == "" {
+			return ""
+		}
+		for _, ds := range c.dataSources {
+			if ds.ID == id && ds.Engine.IsSQL() {
+				return ds.ID
+			}
+		}
+		return ""
+	}
+
+	if id := findSQLByID(c.activeDSID); id != "" {
+		return id
+	}
+	if ref := ui.ParseExplorerNodeID(c.explorerSelected); ref.DataSourceID != "" {
+		if id := findSQLByID(ref.DataSourceID); id != "" {
+			return id
+		}
+	}
+	for _, ds := range c.dataSources {
+		if ds.Engine.IsSQL() {
+			return ds.ID
+		}
+	}
+	if c.activeDSID != "" {
+		return c.activeDSID
+	}
+	if len(c.dataSources) > 0 {
+		return c.dataSources[0].ID
+	}
+	return ""
 }
 
 func (c *databaseController) nextConsoleSeq(dsID string) int64 {
@@ -437,7 +477,7 @@ func (c *databaseController) refreshGutterMarkers(path, docID, text string) {
 	if ds, ok := c.getDataSource(dsID); ok {
 		engine = ds.Engine
 	}
-	if !engine.IsSQL() {
+	if !engine.IsSQL() && engine != model.EngineRedis {
 		return
 	}
 
@@ -617,15 +657,19 @@ func (c *databaseController) executeDocSnapshot(doc *pluginapi.EditorDocumentSna
 func (c *databaseController) executeStatementsGuarded(ds model.DataSourceConfig, docID, docPath string, stmts []string, explainOnly bool) {
 	msg := c.messages()
 	var combinedText string
+	var displayText string
 	var isReadOnly bool
 	var isDestructive bool
 	var destructiveReason string
+	var requiresProdConfirm bool
+	var prodWarnReason string
 	var roMsg string
 	var destrTitle string
 	var codeLang string
 
 	if ds.Engine == model.EngineRedis {
 		combinedText = strings.Join(stmts, "\n")
+		displayText = redisdrv.RedactSensitiveScript(combinedText)
 		rcls, rerr := redisdrv.ClassifyScript(combinedText)
 		if rerr != nil {
 			c.showErrorBalloon(rerr.Error())
@@ -634,12 +678,15 @@ func (c *databaseController) executeStatementsGuarded(ds model.DataSourceConfig,
 		isReadOnly = rcls.IsReadOnly
 		isDestructive = rcls.IsDestructive
 		destructiveReason = rcls.DestructiveReason
+		requiresProdConfirm = rcls.RequiresProdConfirmation
+		prodWarnReason = rcls.ProdWarningReason
 		roMsg = msg.T(i18n.KeyRedisReadOnlyBlocked, ds.Name)
 		destrTitle = msg.T(i18n.KeyRedisDestructiveTitle)
 		codeLang = "text"
 		explainOnly = false
 	} else {
 		combinedText = strings.Join(stmts, ";\n")
+		displayText = combinedText
 		cls := sqlengine.Classify(combinedText, ds.Engine)
 		isReadOnly = cls.IsReadOnly
 		isDestructive = cls.IsDestructive
@@ -654,7 +701,7 @@ func (c *databaseController) executeStatementsGuarded(ds model.DataSourceConfig,
 		c.appendExecutionLog(ui.ExecutionLogEntry{
 			Timestamp:    time.Now().Format("15:04:05"),
 			DataSource:   ds.Name,
-			SQL:          combinedText,
+			SQL:          displayText,
 			ErrorMessage: roMsg,
 		})
 		c.refreshOutput()
@@ -668,9 +715,14 @@ func (c *databaseController) executeStatementsGuarded(ds model.DataSourceConfig,
 		confirmDestr := c.settings.ConfirmDestructiveSQL
 		c.mu.RUnlock()
 
-		// 3. Destructive statement/command confirmation guard.
-		if !explainOnly && confirmDestr && isDestructive {
-			body := msg.T(i18n.KeySafetyDestructiveBody, destructiveReason, ds.Name)
+		// 3. Destructive statement/command or production-hazardous command (e.g. KEYS on prod) confirmation guard.
+		needConfirm := !explainOnly && confirmDestr && (isDestructive || (ds.ColorTag == model.ColorTagProd && requiresProdConfirm))
+		if needConfirm {
+			reason := destructiveReason
+			if reason == "" {
+				reason = prodWarnReason
+			}
+			body := msg.T(i18n.KeySafetyDestructiveBody, reason, ds.Name)
 			if ds.ColorTag == model.ColorTagProd {
 				body = msg.T(i18n.KeySafetyDestructiveProd, ds.Name) + "\n\n" + body
 			}
@@ -683,7 +735,7 @@ func (c *databaseController) executeStatementsGuarded(ds model.DataSourceConfig,
 					ID:       "destructive_sql_preview",
 					Type:     pluginapi.NodeCode,
 					Language: codeLang,
-					Value:    combinedText,
+					Value:    displayText,
 					ReadOnly: true,
 					MaxLines: 10,
 				},
@@ -759,10 +811,14 @@ func (c *databaseController) dispatchSQLAsync(ds model.DataSourceConfig, docID, 
 
 		sess, _, err := c.ensureSession(queryCtx, ds.ID)
 		if err != nil {
+			loggedAll := strings.Join(stmts, ";\n")
+			if ds.Engine == model.EngineRedis {
+				loggedAll = redisdrv.RedactSensitiveScript(strings.Join(stmts, "\n"))
+			}
 			c.appendExecutionLog(ui.ExecutionLogEntry{
 				Timestamp:    time.Now().Format("15:04:05"),
 				DataSource:   ds.Name,
-				SQL:          strings.Join(stmts, ";\n"),
+				SQL:          loggedAll,
 				ErrorMessage: err.Error(),
 			})
 			c.refreshOutput()
@@ -800,6 +856,11 @@ func (c *databaseController) dispatchSQLAsync(ds model.DataSourceConfig, docID, 
 		var newResultTabs []ui.OutputResultTab
 
 		for i, stmt := range stmts {
+			loggedStmt := stmt
+			if ds.Engine == model.EngineRedis {
+				loggedStmt = redisdrv.RedactSensitiveCommand(stmt)
+			}
+
 			start := time.Now()
 			res, qerr := sess.Query(queryCtx, stmt, driver.QueryOptions{
 				PageSize:     pageSize,
@@ -812,7 +873,7 @@ func (c *databaseController) dispatchSQLAsync(ds model.DataSourceConfig, docID, 
 				Timestamp:    time.Now().UTC(),
 				DataSourceID: ds.ID,
 				Schema:       schema,
-				SQL:          stmt,
+				SQL:          loggedStmt,
 				ElapsedMs:    elapsedMs,
 			}
 			if qerr != nil {
@@ -823,7 +884,7 @@ func (c *databaseController) dispatchSQLAsync(ds model.DataSourceConfig, docID, 
 				c.appendExecutionLog(ui.ExecutionLogEntry{
 					Timestamp:    time.Now().Format("15:04:05"),
 					DataSource:   ds.Name,
-					SQL:          stmt,
+					SQL:          loggedStmt,
 					ErrorMessage: qerr.Error(),
 				})
 				c.reloadHistoryIntoState()
@@ -831,6 +892,25 @@ func (c *databaseController) dispatchSQLAsync(ds model.DataSourceConfig, docID, 
 				_ = c.client.ShowToolWindow(ui.ToolWindowOutputID, false)
 				c.showErrorBalloon(msg.T(i18n.KeyErrQueryFailed, qerr.Error()))
 				return
+			}
+
+			// When a Redis console executes SELECT <db>, update only this console's active DB
+			// target (the underlying driver runs SELECT on an isolated conn without polluting pools).
+			if ds.Engine == model.EngineRedis {
+				if tokArgs, terr := redisdrv.TokenizeCommand(stmt); terr == nil && len(tokArgs) >= 2 && strings.EqualFold(tokArgs[0], "SELECT") {
+					if dbIdx, perr := redisdrv.ParseDBIndex(tokArgs[1]); perr == nil {
+						schema = redisdrv.FormatDBName(dbIdx)
+						c.mu.Lock()
+						if b, ok := c.consoles[docID]; ok {
+							b.Schema = schema
+						} else if docPath != "" {
+							if b, ok := c.consoles[docPath]; ok {
+								b.Schema = schema
+							}
+						}
+						c.mu.Unlock()
+					}
+				}
 			}
 
 			rowsAffected := res.AffectedRows
@@ -867,7 +947,7 @@ func (c *databaseController) dispatchSQLAsync(ds model.DataSourceConfig, docID, 
 			c.appendExecutionLog(ui.ExecutionLogEntry{
 				Timestamp:  time.Now().Format("15:04:05"),
 				DataSource: ds.Name,
-				SQL:        stmt,
+				SQL:        loggedStmt,
 				Summary:    summary,
 			})
 		}
@@ -1105,7 +1185,7 @@ func (c *databaseController) formatDocument(docID string) {
 	if ds, ok := c.getDataSource(dsID); ok {
 		engine = ds.Engine
 	}
-	if !engine.IsSQL() {
+	if !engine.IsSQL() && engine != model.EngineRedis {
 		return
 	}
 	formatted := sqlengine.FormatSQL(doc.Text, engine)

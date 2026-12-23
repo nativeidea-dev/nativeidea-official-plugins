@@ -461,6 +461,10 @@ func (c *mybatisxController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) e
 	switch ev.Event {
 	case pluginapi.WorkspaceEventProjectOpened:
 		c.loadSettings()
+		if has, err := c.client.HasAction(actionDatabaseOpenConsoleWithSQL); err == nil {
+			c.sqlLog.SetHasDatabaseConsole(has.Exists)
+			c.refreshSQLLogView()
+		}
 		c.store.Reset(ev.ProjectRoot, ev.Trusted)
 		c.mu.Lock()
 		clear(c.openFiles)

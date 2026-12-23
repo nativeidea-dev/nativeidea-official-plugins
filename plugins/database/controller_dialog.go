@@ -86,26 +86,16 @@ func (c *databaseController) handleDialogImportURL(values map[string]any) {
 		"database":       parsed.Config.Database,
 		"file_path":      parsed.Config.FilePath,
 		"username":       parsed.Config.Username,
+		"password":       parsed.Password,
+		"read_only":      parsed.Config.ReadOnly,
 		"ssl_mode":       parsed.Config.SSL.Mode,
+		"ssl_ca_path":    parsed.Config.SSL.CAPath,
+		"ssl_cert_path":  parsed.Config.SSL.CertPath,
+		"ssl_key_path":   parsed.Config.SSL.KeyPath,
 		"connection_url": "", // Clear raw URL so credentials do not linger in the input field.
 	}
 	if curName, _ := values["name"].(string); strings.TrimSpace(curName) == "" && parsed.Config.Name != "" {
 		fieldUpdates["name"] = parsed.Config.Name
-	}
-	if parsed.Password != "" {
-		fieldUpdates["password"] = parsed.Password
-	}
-	if parsed.Config.ReadOnly {
-		fieldUpdates["read_only"] = true
-	}
-	if parsed.Config.SSL.CAPath != "" {
-		fieldUpdates["ssl_ca_path"] = parsed.Config.SSL.CAPath
-	}
-	if parsed.Config.SSL.CertPath != "" {
-		fieldUpdates["ssl_cert_path"] = parsed.Config.SSL.CertPath
-	}
-	if parsed.Config.SSL.KeyPath != "" {
-		fieldUpdates["ssl_key_path"] = parsed.Config.SSL.KeyPath
 	}
 
 	_ = c.client.UpdateModalDialog(pluginapi.UpdateModalDialogRequest{

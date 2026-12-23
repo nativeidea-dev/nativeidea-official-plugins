@@ -307,6 +307,13 @@ func (m Messages) SQLLogBtnOpenInConsole() string {
 	return "Open in Database Console"
 }
 
+func (m Messages) SQLLogMenuCopySQL() string {
+	if m.zh {
+		return "复制 SQL"
+	}
+	return "Copy SQL"
+}
+
 func (m Messages) SQLLogDatabasePluginUnavailable() string {
 	if m.zh {
 		return "未安装官方 Database 插件，无法打开数据库控制台"

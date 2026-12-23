@@ -206,6 +206,14 @@ func (s *testRedisServer) serve(c net.Conn) {
 			clear(s.hashes)
 			clear(s.ttls)
 			fmt.Fprint(w, "+OK\r\n")
+		case "CONFIG":
+			fmt.Fprint(w, "+OK\r\n")
+		case "KEYS":
+			keys := s.sortedKeysLocked()
+			fmt.Fprintf(w, "*%d\r\n", len(keys))
+			for _, k := range keys {
+				writeBulk(w, k)
+			}
 		default:
 			fmt.Fprintf(w, "-ERR unknown command '%s'\r\n", cmd)
 		}
@@ -469,6 +477,13 @@ func TestPhase3URLImportAndRedisExplorerInspectorConsole(t *testing.T) {
 	if vdoc.LanguageID != "redis" || !strings.HasSuffix(vdoc.PersistPath, ".redis") {
 		t.Fatalf("expected .redis virtual document, got lang=%q path=%q", vdoc.LanguageID, vdoc.PersistPath)
 	}
+	// P1-3: Verify .redis console registered redis_cmd_* gutter markers.
+	mh.mu.Lock()
+	redisMarkers := mh.gutterMarkers[vdoc.PersistPath]
+	mh.mu.Unlock()
+	if len(redisMarkers) != 2 || !strings.HasPrefix(redisMarkers[0].ID, "redis_cmd_") {
+		t.Fatalf("expected 2 redis_cmd_* gutter markers on .redis console, got %+v", redisMarkers)
+	}
 
 	ctrl.triggerExecuteActiveEditor(true, false)
 	ctrl.waitAsync()
@@ -482,6 +497,51 @@ func TestPhase3URLImportAndRedisExplorerInspectorConsole(t *testing.T) {
 	}
 	if histCount < 2 {
 		t.Fatalf("expected Redis commands recorded in Query History, got %d", histCount)
+	}
+
+	// P1-1: Execute sensitive AUTH command and verify history.jsonl and Execution Log redact password.
+	mh.mu.Lock()
+	mh.activeDoc.Text = "AUTH super_secret_console_pw"
+	mh.mu.Unlock()
+	ctrl.triggerExecuteActiveEditor(true, false)
+	ctrl.waitAsync()
+
+	rawHist, err := os.ReadFile(filepath.Join(tmpDir, "data", "history.jsonl"))
+	if err != nil {
+		t.Fatalf("read history.jsonl: %v", err)
+	}
+	if strings.Contains(string(rawHist), "super_secret_console_pw") {
+		t.Fatalf("plaintext password leaked into history.jsonl: %s", rawHist)
+	}
+	if !strings.Contains(string(rawHist), redisdrv.RedactedPlaceholder) {
+		t.Fatalf("expected [REDACTED] in history.jsonl, got: %s", rawHist)
+	}
+	ctrl.mu.RLock()
+	for _, entry := range ctrl.outputState.Logs {
+		if strings.Contains(entry.SQL, "super_secret_console_pw") {
+			ctrl.mu.RUnlock()
+			t.Fatalf("plaintext password leaked into execution log: %+v", entry)
+		}
+	}
+	ctrl.mu.RUnlock()
+
+	// P2-6: KEYS * on a prod Redis DS triggers confirmation modal recommending SCAN.
+	mh.mu.Lock()
+	delete(mh.modalCallbacks, ui.DialogIDConfirmDestr)
+	mh.modalRequests = nil
+	mh.activeDoc.Text = "KEYS *"
+	mh.mu.Unlock()
+	ctrl.triggerExecuteActiveEditor(true, false)
+	mh.mu.Lock()
+	var keysReq pluginapi.ShowModalDialogRequest
+	for _, mr := range mh.modalRequests {
+		if mr.ID == ui.DialogIDConfirmDestr {
+			keysReq = mr
+		}
+	}
+	mh.mu.Unlock()
+	if !strings.Contains(keysReq.Message, "SCAN") || !strings.Contains(keysReq.Message, "Production") {
+		t.Fatalf("expected KEYS confirmation recommending SCAN on prod, got %+v", keysReq)
 	}
 
 	// 7. Destructive Redis command (FLUSHDB) on PROD triggers confirmation dialog with PROD warning!
@@ -602,6 +662,121 @@ func TestCallbackRegistryReplacementEvictionAndBounds(t *testing.T) {
 		t.Fatalf("expected tab callback evicted after ViewEventClosed, got %d", reg.len())
 	}
 
-	// 4. Verify redis driver helper types compile & link cleanly.
+	// 4. Verify concurrent same-key replacement serialization under -race (P2-4).
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			unlock := reg.lockReplaceKey(pluginapi.ServiceEditor, pluginapi.MethodEditorSetToolbar, tbPayload)
+			defer unlock()
+			id, prev, _ := reg.register(pluginapi.ServiceEditor, pluginapi.MethodEditorSetToolbar, tbPayload, noop)
+			reg.commitReplace(prev)
+			_ = id
+		}()
+	}
+	wg.Wait()
+	if reg.len() != 2 { // 1 toolbar + 1 remaining gutter path (b.sql)
+		t.Fatalf("expected exactly 2 active callbacks after 20 concurrent toolbar replacements, got %d", reg.len())
+	}
+
+	// Verify redis driver helper types compile & link cleanly.
 	_ = redisdrv.DefaultScanLimit
+}
+
+func TestPhase3ReviewRegressions(t *testing.T) {
+	tmpDir := t.TempDir()
+	mh := newMockHost(true, tmpDir)
+	ctrl := newDatabaseController(pluginapi.NewClient(mh), pluginapi.InitConfig{
+		DataDir:  filepath.Join(tmpDir, "data"),
+		CacheDir: filepath.Join(tmpDir, "cache"),
+	})
+	if err := ctrl.activate(); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	defer ctrl.deactivate()
+
+	// P1-4: Second URL import in KeepOpen modal must clear stale password, SSL paths, and read_only.
+	ctrl.openDataSourceDialog("")
+	mh.mu.Lock()
+	dlgCB := mh.modalCallbacks[ui.DialogIDDataSource]
+	mh.mu.Unlock()
+
+	firstImport, _ := json.Marshal(pluginapi.ModalDialogResult{
+		DialogID: ui.DialogIDDataSource,
+		ButtonID: ui.DialogBtnImportURL,
+		Values: map[string]any{
+			"connection_url": "postgres://alice:oldsecret@pg.prod:5432/app?sslmode=verify-full&sslrootcert=/ca.pem&sslcert=/c.pem&sslkey=/k.pem",
+		},
+	})
+	_, _ = dlgCB(firstImport)
+
+	secondImport, _ := json.Marshal(pluginapi.ModalDialogResult{
+		DialogID: ui.DialogIDDataSource,
+		ButtonID: ui.DialogBtnImportURL,
+		Values: map[string]any{
+			"connection_url": "redis://127.0.0.1:6379/0",
+		},
+	})
+	_, _ = dlgCB(secondImport)
+
+	mh.mu.Lock()
+	upd := mh.modalUpdates[len(mh.modalUpdates)-1]
+	mh.mu.Unlock()
+	if upd.FieldValues["password"] != "" {
+		t.Fatalf("expected stale password cleared on second URL import, got %q", upd.FieldValues["password"])
+	}
+	if upd.FieldValues["read_only"] != false {
+		t.Fatalf("expected read_only reset to false, got %v", upd.FieldValues["read_only"])
+	}
+	if upd.FieldValues["ssl_ca_path"] != "" || upd.FieldValues["ssl_cert_path"] != "" || upd.FieldValues["ssl_key_path"] != "" {
+		t.Fatalf("expected SSL cert paths cleared on second import, got %+v", upd.FieldValues)
+	}
+
+	// P2-5: handleOpenConsoleWithSQL prefers a SQL data source even when activeDSID is Redis.
+	ctrl.mu.Lock()
+	ctrl.dataSources = []model.DataSourceConfig{
+		{ID: "ds-redis", Name: "Cache", Engine: model.EngineRedis, Host: "127.0.0.1", Port: 6379},
+		{ID: "ds-sqlite", Name: "LocalDB", Engine: model.EngineSQLite, FilePath: ":memory:"},
+	}
+	ctrl.activeDSID = "ds-redis"
+	ctrl.mu.Unlock()
+
+	argsRaw, _ := json.Marshal(map[string]string{"sql": "SELECT 1;"})
+	res, err := ctrl.handleOpenConsoleWithSQL(pluginapi.ActionInvokeEvent{Args: argsRaw})
+	if err != nil || !res.OK {
+		t.Fatalf("handleOpenConsoleWithSQL: res=%+v err=%v", res, err)
+	}
+	mh.mu.Lock()
+	lastDoc := mh.virtualDocs[len(mh.virtualDocs)-1]
+	mh.mu.Unlock()
+	if lastDoc.LanguageID != "sql" || !strings.Contains(lastDoc.Title, "LocalDB") {
+		t.Fatalf("expected SQL console on LocalDB instead of Redis, got lang=%q title=%q", lastDoc.LanguageID, lastDoc.Title)
+	}
+
+	// P2-1: Verify formatRedisDeltaPreview covers hash rename, list delete, set edit, and zset rename.
+	hashPrev := formatRedisDeltaPreview("user:1", "hash", model.GridEditDelta{
+		ModifiedCells: []model.CellEdit{{RowIndex: 0, Column: "field", Value: "full_name", KeyValues: map[string]model.CellValue{"field": {Display: "name"}}}},
+	})
+	if !strings.Contains(hashPrev, `HSET "user:1" "full_name"`) || !strings.Contains(hashPrev, `HDEL "user:1" "name"`) {
+		t.Fatalf("unexpected hash rename preview: %q", hashPrev)
+	}
+	listPrev := formatRedisDeltaPreview("jobs", "list", model.GridEditDelta{
+		DeletedRows: []model.RowDelete{{RowIndex: 2, KeyValues: map[string]model.CellValue{"index": {Display: "2"}}}},
+	})
+	if !strings.Contains(listPrev, "LREM") {
+		t.Fatalf("unexpected list delete preview: %q", listPrev)
+	}
+	setPrev := formatRedisDeltaPreview("tags", "set", model.GridEditDelta{
+		ModifiedCells: []model.CellEdit{{RowIndex: 0, Column: "member", Value: "newtag", KeyValues: map[string]model.CellValue{"member": {Display: "oldtag"}}}},
+	})
+	if !strings.Contains(setPrev, `SREM "tags" "oldtag"`) || !strings.Contains(setPrev, `SADD "tags" "newtag"`) {
+		t.Fatalf("unexpected set edit preview: %q", setPrev)
+	}
+	zsetPrev := formatRedisDeltaPreview("scores", "zset", model.GridEditDelta{
+		ModifiedCells: []model.CellEdit{{RowIndex: 0, Column: "member", Value: "bob", KeyValues: map[string]model.CellValue{"member": {Display: "alice"}}}},
+	})
+	if !strings.Contains(zsetPrev, `ZREM "scores" "alice"`) || !strings.Contains(zsetPrev, `ZADD "scores"`) {
+		t.Fatalf("unexpected zset rename preview: %q", zsetPrev)
+	}
 }

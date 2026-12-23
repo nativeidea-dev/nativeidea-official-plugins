@@ -924,14 +924,31 @@ func formatRedisDeltaPreview(key, keyType string, delta model.GridEditDelta) str
 			lines = append(lines, fmt.Sprintf("HDEL %q %q", key, dr.KeyValues["field"].Display))
 		}
 		for _, ce := range delta.ModifiedCells {
-			lines = append(lines, fmt.Sprintf("HSET %q %q %q", key, ce.KeyValues["field"].Display, ce.Value))
+			oldField := ce.KeyValues["field"].Display
+			switch ce.Column {
+			case "field":
+				if oldField != "" && ce.Value != "" && ce.Value != oldField {
+					lines = append(lines, fmt.Sprintf("# Rename hash field %q -> %q", oldField, ce.Value))
+					lines = append(lines, fmt.Sprintf("HSET %q %q <existing value>", key, ce.Value))
+					lines = append(lines, fmt.Sprintf("HDEL %q %q", key, oldField))
+				}
+			case "value":
+				lines = append(lines, fmt.Sprintf("HSET %q %q %q", key, oldField, ce.Value))
+			}
 		}
 		for _, ins := range delta.InsertedRows {
 			lines = append(lines, fmt.Sprintf("HSET %q %q %q", key, ins.Values["field"], ins.Values["value"]))
 		}
 	case "list":
 		for _, ce := range delta.ModifiedCells {
-			lines = append(lines, fmt.Sprintf("LSET %q %s %q", key, ce.KeyValues["index"].Display, ce.Value))
+			if ce.Column == "value" {
+				lines = append(lines, fmt.Sprintf("LSET %q %s %q", key, ce.KeyValues["index"].Display, ce.Value))
+			}
+		}
+		for _, dr := range delta.DeletedRows {
+			idx := dr.KeyValues["index"].Display
+			lines = append(lines, fmt.Sprintf("# Delete list element at index %s (LSET sentinel + LREM 1)", idx))
+			lines = append(lines, fmt.Sprintf("LSET %q %s <sentinel> && LREM %q 1 <sentinel>", key, idx, key))
 		}
 		for _, ins := range delta.InsertedRows {
 			lines = append(lines, fmt.Sprintf("RPUSH %q %q", key, ins.Values["value"]))
@@ -940,6 +957,15 @@ func formatRedisDeltaPreview(key, keyType string, delta model.GridEditDelta) str
 		for _, dr := range delta.DeletedRows {
 			lines = append(lines, fmt.Sprintf("SREM %q %q", key, dr.KeyValues["member"].Display))
 		}
+		for _, ce := range delta.ModifiedCells {
+			oldMember := ce.KeyValues["member"].Display
+			if ce.Column == "member" && ce.Value != "" && ce.Value != oldMember {
+				if oldMember != "" {
+					lines = append(lines, fmt.Sprintf("SREM %q %q", key, oldMember))
+				}
+				lines = append(lines, fmt.Sprintf("SADD %q %q", key, ce.Value))
+			}
+		}
 		for _, ins := range delta.InsertedRows {
 			lines = append(lines, fmt.Sprintf("SADD %q %q", key, ins.Values["member"]))
 		}
@@ -947,11 +973,53 @@ func formatRedisDeltaPreview(key, keyType string, delta model.GridEditDelta) str
 		for _, dr := range delta.DeletedRows {
 			lines = append(lines, fmt.Sprintf("ZREM %q %q", key, dr.KeyValues["member"].Display))
 		}
+		type zsetPreviewRow struct {
+			oldMember string
+			newMember string
+			hasMember bool
+			newScore  string
+			hasScore  bool
+		}
+		var order []int
+		byRow := make(map[int]*zsetPreviewRow)
 		for _, ce := range delta.ModifiedCells {
-			lines = append(lines, fmt.Sprintf("ZADD %q %s %q", key, ce.Value, ce.KeyValues["member"].Display))
+			pr, ok := byRow[ce.RowIndex]
+			if !ok {
+				pr = &zsetPreviewRow{oldMember: ce.KeyValues["member"].Display}
+				byRow[ce.RowIndex] = pr
+				order = append(order, ce.RowIndex)
+			}
+			if ce.Column == "member" {
+				pr.newMember = ce.Value
+				pr.hasMember = true
+			} else if ce.Column == "score" {
+				pr.newScore = ce.Value
+				pr.hasScore = true
+			}
+		}
+		for _, rowIdx := range order {
+			pr := byRow[rowIdx]
+			target := pr.oldMember
+			if pr.hasMember && pr.newMember != "" {
+				target = pr.newMember
+			}
+			scoreExpr := "<existing score>"
+			if pr.hasScore {
+				scoreExpr = pr.newScore
+			}
+			if target != pr.oldMember && pr.oldMember != "" {
+				lines = append(lines, fmt.Sprintf("ZREM %q %q", key, pr.oldMember))
+				lines = append(lines, fmt.Sprintf("ZADD %q %s %q", key, scoreExpr, target))
+			} else if pr.hasScore {
+				lines = append(lines, fmt.Sprintf("ZADD %q %s %q", key, scoreExpr, target))
+			}
 		}
 		for _, ins := range delta.InsertedRows {
-			lines = append(lines, fmt.Sprintf("ZADD %q %s %q", key, ins.Values["score"], ins.Values["member"]))
+			score := ins.Values["score"]
+			if strings.TrimSpace(score) == "" {
+				score = "0"
+			}
+			lines = append(lines, fmt.Sprintf("ZADD %q %s %q", key, score, ins.Values["member"]))
 		}
 	}
 	return strings.Join(lines, "\n")
