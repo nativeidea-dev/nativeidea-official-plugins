@@ -69,7 +69,13 @@ func TestDataSourceConfigValidationAndDefaults(t *testing.T) {
 
 	invalidCases := []DataSourceConfig{
 		{Name: "No ID", Engine: EnginePostgres},
+		{ID: ".", Name: "Dot ID", Engine: EnginePostgres},
+		{ID: "..", Name: "DotDot ID", Engine: EnginePostgres},
 		{ID: "bad/id", Name: "Slash ID", Engine: EnginePostgres},
+		{ID: `bad\id`, Name: "Backslash ID", Engine: EnginePostgres},
+		{ID: "bad:id", Name: "Colon ID", Engine: EnginePostgres},
+		{ID: "bad id", Name: "Space ID", Engine: EnginePostgres},
+		{ID: "../escape", Name: "Traversal ID", Engine: EnginePostgres},
 		{ID: "no-name", Engine: EnginePostgres},
 		{ID: "bad-eng", Name: "Bad", Engine: "unknown"},
 		{ID: "bad-scope", Name: "Bad", Engine: EnginePostgres, Scope: "workspace"},

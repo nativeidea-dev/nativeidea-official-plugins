@@ -164,6 +164,7 @@ type Session struct {
 
 	opMu sync.Mutex // serializes single-connection operations
 	tx   *sql.Tx
+	inTx atomic.Bool
 
 	cancelSeq     atomic.Uint64
 	cancelMu      sync.Mutex
@@ -907,6 +908,7 @@ func (s *Session) Begin(ctx context.Context) error {
 		return err
 	}
 	s.tx = tx
+	s.inTx.Store(true)
 	return nil
 }
 
@@ -919,6 +921,7 @@ func (s *Session) Commit(_ context.Context) error {
 	}
 	tx := s.tx
 	s.tx = nil
+	s.inTx.Store(false)
 	return tx.Commit()
 }
 
@@ -931,14 +934,13 @@ func (s *Session) Rollback(_ context.Context) error {
 	}
 	tx := s.tx
 	s.tx = nil
+	s.inTx.Store(false)
 	return tx.Rollback()
 }
 
-// InTransaction reports whether a manual transaction is currently active.
+// InTransaction reports whether a manual transaction is currently active without acquiring opMu.
 func (s *Session) InTransaction() bool {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
-	return s.tx != nil
+	return s.inTx.Load()
 }
 
 // Cancel interrupts all currently executing queries via context cancellation.
@@ -984,6 +986,7 @@ func (s *Session) Close() error {
 	if s.tx != nil {
 		_ = s.tx.Rollback()
 		s.tx = nil
+		s.inTx.Store(false)
 	}
 	return s.db.Close()
 }

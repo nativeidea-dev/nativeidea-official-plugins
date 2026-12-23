@@ -1,0 +1,209 @@
+schema_version: 1
+id: nativeidea.database
+name: "Database"
+publisher: nativeidea
+version: "0.1.0"
+min_ide_version: "0.1.4"
+icon: "assets/icon.png"
+description: "Official Database plugin for NativeIDEA: pure-Go PostgreSQL, MySQL/MariaDB, and SQLite drivers, Database Explorer, SQL Query Console, virtualized Table Data Editor with transactional inline editing, Explain Plan, streaming export, OS Keychain & SSH tunnels, and schema-aware SQL intelligence."
+category: "tools"
+homepage: "https://github.com/nativeidea-dev/nativeidea-official-plugins/tree/main/plugins/database"
+repository: "https://github.com/nativeidea-dev/nativeidea-official-plugins"
+permissions:
+  - host_service
+  - log
+  - secrets
+  - ssh_tunnel
+activation_events:
+  - onView:nativeidea.database.explorer
+  - onView:nativeidea.database.output
+  - onLanguage:sql
+  - onCommand:nativeidea.database.newDataSource
+  - onCommand:nativeidea.database.openExplorer
+  - onCommand:nativeidea.database.newConsole
+  - onCommand:nativeidea.database.executeStatement
+  - onCommand:nativeidea.database.executeAll
+  - onCommand:nativeidea.database.cancelQuery
+  - onCommand:nativeidea.database.explainStatement
+  - onCommand:nativeidea.database.formatSql
+  - onCommand:nativeidea.database.openConsoleWithSql
+  - onCommand:nativeidea.database.importYaml
+  - onCommand:nativeidea.database.exportYaml
+  - onWorkspaceContains:*.sql
+  - onWorkspaceContains:*.sqlite
+  - onWorkspaceContains:*.sqlite3
+  - onWorkspaceContains:*.db
+contributes:
+  actions:
+    - id: nativeidea.database.newDataSource
+      title: "Database: New Data Source..."
+      menu: Tools
+      description: "Configure a new PostgreSQL, MySQL/MariaDB, or SQLite data source"
+      keywords:
+        - database
+        - datasource
+        - connection
+        - postgres
+        - mysql
+        - sqlite
+    - id: nativeidea.database.openExplorer
+      title: "Database: Open Database Explorer"
+      menu: View
+      description: "Show and focus the Database Explorer tool window"
+      keywords:
+        - database
+        - explorer
+        - tables
+        - schema
+    - id: nativeidea.database.newConsole
+      title: "Database: New Query Console"
+      menu: Tools
+      description: "Open a persistent SQL Query Console for the active data source"
+      keywords:
+        - database
+        - sql
+        - console
+        - query
+    - id: nativeidea.database.executeStatement
+      title: "Database: Execute SQL Statement"
+      menu: Run
+      shortcut: "ctrl+enter"
+      editor_only: true
+      description: "Execute the selected SQL or the statement at the editor caret"
+      keywords:
+        - database
+        - sql
+        - run
+        - execute
+        - query
+    - id: nativeidea.database.executeAll
+      title: "Database: Execute All SQL Statements"
+      menu: Run
+      shortcut: "ctrl+shift+enter"
+      editor_only: true
+      description: "Execute all SQL statements in the current editor buffer"
+      keywords:
+        - database
+        - sql
+        - run
+        - script
+    - id: nativeidea.database.cancelQuery
+      title: "Database: Cancel Running Query"
+      menu: Run
+      description: "Cancel the currently executing SQL query"
+      keywords:
+        - database
+        - sql
+        - stop
+        - cancel
+    - id: nativeidea.database.explainStatement
+      title: "Database: Explain SQL Statement"
+      menu: Run
+      editor_only: true
+      description: "Display the execution plan for the SQL statement at the caret"
+      keywords:
+        - database
+        - sql
+        - explain
+        - plan
+    - id: nativeidea.database.formatSql
+      title: "Database: Format SQL"
+      menu: Code
+      editor_only: true
+      description: "Format SQL statements in the active editor using dialect-aware rules"
+      keywords:
+        - database
+        - sql
+        - format
+    - id: nativeidea.database.openConsoleWithSql
+      title: "Database: Open Query Console with SQL"
+      menu: Tools
+      description: "Open a Query Console prefilled with SQL text (also used for cross-plugin handoff)"
+      keywords:
+        - database
+        - sql
+        - console
+        - mybatisx
+    - id: nativeidea.database.importYaml
+      title: "Database: Import Data Sources from YAML..."
+      menu: Tools
+      description: "Import credential-free data source definitions from .nativeidea/datasources.yaml"
+      keywords:
+        - database
+        - import
+        - yaml
+    - id: nativeidea.database.exportYaml
+      title: "Database: Export Data Sources to YAML..."
+      menu: Tools
+      description: "Export credential-free data source definitions to .nativeidea/datasources.yaml"
+      keywords:
+        - database
+        - export
+        - yaml
+  tool_windows:
+    - id: nativeidea.database.explorer
+      title: "Database"
+      slot: right_top
+    - id: nativeidea.database.output
+      title: "Database Output"
+      slot: bottom_left
+  status_bar:
+    - id: nativeidea.database.status
+      text: "DB: Disconnected"
+      tooltip: "Database connection status (click to open Database Explorer)"
+      action_id: nativeidea.database.openExplorer
+  settings_schema:
+    - id: database
+      title: "Tools › Database"
+      description: "Configure default query pagination, timeouts, safety prompts, cell preview limits, history retention, and language."
+      fields:
+        - key: default_page_size
+          type: number
+          label: "Default Page Size"
+          description: "Maximum rows fetched per page in Query Consoles and Table Data Editors."
+          default: 500
+          min: 10
+          max: 10000
+          step: 50
+        - key: query_timeout_sec
+          type: number
+          label: "Default Query Timeout (seconds)"
+          description: "Default execution timeout applied to data sources without an explicit override."
+          default: 30
+          min: 1
+          max: 3600
+          step: 5
+        - key: confirm_destructive_sql
+          type: bool
+          label: "Confirm Destructive SQL Statements"
+          description: "Require explicit confirmation before executing DROP, TRUNCATE, ALTER, or UPDATE/DELETE without WHERE."
+          default: true
+        - key: auto_connect_on_open
+          type: bool
+          label: "Auto-Connect on Trusted Project Open"
+          description: "Automatically connect to the default project data source in trusted workspaces (always disabled in Restricted Mode)."
+          default: false
+        - key: max_cell_preview_bytes
+          type: number
+          label: "Max Inline Cell Preview Bytes"
+          description: "Upper byte limit for inline cell values shown in data grids before truncation."
+          default: 65536
+          min: 1024
+          max: 1048576
+          step: 1024
+        - key: max_history_entries
+          type: number
+          label: "Max Query History Entries"
+          description: "Maximum number of executed SQL statements retained in local query history."
+          default: 2000
+          min: 50
+          max: 50000
+          step: 100
+        - key: locale
+          type: select
+          label: "Message Language"
+          description: "Language used for Database tool windows, dialogs, and notifications."
+          default: en
+          options:
+            - en
+            - zh-Hans

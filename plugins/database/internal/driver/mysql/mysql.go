@@ -193,6 +193,7 @@ type Session struct {
 	opMu   sync.Mutex
 	conn   *sql.Conn
 	tx     *sql.Tx
+	inTx   atomic.Bool
 	connID int64
 
 	cancelSeq     atomic.Uint64
@@ -296,6 +297,7 @@ func (s *Session) Reconnect(ctx context.Context) error {
 	if s.tx != nil {
 		_ = s.tx.Rollback()
 		s.tx = nil
+		s.inTx.Store(false)
 	}
 	return s.acquireConnLocked(ctx)
 }
@@ -1045,6 +1047,7 @@ func (s *Session) Begin(ctx context.Context) error {
 		return err
 	}
 	s.tx = tx
+	s.inTx.Store(true)
 	return nil
 }
 
@@ -1057,6 +1060,7 @@ func (s *Session) Commit(_ context.Context) error {
 	}
 	tx := s.tx
 	s.tx = nil
+	s.inTx.Store(false)
 	return tx.Commit()
 }
 
@@ -1069,14 +1073,13 @@ func (s *Session) Rollback(_ context.Context) error {
 	}
 	tx := s.tx
 	s.tx = nil
+	s.inTx.Store(false)
 	return tx.Rollback()
 }
 
-// InTransaction reports whether a manual transaction is active.
+// InTransaction reports whether a manual transaction is active without acquiring opMu.
 func (s *Session) InTransaction() bool {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
-	return s.tx != nil
+	return s.inTx.Load()
 }
 
 // Cancel cancels all active local query contexts and issues server-side KILL QUERY <CONNECTION_ID()>.
@@ -1145,6 +1148,7 @@ func (s *Session) Close() error {
 	if s.tx != nil {
 		_ = s.tx.Rollback()
 		s.tx = nil
+		s.inTx.Store(false)
 	}
 	if s.conn != nil {
 		_ = s.conn.Close()

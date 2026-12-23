@@ -2,18 +2,14 @@
 
 Official first-party **Database** plugin (`nativeidea.database`) for NativeIDEA, built with 100% pure-Go database drivers (zero CGO inside drivers) for PostgreSQL, MySQL/MariaDB, and SQLite.
 
-## Architecture (Phase 1A — Pure-Go Core Engine)
+## Architecture
 
-- `internal/model`: Domain models for data sources (strictly secret-free), schema catalogs, query results with inline truncation metadata, grid edit deltas, and query history entries.
-- `internal/store`: User-local JSON/JSONL persistence with `0700`/`0600` permissions, atomic temp-file + rename writes, bounded query history, per-project bindings, schema cache, and credential-free `.nativeidea/datasources.yaml` import/export.
-- `internal/driver`: Unified `Driver`/`Session` interface, TLS/mTLS config builder (`disable`/`prefer`/`require`/`verify-ca`/`verify-full`), safe `WHERE` filter validation, and cell truncation helpers.
-  - `internal/driver/sqlite`: Pure-Go Wasm/wazero SQLite (`github.com/ncruces/go-sqlite3`), full introspection, DDL, `EXPLAIN QUERY PLAN`, `mode=ro` + `PRAGMA query_only = ON` read-only enforcement, context cancellation, and `rowid`/PK editable metadata.
-  - `internal/driver/postgres`: Pure-Go PostgreSQL (`github.com/jackc/pgx/v5`), custom SSH `DialFunc` hook, TLS/mTLS, 3-layer read-only (`default_transaction_read_only=on` + `SHOW transaction_read_only`), server-side `CancelRequest`, `pg_catalog` introspection, DDL synthesis, and `EXPLAIN (FORMAT JSON)`.
-  - `internal/driver/mysql`: Pure-Go MySQL/MariaDB (`github.com/go-sql-driver/mysql`), zero-leak per-session `RegisterDialContext`/`RegisterTLSConfig`, `SET SESSION TRANSACTION READ ONLY`, server-side `KILL QUERY <CONNECTION_ID()>`, `information_schema` introspection, `SHOW CREATE TABLE`, and `EXPLAIN FORMAT=JSON`.
-- `internal/sqlengine`: Dialect-aware SQL statement splitter (quotes, nested comments, PostgreSQL dollar-quoting, `DELIMITER`), read-only & destructive statement classifier (CTE-aware), strictly parameterized DML generator, deterministic SQL formatter, and schema/alias-aware completion & hover engine.
-- `internal/export`: Streaming CSV (RFC 4180), TSV, JSON, dialect-escaped SQL `INSERT`, and GitHub-flavored Markdown exporters.
-- `internal/i18n`: Bilingual `en` / `zh-Hans` catalog with 1:1 key parity verification.
-- `assets`: Custom sanitized SVG plugin and explorer node icons.
+- **Plugin Manifests & C-ABI Bridge (`nativeidea-plugin.yaml`, `nativeext.yaml`, `nsgo_nativeext.h`, `main.go`, `stub_nocgo.go`)**: Resident Go `-buildmode=c-shared` plugin targeting all 6 desktop platforms (`macos_arm64`, `macos_x64`, `linux_x64`, `linux_arm64`, `windows_x64`, `windows_arm64`) over NativeIDEA Plugin SDK `v0.4.0`.
+- **Controller & Async Runtime (`controller*.go`)**: Non-blocking async DB/network execution under a cancellable root context, zero mutexes held across `invoke_host`, Restricted Mode / Read-Only / Destructive SQL guards, persistent SQL Query Consoles with per-statement gutter run icons, full-width Table Data Editor custom Editor Tabs with transactional inline editing & DML preview, Database Explorer & Database Output tool windows, schema-aware SQL completion/hover/formatting/definition providers, and bidirectional MybatisX integration.
+- `internal/secrets`: OS Keychain wrapper (`nativeidea.secrets.v1`) with per-data-source keys and ephemeral session cache cleared on Disconnect/Deactivate.
+- `internal/tunnel`: Dual-mode SSH tunnel supporting host-managed IDE profiles (`nativeidea.ssh.v1`) and standalone pure-Go SSH loopback forwarding with strict `known_hosts` verification.
+- `internal/ui`: Declarative native UI builders for Database Explorer, stateful tabbed Data Sources & Drivers modal, SQL editor toolbar, virtualized Result Data Grid & Value Inspector, Explain Plan, and Execution Log / Query History tabs.
+- `internal/model`, `internal/store`, `internal/driver/{sqlite,postgres,mysql}`, `internal/sqlengine`, `internal/export`, `internal/i18n`, `assets`: Phase 1A pure-Go core engine.
 
 ## Verification
 
@@ -21,7 +17,6 @@ Official first-party **Database** plugin (`nativeidea.database`) for NativeIDEA,
 gofmt -l .
 CGO_ENABLED=0 go vet ./...
 CGO_ENABLED=0 go test -count=1 ./...
-CGO_ENABLED=1 go test -race -count=1 ./...
-CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build ./...
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...
+go test -race -count=1 -p 2 -gcflags=all=-c=2 ./...
+CGO_ENABLED=1 go build -tags nativeext_plugin -buildmode=c-shared -o /tmp/libdatabase_test.dylib .
 ```
