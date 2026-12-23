@@ -274,11 +274,22 @@ func ValidateWhereFilter(engine model.Engine, filter string) error {
 		}
 
 		// Single-quoted SQL string literal.
-		// Only MySQL treats backslash (\') as an escape inside standard '...' literals;
-		// PostgreSQL standard '...' and SQLite '...' ONLY recognize doubled '' escapes.
+		// Standard SQL '' escaping is used uniformly across all engines.
+		// On MySQL, backslash-quote (\') is rejected outright so client validation
+		// never diverges from server NO_BACKSLASH_ESCAPES mode.
 		if ch == '\'' {
-			allowBackslash := engine == model.EngineMySQL
-			nextIdx, closed := scanFilterSingleQuoted(f, i, allowBackslash)
+			if engine == model.EngineMySQL {
+				nextIdx, closed, hasBackslashQuote := scanMySQLFilterSingleQuoted(f, i)
+				if hasBackslashQuote {
+					return fmt.Errorf("%w: backslash-quote escape is not allowed in MySQL filter; use '' instead", ErrUnsafeFilter)
+				}
+				if !closed {
+					return fmt.Errorf("%w: unterminated string literal", ErrUnsafeFilter)
+				}
+				i = nextIdx
+				continue
+			}
+			nextIdx, closed := scanFilterSingleQuoted(f, i, false)
 			if !closed {
 				return fmt.Errorf("%w: unterminated string literal", ErrUnsafeFilter)
 			}
@@ -289,6 +300,9 @@ func ValidateWhereFilter(engine model.Engine, filter string) error {
 		// Double-quoted or backtick-quoted identifiers.
 		if ch == '"' || ch == '`' {
 			quote := ch
+			if quote == '"' && engine == model.EngineMySQL {
+				return fmt.Errorf("%w: double quotes are not allowed in MySQL filter; use single quotes for strings and backticks for identifiers", ErrUnsafeFilter)
+			}
 			if quote == '`' && engine == model.EnginePostgres {
 				return fmt.Errorf("%w: backtick quoting is not allowed in PostgreSQL filter", ErrUnsafeFilter)
 			}
@@ -384,6 +398,28 @@ func scanFilterSingleQuoted(f string, start int, allowBackslash bool) (nextIdx i
 		i++
 	}
 	return n, false
+}
+
+// scanMySQLFilterSingleQuoted scans a MySQL single-quoted literal with standard ” escaping
+// while explicitly rejecting any backslash-quote sequence (\') to prevent divergence under
+// ANSI/NO_BACKSLASH_ESCAPES vs default MySQL sql_mode.
+func scanMySQLFilterSingleQuoted(f string, start int) (nextIdx int, closed bool, hasBackslashQuote bool) {
+	n := len(f)
+	i := start + 1
+	for i < n {
+		if f[i] == '\\' && i+1 < n && f[i+1] == '\'' {
+			return n, false, true
+		}
+		if f[i] == '\'' {
+			if i+1 < n && f[i+1] == '\'' {
+				i += 2
+				continue
+			}
+			return i + 1, true, false
+		}
+		i++
+	}
+	return n, false, false
 }
 
 func isDollarQuoteStart(s string, pos int) bool {

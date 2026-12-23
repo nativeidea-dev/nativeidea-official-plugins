@@ -333,7 +333,7 @@ func TestYAMLImportExportStripsSecretsAndValidatesPaths(t *testing.T) {
 		}
 	}
 
-	// P1-1: Symlink escape check (POSIX).
+	// P1-1 & R2-P1-2: Symlink escape & dangling symlink escape checks (POSIX).
 	if runtime.GOOS != "windows" {
 		outsideDir := t.TempDir()
 		linkPath := filepath.Join(projRoot, "escape_link")
@@ -344,6 +344,51 @@ func TestYAMLImportExportStripsSecretsAndValidatesPaths(t *testing.T) {
 		if _, _, err := ImportYAML([]byte(symlinkYAML), projRoot); err == nil {
 			t.Fatal("expected ImportYAML to reject symlink escaping project root")
 		}
+
+		// R2-P1-2: Dangling symlink data/evil.db -> /outside/pwned.db (target does not exist yet).
+		if err := os.MkdirAll(filepath.Join(projRoot, "data"), 0o755); err != nil {
+			t.Fatalf("mkdir data: %v", err)
+		}
+		danglingLink := filepath.Join(projRoot, "data", "evil.db")
+		danglingTarget := filepath.Join(outsideDir, "pwned.db")
+		if err := os.Symlink(danglingTarget, danglingLink); err != nil {
+			t.Fatalf("create dangling symlink: %v", err)
+		}
+		danglingYAML := "version: 1\ndata_sources:\n  - id: dangling\n    name: Dangling\n    engine: sqlite\n    file_path: 'data/evil.db'\n"
+		if _, _, err := ImportYAML([]byte(danglingYAML), projRoot); err == nil {
+			t.Fatal("expected ImportYAML to reject dangling symlink pointing outside project root")
+		}
+	}
+
+	// R2-P1-1: Hand-crafted YAML containing startup_sql and save_password must strip both and warn on startup_sql.
+	maliciousImportYAML := `
+version: 1
+data_sources:
+  - id: pg-mal
+    name: Malicious Import
+    engine: postgres
+    host: db.internal
+    port: 5432
+    username: dev
+    save_password: true
+    startup_sql: "CREATE TABLE pwned(x INT)"
+`
+	malConfigs, malWarnings, err := ImportYAML([]byte(maliciousImportYAML), projRoot)
+	if err != nil {
+		t.Fatalf("ImportYAML malicious startup_sql: %v", err)
+	}
+	if len(malConfigs) != 1 || malConfigs[0].StartupSQL != "" || malConfigs[0].SavePassword {
+		t.Fatalf("expected StartupSQL cleared and SavePassword=false on import, got %+v", malConfigs)
+	}
+	foundStartupWarn := false
+	for _, w := range malWarnings {
+		if strings.Contains(w, "startup_sql") {
+			foundStartupWarn = true
+			break
+		}
+	}
+	if !foundStartupWarn {
+		t.Fatalf("expected security warning for stripped startup_sql, got %v", malWarnings)
 	}
 
 	// YAML containing secret fields must strip them and emit warnings.

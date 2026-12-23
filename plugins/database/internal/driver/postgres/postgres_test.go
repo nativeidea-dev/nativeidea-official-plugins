@@ -224,12 +224,13 @@ func (r *fakeRows) Values() ([]any, error) {
 }
 
 type fakePGConn struct {
-	roState        string
-	setROExecCount int
-	cancelCalled   bool
-	closed         bool
-	typeMap        *pgtype.Map
-	queryFn        func(sql string) (pgRows, error)
+	roState         string
+	setROExecCount  int
+	cancelCalled    bool
+	onCancelRequest func()
+	closed          bool
+	typeMap         *pgtype.Map
+	queryFn         func(sql string) (pgRows, error)
 }
 
 func (c *fakePGConn) Query(_ context.Context, sql string, _ ...any) (pgRows, error) {
@@ -260,6 +261,9 @@ func (c *fakePGConn) BeginTx(_ context.Context, _ pgx.TxOptions) (pgTx, error) {
 
 func (c *fakePGConn) CancelRequest(_ context.Context) error {
 	c.cancelCalled = true
+	if c.onCancelRequest != nil {
+		c.onCancelRequest()
+	}
 	return nil
 }
 
@@ -354,14 +358,36 @@ func TestSessionReadOnlyVerificationCancelAndQueryScanning(t *testing.T) {
 		t.Fatalf("expected ErrReadOnly for non-read-only StartupSQL, got %v", err)
 	}
 
-	// Cancel invokes server-side CancelRequest while open, and is a safe no-op after Close.
+	// R2-P2-3: IntrospectTables rejects NUL byte in schema up front.
+	if _, err := sess.IntrospectTables(ctx, "pub\x00lic"); err == nil {
+		t.Fatal("expected IntrospectTables to reject schema containing NUL byte")
+	}
+
+	// R2-P2-3: Cancel sends server-side CancelRequest BEFORE cancelling local active contexts.
+	order := []string{}
+	localCtx, done := sess.withCancel(ctx)
+	defer done()
+	mc.onCancelRequest = func() {
+		if localCtx.Err() != nil {
+			t.Error("local context was cancelled before CancelRequest completed")
+		}
+		order = append(order, "cancel_request")
+	}
 	if err := sess.Cancel(ctx); err != nil || !mc.cancelCalled {
 		t.Fatalf("Cancel failed: called=%v err=%v", mc.cancelCalled, err)
 	}
+	if localCtx.Err() == nil {
+		t.Fatal("expected local context to be cancelled after CancelRequest")
+	}
+	if len(order) != 1 || order[0] != "cancel_request" {
+		t.Fatalf("unexpected cancel order: %v", order)
+	}
+
 	if err := sess.Close(); err != nil || !mc.closed {
 		t.Fatalf("Close failed: closed=%v err=%v", mc.closed, err)
 	}
 	mc.cancelCalled = false
+	mc.onCancelRequest = nil
 	if err := sess.Cancel(ctx); err != nil || mc.cancelCalled {
 		t.Fatalf("Cancel after Close should be no-op: called=%v err=%v", mc.cancelCalled, err)
 	}

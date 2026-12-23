@@ -39,7 +39,8 @@ func TestBuildDSNAndZeroGlobalLeakOnOpenFailure(t *testing.T) {
 		}
 	}
 
-	// BuildDSN with ReadOnly=true includes transaction_read_only=1.
+	// R2-P2-1: BuildDSN with ReadOnly=true must NOT inject MySQL 8-only transaction_read_only=1 param
+	// (version-compatible read-only enforcement happens via SET SESSION TRANSACTION READ ONLY on pinned *sql.Conn).
 	roDSN, err := BuildDSN(driver.ConnectOptions{
 		Config: model.DataSourceConfig{
 			ID:       "my-ro-dsn",
@@ -55,8 +56,8 @@ func TestBuildDSNAndZeroGlobalLeakOnOpenFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildDSN ro: %v", err)
 	}
-	if !strings.Contains(roDSN, "transaction_read_only=1") {
-		t.Fatalf("expected transaction_read_only=1 in read-only MySQL DSN: %s", roDSN)
+	if strings.Contains(roDSN, "transaction_read_only=") {
+		t.Fatalf("DSN should not hardcode transaction_read_only for MySQL 5.7/MariaDB compatibility: %s", roDSN)
 	}
 
 	// Verify Open failure with custom DialContext + custom TLS deregisters both cleanly (zero global leak).
@@ -261,6 +262,11 @@ func TestMySQLSessionReadOnlyKillQueryAndDDL(t *testing.T) {
 	schemas, err := sess.IntrospectSchemas(ctx)
 	if err != nil || len(schemas) != 2 || !schemas[0].IsDefault || schemas[0].Name != "shop" {
 		t.Fatalf("unexpected schemas: %+v err=%v", schemas, err)
+	}
+
+	// R2-P2-3: IntrospectTables rejects NUL byte in schema name up front.
+	if _, err := sess.IntrospectTables(ctx, "shop\x00evil"); err == nil {
+		t.Fatal("expected IntrospectTables to reject schema containing NUL byte")
 	}
 
 	ddl, err := sess.TableDDL(ctx, "shop", "users")

@@ -185,23 +185,26 @@ func classifyWithCTE(tokens []sqlToken, engine model.Engine) Classification {
 		if t.kind == tokSymbol && t.text == "(" {
 			depth++
 			if depth == 1 {
-				// Find matching closing ')' for this CTE body.
 				bodyEnd := findMatchingRParen(tokens, i)
-				bodyTokens := tokens[i+1 : bodyEnd]
-				bodyCls := classifyCTEBody(bodyTokens, engine)
-				if !bodyCls.IsReadOnly {
-					cteWriteFound = true
-					if cteWriteKind == KindRead {
-						cteWriteKind = bodyCls.Kind
-						cteWriteVerb = bodyCls.PrimaryVerb
+				// Only inspect CTE query bodies introduced by AS [NOT] [MATERIALIZED] (...);
+				// skip CTE column lists such as WITH a(id, name) AS (SELECT 1, 'x').
+				if isCTEBodyOpen(tokens, i) {
+					bodyTokens := tokens[i+1 : bodyEnd]
+					bodyCls := classifyCTEBody(bodyTokens, engine)
+					if !bodyCls.IsReadOnly {
+						cteWriteFound = true
+						if cteWriteKind == KindRead {
+							cteWriteKind = bodyCls.Kind
+							cteWriteVerb = bodyCls.PrimaryVerb
+						}
 					}
-				}
-				if bodyCls.IsDestructive {
-					cteDestructive = true
-					if cteDestructiveReason == "" {
-						cteDestructiveReason = bodyCls.DestructiveReason
-					} else if bodyCls.DestructiveReason != "" && !strings.Contains(cteDestructiveReason, bodyCls.DestructiveReason) {
-						cteDestructiveReason += "; " + bodyCls.DestructiveReason
+					if bodyCls.IsDestructive {
+						cteDestructive = true
+						if cteDestructiveReason == "" {
+							cteDestructiveReason = bodyCls.DestructiveReason
+						} else if bodyCls.DestructiveReason != "" && !strings.Contains(cteDestructiveReason, bodyCls.DestructiveReason) {
+							cteDestructiveReason += "; " + bodyCls.DestructiveReason
+						}
 					}
 				}
 				i = bodyEnd
@@ -280,6 +283,27 @@ func classifyCTEBody(bodyTokens []sqlToken, engine model.Engine) Classification 
 		}
 	}
 	return cls
+}
+
+func isCTEBodyOpen(tokens []sqlToken, openIdx int) bool {
+	if openIdx <= 0 {
+		return false
+	}
+	prev := tokens[openIdx-1]
+	if prev.kind == tokWord && prev.upper == "AS" {
+		return true
+	}
+	// PostgreSQL / SQLite: AS [NOT] MATERIALIZED (...)
+	if prev.kind == tokWord && prev.upper == "MATERIALIZED" {
+		if openIdx >= 2 && tokens[openIdx-2].kind == tokWord && tokens[openIdx-2].upper == "AS" {
+			return true
+		}
+		if openIdx >= 3 && tokens[openIdx-2].kind == tokWord && tokens[openIdx-2].upper == "NOT" &&
+			tokens[openIdx-3].kind == tokWord && tokens[openIdx-3].upper == "AS" {
+			return true
+		}
+	}
+	return false
 }
 
 func findMatchingRParen(tokens []sqlToken, openIdx int) int {

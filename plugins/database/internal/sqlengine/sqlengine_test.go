@@ -81,6 +81,9 @@ func TestClassifyReadOnlyAndDestructive(t *testing.T) {
 	}{
 		{"select", model.EnginePostgres, "SELECT * FROM users WHERE id = 1", true, false, "SELECT"},
 		{"cte select", model.EnginePostgres, "WITH active AS (SELECT * FROM users) SELECT * FROM active", true, false, "SELECT"},
+		{"cte select with column list", model.EnginePostgres, "WITH a(id) AS (SELECT 1) SELECT * FROM a", true, false, "SELECT"},
+		{"cte select materialized with column list", model.EnginePostgres, "WITH a(id, name) AS MATERIALIZED (SELECT 1, 'x') SELECT * FROM a", true, false, "SELECT"},
+		{"cte delete with column list", model.EnginePostgres, "WITH a(id) AS (DELETE FROM users RETURNING id) SELECT * FROM a", false, true, "DELETE"},
 		{"select into", model.EnginePostgres, "SELECT * INTO backup_users FROM users", false, false, "SELECT"},
 		{"pg set_config", model.EnginePostgres, "SELECT set_config('default_transaction_read_only', 'off', false)", false, false, "SELECT"},
 		{"pg schema qualified set_config", model.EnginePostgres, "SELECT pg_catalog.set_config('default_transaction_read_only', 'off', false)", false, false, "SELECT"},
@@ -428,5 +431,35 @@ func TestCompletionAndHoverAliasAwareAndEscapedIdents(t *testing.T) {
 	hoverTbl, ok := Hover(catalog, model.EnginePostgres, q4, offAlias)
 	if !ok || !strings.Contains(hoverTbl.Markdown, "public.users") || !strings.Contains(hoverTbl.Markdown, "Registered user accounts") {
 		t.Fatalf("unexpected alias hover: ok=%v info=%+v", ok, hoverTbl)
+	}
+
+	// R2-P2-3: Doubled-quote qualifier `"my""users".em` and hover on `"my""users".email`.
+	quotedCatalog := &model.SchemaCatalog{
+		DataSourceID: "ds-q",
+		Engine:       model.EnginePostgres,
+		Schemas: []model.SchemaInfo{{
+			Name:      "public",
+			IsDefault: true,
+			Tables: []model.TableInfo{{
+				Schema: "public",
+				Name:   `my"users`,
+				Kind:   model.TableKindTable,
+				Columns: []model.ColumnInfo{
+					{Name: "email", DataType: "text", Nullable: false},
+				},
+			}},
+		}},
+	}
+	qQuoted := `SELECT "my""users".em FROM "my""users"`
+	offQ := strings.Index(qQuoted, `.em`) + len(`.em`)
+	qItems := Complete(quotedCatalog, model.EnginePostgres, qQuoted, offQ)
+	if len(qItems) != 1 || qItems[0].Label != "email" {
+		t.Fatalf("doubled-quote qualifier completion = %+v, want [email]", qItems)
+	}
+	qHoverSQL := `SELECT "my""users".email FROM "my""users"`
+	offQH := strings.Index(qHoverSQL, `.email`) + 2
+	qHover, ok := Hover(quotedCatalog, model.EnginePostgres, qHoverSQL, offQH)
+	if !ok || !strings.Contains(qHover.Markdown, `my"users.email`) {
+		t.Fatalf("doubled-quote qualifier hover: ok=%v info=%+v", ok, qHover)
 	}
 }

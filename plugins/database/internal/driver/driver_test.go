@@ -215,12 +215,24 @@ func TestValidateWhereFilterDialectAwareAndNULIdentifiers(t *testing.T) {
 		}
 	}
 
-	// Valid backslash-escaped quote inside PostgreSQL E'...' and MySQL '...'.
+	// Valid backslash-escaped quote inside PostgreSQL E'...' and standard '' escaping on MySQL.
 	if err := ValidateWhereFilter(model.EnginePostgres, `name = E'O\'Reilly' AND active = true`); err != nil {
 		t.Errorf("postgres E'...' escaped quote should be valid: %v", err)
 	}
-	if err := ValidateWhereFilter(model.EngineMySQL, `name = 'O\'Reilly' AND active = 1`); err != nil {
-		t.Errorf("mysql backslash-escaped quote should be valid: %v", err)
+	if err := ValidateWhereFilter(model.EngineMySQL, "name = 'O''Reilly' AND `status` = 'ok'"); err != nil {
+		t.Errorf("mysql standard '' quote and backtick identifier should be valid: %v", err)
+	}
+
+	// R2-P0-1: MySQL MUST reject double quotes and backslash-quote escapes regardless of NO_BACKSLASH_ESCAPES.
+	for _, myAttack := range []string{
+		`name = "a\"" ) UNION SELECT 1 #"`,
+		`name = 'a\' ) UNION SELECT 1 #'`,
+		`name = 'a\'`,
+		`name = "alice"`,
+	} {
+		if err := ValidateWhereFilter(model.EngineMySQL, myAttack); err == nil {
+			t.Errorf("MySQL ValidateWhereFilter MUST reject %q", myAttack)
+		}
 	}
 
 	// P0-1: Reject PostgreSQL dollar-quoting, subqueries (SELECT/WITH), comments, and statement separators.

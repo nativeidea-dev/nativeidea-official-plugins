@@ -420,6 +420,9 @@ func (s *Session) IntrospectSchemas(ctx context.Context) ([]model.SchemaInfo, er
 
 // IntrospectTables lists tables, views, and materialized views in schema.
 func (s *Session) IntrospectTables(ctx context.Context, schema string) ([]model.TableInfo, error) {
+	if strings.ContainsRune(schema, '\x00') {
+		return nil, errors.New("schema identifier must not contain null byte")
+	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 
@@ -1029,7 +1032,7 @@ func (s *Session) InTransaction() bool {
 	return s.tx != nil
 }
 
-// Cancel sends a PostgreSQL server-side CancelRequest and cancels all active local query contexts.
+// Cancel sends a PostgreSQL server-side CancelRequest first, then cancels all active local query contexts.
 func (s *Session) Cancel(ctx context.Context) error {
 	s.cancelMu.Lock()
 	if s.closed {
@@ -1042,10 +1045,11 @@ func (s *Session) Cancel(ctx context.Context) error {
 	}
 	s.cancelMu.Unlock()
 
+	err := s.conn.CancelRequest(ctx)
 	for _, fn := range cancels {
 		fn()
 	}
-	return s.conn.CancelRequest(ctx)
+	return err
 }
 
 // Close closes any open transaction and the underlying PostgreSQL connection.

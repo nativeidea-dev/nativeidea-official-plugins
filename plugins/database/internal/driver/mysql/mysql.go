@@ -66,12 +66,6 @@ func BuildConfig(opts driver.ConnectOptions, dialKey, tlsKey string) (*gomysql.C
 	mc.InterpolateParams = false
 	mc.MultiStatements = false
 
-	if cfg.ReadOnly {
-		mc.Params = map[string]string{
-			"transaction_read_only": "1",
-		}
-	}
-
 	mode := strings.ToLower(strings.TrimSpace(cfg.SSL.Mode))
 	switch {
 	case tlsKey != "":
@@ -479,6 +473,9 @@ func (s *Session) resolveSchema(schema string) string {
 
 // IntrospectTables lists tables and views in schema.
 func (s *Session) IntrospectTables(ctx context.Context, schema string) ([]model.TableInfo, error) {
+	if strings.ContainsRune(schema, '\x00') {
+		return nil, errors.New("schema identifier must not contain null byte")
+	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	if err := s.ensureConnLocked(ctx); err != nil {

@@ -347,18 +347,10 @@ func analyzeCursorContext(sql string, offset int, engine model.Engine) (qualifie
 	qEnd := pStart
 	if qEnd > 0 && before[qEnd-1] == '.' {
 		qEnd--
-		qStart := qEnd
-		if qStart > 0 && (before[qStart-1] == '"' || before[qStart-1] == '`') {
-			quote := before[qStart-1]
-			qStart--
-			for qStart > 0 && before[qStart-1] != quote {
-				qStart--
-			}
-			if qStart > 0 {
-				qStart--
-			}
-			qualifier = unquoteIdent(before[qStart:qEnd])
+		if ident, ok := scanBackwardQuotedIdent(before, qEnd); ok {
+			qualifier = ident
 		} else {
+			qStart := qEnd
 			for qStart > 0 && isSQLIdentByte(before[qStart-1]) {
 				qStart--
 			}
@@ -417,18 +409,10 @@ func identAtOffset(sql string, offset int) (qualifier, word string) {
 	}
 	if qPos > 0 && sql[qPos-1] == '.' {
 		qEnd := qPos - 1
-		qStart := qEnd
-		if qStart > 0 && (sql[qStart-1] == '"' || sql[qStart-1] == '`') {
-			quote := sql[qStart-1]
-			qStart--
-			for qStart > 0 && sql[qStart-1] != quote {
-				qStart--
-			}
-			if qStart > 0 {
-				qStart--
-			}
-			qualifier = unquoteIdent(sql[qStart:qEnd])
+		if ident, ok := scanBackwardQuotedIdent(sql, qEnd); ok {
+			qualifier = ident
 		} else {
+			qStart := qEnd
 			for qStart > 0 && isSQLIdentByte(sql[qStart-1]) {
 				qStart--
 			}
@@ -436,6 +420,31 @@ func identAtOffset(sql string, offset int) (qualifier, word string) {
 		}
 	}
 	return qualifier, word
+}
+
+// scanBackwardQuotedIdent scans backward from end over a double-quoted or backtick-quoted
+// identifier, properly handling doubled escape quotes such as `"a""b"` or “ `a“b` “.
+func scanBackwardQuotedIdent(s string, end int) (string, bool) {
+	if end < 2 {
+		return "", false
+	}
+	quote := s[end-1]
+	if quote != '"' && quote != '`' {
+		return "", false
+	}
+	i := end - 2
+	for i >= 0 {
+		if s[i] == quote {
+			if i > 0 && s[i-1] == quote {
+				// Doubled escape quote inside identifier; skip both.
+				i -= 2
+				continue
+			}
+			return unquoteIdent(s[i:end]), true
+		}
+		i--
+	}
+	return "", false
 }
 
 func unquoteIdent(s string) string {

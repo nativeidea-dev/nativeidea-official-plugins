@@ -109,6 +109,11 @@ func ImportYAML(data []byte, projectRoot string) ([]model.DataSourceConfig, []st
 	out := make([]model.DataSourceConfig, 0, len(doc.DataSources))
 	for _, cfg := range doc.DataSources {
 		cfg.ApplyDefaults()
+		if strings.TrimSpace(cfg.StartupSQL) != "" {
+			warnings = append(warnings, fmt.Sprintf("stripped startup_sql from imported data source %q for safety", cfg.ID))
+			cfg.StartupSQL = ""
+		}
+		cfg.SavePassword = false
 		if err := validateImportedConfig(&cfg, projectRoot); err != nil {
 			return nil, warnings, fmt.Errorf("invalid imported data source %q: %w", cfg.ID, err)
 		}
@@ -290,7 +295,7 @@ func ensureWithinProjectRoot(projectRoot, relPath string) error {
 }
 
 // evalSymlinksWithMissingTail resolves symlinks on the deepest existing ancestor of path
-// and re-attaches the non-existent tail components cleanly.
+// and re-attaches non-existent tail components cleanly. Dangling symlinks are explicitly rejected.
 func evalSymlinksWithMissingTail(path string) (string, error) {
 	curr := filepath.Clean(path)
 	var tail []string
@@ -304,6 +309,10 @@ func evalSymlinksWithMissingTail(path string) (string, error) {
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return "", err
+		}
+		// Detect dangling symlinks (the link itself exists even though its target does not).
+		if info, lerr := os.Lstat(curr); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("dangling symlink %q is not allowed", curr)
 		}
 		parent := filepath.Dir(curr)
 		if parent == curr {
