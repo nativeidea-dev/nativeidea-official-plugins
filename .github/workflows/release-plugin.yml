@@ -14,6 +14,7 @@ on:
         options:
           - nativevim
           - mybatisx
+          - database
       version:
         description: "Release semver version without leading v (e.g. 0.1.0)"
         required: true
