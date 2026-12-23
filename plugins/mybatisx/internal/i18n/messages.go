@@ -300,6 +300,27 @@ func (m Messages) SQLLogBtnClear() string {
 	return "Clear"
 }
 
+func (m Messages) SQLLogBtnOpenInConsole() string {
+	if m.zh {
+		return "在数据库控制台打开"
+	}
+	return "Open in Database Console"
+}
+
+func (m Messages) SQLLogMenuCopySQL() string {
+	if m.zh {
+		return "复制 SQL"
+	}
+	return "Copy SQL"
+}
+
+func (m Messages) SQLLogDatabasePluginUnavailable() string {
+	if m.zh {
+		return "未安装官方 Database 插件，无法打开数据库控制台"
+	}
+	return "Official Database plugin is not installed"
+}
+
 // --- Phase 2: Offline Code Generator ---
 
 func (m Messages) GenDialogDDLTitle() string {

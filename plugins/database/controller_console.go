@@ -14,6 +14,7 @@ import (
 
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/assets"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/driver"
+	redisdrv "github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/driver/redis"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/i18n"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/model"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/sqlengine"
@@ -35,7 +36,7 @@ func (c *databaseController) handleOpenConsoleWithSQL(ev pluginapi.ActionInvokeE
 	}
 	dsID := strings.TrimSpace(args.DataSourceID)
 	if dsID == "" {
-		dsID = c.resolveDefaultDataSourceID()
+		dsID = c.resolveDefaultSQLDataSourceID()
 	}
 	if dsID == "" {
 		return pluginapi.ActionInvokeResult{OK: false, Message: errNoDataSource.Error()}, nil
@@ -46,6 +47,46 @@ func (c *databaseController) handleOpenConsoleWithSQL(ev pluginapi.ActionInvokeE
 	return pluginapi.ActionInvokeResult{OK: true}, nil
 }
 
+// resolveDefaultSQLDataSourceID prefers a SQL data source (active, selected, or first SQL DS)
+// before falling back to any configured data source. Used by SQL handoffs such as MybatisX.
+func (c *databaseController) resolveDefaultSQLDataSourceID() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	findSQLByID := func(id string) string {
+		if id == "" {
+			return ""
+		}
+		for _, ds := range c.dataSources {
+			if ds.ID == id && ds.Engine.IsSQL() {
+				return ds.ID
+			}
+		}
+		return ""
+	}
+
+	if id := findSQLByID(c.activeDSID); id != "" {
+		return id
+	}
+	if ref := ui.ParseExplorerNodeID(c.explorerSelected); ref.DataSourceID != "" {
+		if id := findSQLByID(ref.DataSourceID); id != "" {
+			return id
+		}
+	}
+	for _, ds := range c.dataSources {
+		if ds.Engine.IsSQL() {
+			return ds.ID
+		}
+	}
+	if c.activeDSID != "" {
+		return c.activeDSID
+	}
+	if len(c.dataSources) > 0 {
+		return c.dataSources[0].ID
+	}
+	return ""
+}
+
 func (c *databaseController) nextConsoleSeq(dsID string) int64 {
 	var maxExisting int64
 	if c.store != nil {
@@ -53,8 +94,9 @@ func (c *databaseController) nextConsoleSeq(dsID string) int64 {
 		if entries, err := os.ReadDir(consoleDir); err == nil {
 			for _, ent := range entries {
 				name := ent.Name()
-				if strings.HasPrefix(name, "console_") && strings.HasSuffix(name, ".sql") {
-					numStr := strings.TrimSuffix(strings.TrimPrefix(name, "console_"), ".sql")
+				if strings.HasPrefix(name, "console_") && (strings.HasSuffix(name, ".sql") || strings.HasSuffix(name, ".redis")) {
+					numStr := strings.TrimPrefix(name, "console_")
+					numStr = strings.TrimSuffix(strings.TrimSuffix(numStr, ".sql"), ".redis")
 					if n, err := strconv.ParseInt(numStr, 10, 64); err == nil && n > maxExisting {
 						maxExisting = n
 					}
@@ -84,7 +126,13 @@ func (c *databaseController) openQueryConsole(dsID, initialSQL string) error {
 	}
 
 	seq := c.nextConsoleSeq(ds.ID)
-	relPersistPath := filepath.ToSlash(filepath.Join("consoles", ds.ID, fmt.Sprintf("console_%d.sql", seq)))
+	ext := ".sql"
+	langID := "sql"
+	if ds.Engine == model.EngineRedis {
+		ext = ".redis"
+		langID = "redis"
+	}
+	relPersistPath := filepath.ToSlash(filepath.Join("consoles", ds.ID, fmt.Sprintf("console_%d%s", seq, ext)))
 	if c.store != nil {
 		absPath := filepath.Join(c.store.DataDir(), filepath.FromSlash(relPersistPath))
 		if err := os.MkdirAll(filepath.Dir(absPath), store.DirPerm); err == nil && initialSQL != "" {
@@ -93,12 +141,12 @@ func (c *databaseController) openQueryConsole(dsID, initialSQL string) error {
 	}
 
 	docID := fmt.Sprintf("console:%s:%d", ds.ID, seq)
-	title := fmt.Sprintf("console_%d.sql (%s)", seq, ds.Name)
+	title := fmt.Sprintf("console_%d%s (%s)", seq, ext, ds.Name)
 
 	resp, err := c.client.OpenVirtualDocument(pluginapi.OpenVirtualDocumentRequest{
 		ID:          docID,
 		Title:       title,
-		LanguageID:  "sql",
+		LanguageID:  langID,
 		Content:     initialSQL,
 		ReadOnly:    false,
 		PersistPath: relPersistPath,
@@ -240,9 +288,13 @@ func (c *databaseController) buildSQLToolbarItems(docID string) []pluginapi.View
 
 	activeName := ""
 	readOnly := false
+	var engine model.Engine
+	var colorTag string
 	if activeDS != nil {
 		activeName = activeDS.Name
 		readOnly = activeDS.ReadOnly
+		engine = activeDS.Engine
+		colorTag = activeDS.ColorTag
 		if txMode == "" {
 			txMode = activeDS.TxMode
 		}
@@ -251,6 +303,8 @@ func (c *databaseController) buildSQLToolbarItems(docID string) []pluginapi.View
 	return ui.BuildConsoleToolbar(ui.ConsoleToolbarState{
 		DataSourceOptions: sortedDataSourceNames(dsList),
 		ActiveDataSource:  activeName,
+		Engine:            engine,
+		ColorTag:          colorTag,
 		SchemaOptions:     schemaOpts,
 		ActiveSchema:      schema,
 		TxMode:            txMode,
@@ -265,10 +319,16 @@ func (c *databaseController) refreshSQLToolbar(docID string) {
 	if c.client == nil {
 		return
 	}
+	items := c.buildSQLToolbarItems(docID)
 	_, _ = c.client.SetEditorToolbar(pluginapi.SetEditorToolbarRequest{
 		ID:         ui.EditorToolbarSQLID,
 		LanguageID: "sql",
-		Items:      c.buildSQLToolbarItems(docID),
+		Items:      items,
+	}, c.handleConsoleToolbarEvent)
+	_, _ = c.client.SetEditorToolbar(pluginapi.SetEditorToolbarRequest{
+		ID:         ui.EditorToolbarRedisID,
+		LanguageID: "redis",
+		Items:      items,
 	}, c.handleConsoleToolbarEvent)
 }
 
@@ -417,19 +477,39 @@ func (c *databaseController) refreshGutterMarkers(path, docID, text string) {
 	if ds, ok := c.getDataSource(dsID); ok {
 		engine = ds.Engine
 	}
+	if !engine.IsSQL() && engine != model.EngineRedis {
+		return
+	}
 
-	spans := sqlengine.SplitStatements(text, engine)
-	markers := make([]pluginapi.GutterMarker, 0, len(spans))
 	msg := c.messages()
-	for i, sp := range spans {
-		markers = append(markers, pluginapi.GutterMarker{
-			ID:      fmt.Sprintf("sql_stmt_%d_%d", sp.StartLine, i),
-			Line:    sp.StartLine,
-			IconSVG: assets.GutterRunSVG,
-			Tooltip: msg.T(i18n.KeyConsoleGutterRun),
-			Group:   "database_run",
-			Payload: strconv.Itoa(sp.StartByte),
-		})
+	var markers []pluginapi.GutterMarker
+	if engine == model.EngineRedis {
+		if spans, err := redisdrv.SplitCommandSpans(text); err == nil {
+			markers = make([]pluginapi.GutterMarker, 0, len(spans))
+			for i, sp := range spans {
+				markers = append(markers, pluginapi.GutterMarker{
+					ID:      fmt.Sprintf("redis_cmd_%d_%d", sp.StartLine, i),
+					Line:    sp.StartLine,
+					IconSVG: assets.GutterRunSVG,
+					Tooltip: msg.T(i18n.KeyRedisGutterRun),
+					Group:   "database_run",
+					Payload: strconv.Itoa(sp.StartByte),
+				})
+			}
+		}
+	} else {
+		spans := sqlengine.SplitStatements(text, engine)
+		markers = make([]pluginapi.GutterMarker, 0, len(spans))
+		for i, sp := range spans {
+			markers = append(markers, pluginapi.GutterMarker{
+				ID:      fmt.Sprintf("sql_stmt_%d_%d", sp.StartLine, i),
+				Line:    sp.StartLine,
+				IconSVG: assets.GutterRunSVG,
+				Tooltip: msg.T(i18n.KeyConsoleGutterRun),
+				Group:   "database_run",
+				Payload: strconv.Itoa(sp.StartByte),
+			})
+		}
 	}
 
 	_, _ = c.client.SetGutterMarkers(pluginapi.SetGutterMarkersRequest{
@@ -453,6 +533,18 @@ func (c *databaseController) handleGutterClick(ev pluginapi.GutterMarkerClickEve
 	ds, ok := c.getDataSource(dsID)
 	if !ok {
 		c.showErrorBalloon(errNoDataSource.Error())
+		return nil
+	}
+	if ds.Engine == model.EngineRedis {
+		sp, found, cerr := redisdrv.CommandAtOffset(doc.Text, startByte)
+		if cerr != nil {
+			c.showErrorBalloon(cerr.Error())
+			return nil
+		}
+		if !found || strings.TrimSpace(sp.Raw) == "" {
+			return nil
+		}
+		c.executeStatementsGuarded(ds, doc.ID, doc.Path, []string{sp.Raw}, false)
 		return nil
 	}
 	span, ok := sqlengine.StatementAtOffset(doc.Text, ds.Engine, startByte)
@@ -502,6 +594,40 @@ func (c *databaseController) executeDocSnapshot(doc *pluginapi.EditorDocumentSna
 	}
 
 	var stmts []string
+	if ds.Engine == model.EngineRedis {
+		var spans []redisdrv.CommandSpan
+		var perr error
+		if selText := extractSelectedText(doc); strings.TrimSpace(selText) != "" {
+			spans, perr = redisdrv.SplitCommandSpans(selText)
+		} else if runAll {
+			spans, perr = redisdrv.SplitCommandSpans(doc.Text)
+		} else {
+			offset := doc.CaretOffsetUTF8
+			if offset == 0 && (doc.Caret.Line > 0 || doc.Caret.Column > 0) {
+				offset = lineColToByteOffset(doc.Text, doc.Caret.Line, doc.Caret.Column)
+			}
+			var sp redisdrv.CommandSpan
+			var found bool
+			sp, found, perr = redisdrv.CommandAtOffset(doc.Text, offset)
+			if found {
+				spans = []redisdrv.CommandSpan{sp}
+			}
+		}
+		if perr != nil {
+			c.showErrorBalloon(perr.Error())
+			return
+		}
+		for _, sp := range spans {
+			stmts = append(stmts, sp.Raw)
+		}
+		if len(stmts) == 0 {
+			c.showInfoBalloon(c.messages().T(i18n.KeyRedisNoCommand), pluginapi.SeverityWarning)
+			return
+		}
+		c.executeStatementsGuarded(ds, doc.ID, doc.Path, stmts, false)
+		return
+	}
+
 	if selText := extractSelectedText(doc); strings.TrimSpace(selText) != "" {
 		for _, sp := range sqlengine.SplitStatements(selText, ds.Engine) {
 			stmts = append(stmts, sp.SQL)
@@ -530,20 +656,56 @@ func (c *databaseController) executeDocSnapshot(doc *pluginapi.EditorDocumentSna
 
 func (c *databaseController) executeStatementsGuarded(ds model.DataSourceConfig, docID, docPath string, stmts []string, explainOnly bool) {
 	msg := c.messages()
-	combinedSQL := strings.Join(stmts, ";\n")
-	cls := sqlengine.Classify(combinedSQL, ds.Engine)
+	var combinedText string
+	var displayText string
+	var isReadOnly bool
+	var isDestructive bool
+	var destructiveReason string
+	var requiresProdConfirm bool
+	var prodWarnReason string
+	var roMsg string
+	var destrTitle string
+	var codeLang string
+
+	if ds.Engine == model.EngineRedis {
+		combinedText = strings.Join(stmts, "\n")
+		displayText = redisdrv.RedactSensitiveScript(combinedText)
+		rcls, rerr := redisdrv.ClassifyScript(combinedText)
+		if rerr != nil {
+			c.showErrorBalloon(rerr.Error())
+			return
+		}
+		isReadOnly = rcls.IsReadOnly
+		isDestructive = rcls.IsDestructive
+		destructiveReason = rcls.DestructiveReason
+		requiresProdConfirm = rcls.RequiresProdConfirmation
+		prodWarnReason = rcls.ProdWarningReason
+		roMsg = msg.T(i18n.KeyRedisReadOnlyBlocked, ds.Name)
+		destrTitle = msg.T(i18n.KeyRedisDestructiveTitle)
+		codeLang = "text"
+		explainOnly = false
+	} else {
+		combinedText = strings.Join(stmts, ";\n")
+		displayText = combinedText
+		cls := sqlengine.Classify(combinedText, ds.Engine)
+		isReadOnly = cls.IsReadOnly
+		isDestructive = cls.IsDestructive
+		destructiveReason = cls.DestructiveReason
+		roMsg = msg.T(i18n.KeySafetyReadOnlyBlocked, ds.Name)
+		destrTitle = msg.T(i18n.KeySafetyDestructiveTitle)
+		codeLang = "sql"
+	}
 
 	// 1. Read-Only enforcement guard (unless strictly EXPLAIN without ANALYZE).
-	if ds.ReadOnly && !explainOnly && !cls.IsReadOnly {
-		errMsg := msg.T(i18n.KeySafetyReadOnlyBlocked, ds.Name)
+	if ds.ReadOnly && !explainOnly && !isReadOnly {
 		c.appendExecutionLog(ui.ExecutionLogEntry{
 			Timestamp:    time.Now().Format("15:04:05"),
 			DataSource:   ds.Name,
-			SQL:          combinedSQL,
-			ErrorMessage: errMsg,
+			SQL:          displayText,
+			ErrorMessage: roMsg,
 		})
 		c.refreshOutput()
-		c.showInfoBalloon(errMsg, pluginapi.SeverityWarning)
+		c.showInfoBalloon(roMsg, pluginapi.SeverityWarning)
 		return
 	}
 
@@ -553,22 +715,27 @@ func (c *databaseController) executeStatementsGuarded(ds model.DataSourceConfig,
 		confirmDestr := c.settings.ConfirmDestructiveSQL
 		c.mu.RUnlock()
 
-		// 3. Destructive SQL confirmation guard.
-		if !explainOnly && confirmDestr && cls.IsDestructive {
-			body := msg.T(i18n.KeySafetyDestructiveBody, cls.DestructiveReason, ds.Name)
+		// 3. Destructive statement/command or production-hazardous command (e.g. KEYS on prod) confirmation guard.
+		needConfirm := !explainOnly && confirmDestr && (isDestructive || (ds.ColorTag == model.ColorTagProd && requiresProdConfirm))
+		if needConfirm {
+			reason := destructiveReason
+			if reason == "" {
+				reason = prodWarnReason
+			}
+			body := msg.T(i18n.KeySafetyDestructiveBody, reason, ds.Name)
 			if ds.ColorTag == model.ColorTagProd {
 				body = msg.T(i18n.KeySafetyDestructiveProd, ds.Name) + "\n\n" + body
 			}
 			_, _ = c.client.ShowModalDialog(pluginapi.ShowModalDialogRequest{
 				ID:      ui.DialogIDConfirmDestr,
-				Title:   msg.T(i18n.KeySafetyDestructiveTitle),
+				Title:   destrTitle,
 				Message: body,
 				Width:   520,
 				Body: &pluginapi.ViewNode{
 					ID:       "destructive_sql_preview",
 					Type:     pluginapi.NodeCode,
-					Language: "sql",
-					Value:    combinedSQL,
+					Language: codeLang,
+					Value:    displayText,
 					ReadOnly: true,
 					MaxLines: 10,
 				},
@@ -644,10 +811,14 @@ func (c *databaseController) dispatchSQLAsync(ds model.DataSourceConfig, docID, 
 
 		sess, _, err := c.ensureSession(queryCtx, ds.ID)
 		if err != nil {
+			loggedAll := strings.Join(stmts, ";\n")
+			if ds.Engine == model.EngineRedis {
+				loggedAll = redisdrv.RedactSensitiveScript(strings.Join(stmts, "\n"))
+			}
 			c.appendExecutionLog(ui.ExecutionLogEntry{
 				Timestamp:    time.Now().Format("15:04:05"),
 				DataSource:   ds.Name,
-				SQL:          strings.Join(stmts, ";\n"),
+				SQL:          loggedAll,
 				ErrorMessage: err.Error(),
 			})
 			c.refreshOutput()
@@ -677,7 +848,7 @@ func (c *databaseController) dispatchSQLAsync(ds model.DataSourceConfig, docID, 
 			return
 		}
 
-		if txMode == model.TxModeManual && !sess.InTransaction() {
+		if ds.Engine.IsSQL() && txMode == model.TxModeManual && !sess.InTransaction() {
 			_ = sess.Begin(queryCtx)
 		}
 
@@ -685,6 +856,11 @@ func (c *databaseController) dispatchSQLAsync(ds model.DataSourceConfig, docID, 
 		var newResultTabs []ui.OutputResultTab
 
 		for i, stmt := range stmts {
+			loggedStmt := stmt
+			if ds.Engine == model.EngineRedis {
+				loggedStmt = redisdrv.RedactSensitiveCommand(stmt)
+			}
+
 			start := time.Now()
 			res, qerr := sess.Query(queryCtx, stmt, driver.QueryOptions{
 				PageSize:     pageSize,
@@ -697,7 +873,7 @@ func (c *databaseController) dispatchSQLAsync(ds model.DataSourceConfig, docID, 
 				Timestamp:    time.Now().UTC(),
 				DataSourceID: ds.ID,
 				Schema:       schema,
-				SQL:          stmt,
+				SQL:          loggedStmt,
 				ElapsedMs:    elapsedMs,
 			}
 			if qerr != nil {
@@ -708,7 +884,7 @@ func (c *databaseController) dispatchSQLAsync(ds model.DataSourceConfig, docID, 
 				c.appendExecutionLog(ui.ExecutionLogEntry{
 					Timestamp:    time.Now().Format("15:04:05"),
 					DataSource:   ds.Name,
-					SQL:          stmt,
+					SQL:          loggedStmt,
 					ErrorMessage: qerr.Error(),
 				})
 				c.reloadHistoryIntoState()
@@ -716,6 +892,25 @@ func (c *databaseController) dispatchSQLAsync(ds model.DataSourceConfig, docID, 
 				_ = c.client.ShowToolWindow(ui.ToolWindowOutputID, false)
 				c.showErrorBalloon(msg.T(i18n.KeyErrQueryFailed, qerr.Error()))
 				return
+			}
+
+			// When a Redis console executes SELECT <db>, update only this console's active DB
+			// target (the underlying driver runs SELECT on an isolated conn without polluting pools).
+			if ds.Engine == model.EngineRedis {
+				if tokArgs, terr := redisdrv.TokenizeCommand(stmt); terr == nil && len(tokArgs) >= 2 && strings.EqualFold(tokArgs[0], "SELECT") {
+					if dbIdx, perr := redisdrv.ParseDBIndex(tokArgs[1]); perr == nil {
+						schema = redisdrv.FormatDBName(dbIdx)
+						c.mu.Lock()
+						if b, ok := c.consoles[docID]; ok {
+							b.Schema = schema
+						} else if docPath != "" {
+							if b, ok := c.consoles[docPath]; ok {
+								b.Schema = schema
+							}
+						}
+						c.mu.Unlock()
+					}
+				}
 			}
 
 			rowsAffected := res.AffectedRows
@@ -752,7 +947,7 @@ func (c *databaseController) dispatchSQLAsync(ds model.DataSourceConfig, docID, 
 			c.appendExecutionLog(ui.ExecutionLogEntry{
 				Timestamp:  time.Now().Format("15:04:05"),
 				DataSource: ds.Name,
-				SQL:        stmt,
+				SQL:        loggedStmt,
 				Summary:    summary,
 			})
 		}
@@ -989,6 +1184,9 @@ func (c *databaseController) formatDocument(docID string) {
 	engine := model.EnginePostgres
 	if ds, ok := c.getDataSource(dsID); ok {
 		engine = ds.Engine
+	}
+	if !engine.IsSQL() && engine != model.EngineRedis {
+		return
 	}
 	formatted := sqlengine.FormatSQL(doc.Text, engine)
 	if formatted == doc.Text {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -40,6 +41,9 @@ const (
 	actionGenerateFromDDL         = "nativeidea.mybatisx.generateFromDdl"
 	actionGenerateFromEntity      = "nativeidea.mybatisx.generateFromEntity"
 	actionReindex                 = "nativeidea.mybatisx.reindex"
+
+	// Optional cross-plugin action owned by nativeidea.database.
+	actionDatabaseOpenConsoleWithSQL = "nativeidea.database.openConsoleWithSql"
 
 	gutterNamespace    = "nativeidea.mybatisx.gutter"
 	fileIconsNamespace = "nativeidea.mybatisx.fileicons"
@@ -181,6 +185,11 @@ func (c *mybatisxController) activate() error {
 		RequiresProject: true,
 	}, c.handleReindexAction); err != nil {
 		return err
+	}
+
+	// Detect optional nativeidea.database plugin for SQL Log -> Query Console handoff.
+	if has, err := c.client.HasAction(actionDatabaseOpenConsoleWithSQL); err == nil {
+		c.sqlLog.SetHasDatabaseConsole(has.Exists)
 	}
 
 	// Register MybatisX SQL Log Tool Window & Run Output subscriber.
@@ -452,6 +461,10 @@ func (c *mybatisxController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) e
 	switch ev.Event {
 	case pluginapi.WorkspaceEventProjectOpened:
 		c.loadSettings()
+		if has, err := c.client.HasAction(actionDatabaseOpenConsoleWithSQL); err == nil {
+			c.sqlLog.SetHasDatabaseConsole(has.Exists)
+			c.refreshSQLLogView()
+		}
 		c.store.Reset(ev.ProjectRoot, ev.Trusted)
 		c.mu.Lock()
 		clear(c.openFiles)
@@ -683,7 +696,11 @@ func (c *mybatisxController) handleRunOutput(ev pluginapi.RunOutputEvent) error 
 func (c *mybatisxController) handleSQLLogViewEvent(ev pluginapi.ViewEvent) error {
 	settings := c.currentSettings()
 	msg := i18n.New(settings.Locale)
-	switch ev.ActionID {
+	act := ev.ActionID
+	if ev.EventType == pluginapi.ViewEventContextMenu && ev.MenuItemID != "" {
+		act = ev.MenuItemID
+	}
+	switch act {
 	case sqllog.ViewActionClear:
 		c.sqlLog.Clear()
 		c.refreshSQLLogView()
@@ -743,8 +760,43 @@ func (c *mybatisxController) handleSQLLogViewEvent(ev pluginapi.ViewEvent) error
 				Severity: pluginapi.SeveritySuccess,
 			})
 		}
+	case sqllog.ViewActionOpenLatestInConsole:
+		if entry, ok := c.sqlLog.LatestVisible(); ok {
+			return c.openSQLInDatabaseConsole(entry.RestoredSQL)
+		}
+	case sqllog.ViewActionOpenEntryInConsole:
+		id := ev.Payload
+		if id == "" {
+			id = ev.ItemID
+		}
+		if entry, ok := c.sqlLog.EntryByID(id); ok {
+			return c.openSQLInDatabaseConsole(entry.RestoredSQL)
+		}
 	}
 	return nil
+}
+
+func (c *mybatisxController) openSQLInDatabaseConsole(sqlText string) error {
+	msg := i18n.New(c.currentSettings().Locale)
+	has, err := c.client.HasAction(actionDatabaseOpenConsoleWithSQL)
+	if err != nil || !has.Exists {
+		_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
+			Title:    mybatisxPluginName,
+			Body:     msg.SQLLogDatabasePluginUnavailable(),
+			Severity: pluginapi.SeverityWarning,
+		})
+		return nil
+	}
+	argsBytes, err := json.Marshal(map[string]string{"sql": sqlText})
+	if err != nil {
+		return err
+	}
+	_, err = c.client.ExecuteActionWithArgs(pluginapi.ExecuteActionRequest{
+		ActionID: actionDatabaseOpenConsoleWithSQL,
+		Scope:    "workbench",
+		Args:     argsBytes,
+	})
+	return err
 }
 
 func (c *mybatisxController) openPasteSQLLogDialog() error {

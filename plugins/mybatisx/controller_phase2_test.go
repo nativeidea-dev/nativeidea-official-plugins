@@ -381,3 +381,110 @@ func TestPhase2EntityGeneratorRestrictedModeAndSQLLogDialogs(t *testing.T) {
 	}
 }
 
+func TestSQLLogOpenInDatabaseConsoleHandoff(t *testing.T) {
+	files := sampleSpringMyBatisProject()
+	host := newMockHost("/workspace/demo", true, files)
+	host.externalActions[actionDatabaseOpenConsoleWithSQL] = true
+
+	ctrl := newMybatisXController(pluginapi.NewClient(host))
+	if err := ctrl.activate(); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	defer ctrl.deactivate()
+
+	// Feed a MyBatis log pair so an entry appears in SQL Log.
+	logEv, _ := json.Marshal(pluginapi.RunOutputEvent{
+		SessionID: "run-1",
+		Stream:    "stdout",
+		Text: "==>  Preparing: SELECT id, user_name FROM t_user WHERE id = ?\n" +
+			"==> Parameters: 42(Long)\n",
+	})
+	if _, err := host.runOutCB(logEv); err != nil {
+		t.Fatalf("runOutCB: %v", err)
+	}
+
+	root := host.toolWindowRoots[sqllog.ToolWindowID]
+	foundBtn := false
+	for _, ch := range root.Children[1].Children {
+		if ch.ID == "btn_open_in_console" && !ch.Disabled {
+			foundBtn = true
+		}
+	}
+	if !foundBtn {
+		t.Fatalf("expected enabled btn_open_in_console in SQL Log toolbar when database plugin is present")
+	}
+
+	// Verify toolbar "Open in Database Console" dispatches nativeidea.database.openConsoleWithSql.
+	evOpen, _ := json.Marshal(pluginapi.ViewEvent{
+		ToolWindowID: sqllog.ToolWindowID,
+		ActionID:     sqllog.ViewActionOpenLatestInConsole,
+	})
+	if _, err := host.toolWinCB[sqllog.ToolWindowID](evOpen); err != nil {
+		t.Fatalf("open latest in console: %v", err)
+	}
+	if len(host.executedActions) != 1 || host.executedActions[0].ActionID != actionDatabaseOpenConsoleWithSQL {
+		t.Fatalf("expected ExecuteActionWithArgs for %s, got %+v", actionDatabaseOpenConsoleWithSQL, host.executedActions)
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(host.executedActions[0].Args, &payload); err != nil {
+		t.Fatalf("unmarshal handoff args: %v", err)
+	}
+	gotSQL := strings.Join(strings.Fields(payload["sql"]), " ")
+	if !strings.Contains(gotSQL, "SELECT id, user_name FROM t_user WHERE id = 42") {
+		t.Fatalf("unexpected handed-off SQL: %q", payload["sql"])
+	}
+
+	// Verify per-entry context menu handoff also works.
+	entries := ctrl.sqlLog.Entries()
+	evMenu, _ := json.Marshal(pluginapi.ViewEvent{
+		ToolWindowID: sqllog.ToolWindowID,
+		EventType:    pluginapi.ViewEventContextMenu,
+		ItemID:       entries[0].ID,
+		MenuItemID:   sqllog.ViewActionOpenEntryInConsole,
+	})
+	if _, err := host.toolWinCB[sqllog.ToolWindowID](evMenu); err != nil {
+		t.Fatalf("context menu open in console: %v", err)
+	}
+	if len(host.executedActions) != 2 {
+		t.Fatalf("expected 2 handoff executions, got %d", len(host.executedActions))
+	}
+
+	// Verify per-entry context menu uses dedicated "Copy SQL" label (not "Copy Latest").
+	sqlList := root.Children[3]
+	if len(sqlList.Items) == 0 || len(sqlList.Items[0].ContextMenu) < 2 || sqlList.Items[0].ContextMenu[0].Label != "Copy SQL" {
+		t.Fatalf("expected dedicated 'Copy SQL' context menu label, got %+v", sqlList.Items)
+	}
+
+	// P2-5: Verify late Database plugin activation is picked up on WorkspaceEventProjectOpened.
+	host2 := newMockHost("/workspace/demo", true, files)
+	ctrl2 := newMybatisXController(pluginapi.NewClient(host2))
+	if err := ctrl2.activate(); err != nil {
+		t.Fatalf("activate host2: %v", err)
+	}
+	defer ctrl2.deactivate()
+	// Initially no database action -> button absent.
+	for _, ch := range host2.toolWindowRoots[sqllog.ToolWindowID].Children[1].Children {
+		if ch.ID == "btn_open_in_console" {
+			t.Fatal("did not expect btn_open_in_console before database plugin registers action")
+		}
+	}
+	// Database plugin registers action later, then ProjectOpened fires.
+	host2.externalActions[actionDatabaseOpenConsoleWithSQL] = true
+	openEv, _ := json.Marshal(pluginapi.WorkspaceEvent{
+		Event:       pluginapi.WorkspaceEventProjectOpened,
+		ProjectRoot: "/workspace/demo",
+		Trusted:     true,
+	})
+	if _, err := host2.wsEventCB(openEv); err != nil {
+		t.Fatalf("ProjectOpened wsEventCB: %v", err)
+	}
+	foundAfterOpen := false
+	for _, ch := range host2.toolWindowRoots[sqllog.ToolWindowID].Children[1].Children {
+		if ch.ID == "btn_open_in_console" {
+			foundAfterOpen = true
+		}
+	}
+	if !foundAfterOpen {
+		t.Fatal("expected btn_open_in_console to appear after ProjectOpened re-probes HasAction")
+	}
+}

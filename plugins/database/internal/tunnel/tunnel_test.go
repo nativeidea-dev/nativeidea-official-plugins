@@ -307,11 +307,12 @@ func TestStandaloneTunnelKeySizeLimitHandshakeDeadlineAndConcurrentClose(t *test
 			User:     "u",
 			AuthType: model.SSHAuthPassword,
 		},
-		Credentials:     model.Credentials{SSHPassword: "pw"},
-		RemoteHost:      "127.0.0.1",
-		RemotePort:      5432,
-		Timeout:         200 * time.Millisecond,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Credentials: model.Credentials{SSHPassword: "pw"},
+		RemoteHost:  "127.0.0.1",
+		RemotePort:  5432,
+		Timeout:     200 * time.Millisecond,
+		// Test-only callback for the stalled-banner server (no SSH key exchange ever completes).
+		HostKeyCallback: func(string, net.Addr, ssh.PublicKey) error { return nil },
 	})
 	if err == nil {
 		t.Fatal("expected stalled handshake to fail")

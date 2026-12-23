@@ -99,22 +99,12 @@ const (
 	maxInvokeBufCap     = 32 << 20 // 32 MiB safety cap
 )
 
-type callbackEntry struct {
-	handler         pluginapi.CallbackHandler
-	oneShot         bool
-	isModal         bool
-	modalID         string
-	keepOpenButtons map[string]bool
-}
-
 var (
-	pluginMu     sync.Mutex
-	hostTable    C.nsgo_nativeext_host_v1
-	hostReady    bool
-	ctrl         *databaseController
-	callbacks            = map[uintptr]callbackEntry{}
-	modalCBByID          = map[string]uintptr{}
-	nextCallback uintptr = 1
+	pluginMu  sync.Mutex
+	hostTable C.nsgo_nativeext_host_v1
+	hostReady bool
+	ctrl      *databaseController
+	cbReg     = newCallbackRegistry()
 
 	cPluginID      = C.CString(databasePluginID)
 	cPluginName    = C.CString(databasePluginName)
@@ -122,31 +112,6 @@ var (
 )
 
 type cHostCaller struct{}
-
-func buildCallbackEntry(service, method string, payload []byte, cb pluginapi.CallbackHandler) callbackEntry {
-	entry := callbackEntry{handler: cb}
-	if service == pluginapi.ServiceUI {
-		switch method {
-		case pluginapi.MethodUIPickFiles, pluginapi.MethodUIChooseSaveDestination:
-			entry.oneShot = true
-		case pluginapi.MethodUIShowModalDialog:
-			entry.isModal = true
-			var req pluginapi.ShowModalDialogRequest
-			if err := json.Unmarshal(payload, &req); err == nil {
-				entry.modalID = req.ID
-				if len(req.Buttons) > 0 {
-					entry.keepOpenButtons = make(map[string]bool, len(req.Buttons))
-					for _, b := range req.Buttons {
-						if b.KeepOpen {
-							entry.keepOpenButtons[b.ID] = true
-						}
-					}
-				}
-			}
-		}
-	}
-	return entry
-}
 
 func (cHostCaller) InvokeHost(service, method string, payload []byte, cb pluginapi.CallbackHandler) (pluginapi.Handle, []byte, error) {
 	pluginMu.Lock()
@@ -167,45 +132,10 @@ func (cHostCaller) InvokeHost(service, method string, payload []byte, cb plugina
 		defer C.free(cPay)
 	}
 
-	// Evict any stored modal callback when programmatically closing a modal dialog.
-	if service == pluginapi.ServiceUI && method == pluginapi.MethodUICloseModalDialog && len(payload) > 0 {
-		var closeReq pluginapi.CloseModalDialogRequest
-		if err := json.Unmarshal(payload, &closeReq); err == nil && closeReq.ID != "" {
-			pluginMu.Lock()
-			if oldID, ok := modalCBByID[closeReq.ID]; ok {
-				delete(callbacks, oldID)
-				delete(modalCBByID, closeReq.ID)
-			}
-			pluginMu.Unlock()
-		}
-	}
+	unlockKey := cbReg.lockReplaceKey(service, method, payload)
+	defer unlockKey()
 
-	var cbID uintptr
-	var entry callbackEntry
-	if cb != nil {
-		entry = buildCallbackEntry(service, method, payload, cb)
-		pluginMu.Lock()
-		cbID = nextCallback
-		nextCallback++
-		callbacks[cbID] = entry
-		if entry.isModal && entry.modalID != "" {
-			if prevID, exists := modalCBByID[entry.modalID]; exists {
-				delete(callbacks, prevID)
-			}
-			modalCBByID[entry.modalID] = cbID
-		}
-		pluginMu.Unlock()
-	}
-	cleanupCallback := func() {
-		if cb != nil {
-			pluginMu.Lock()
-			delete(callbacks, cbID)
-			if entry.isModal && entry.modalID != "" && modalCBByID[entry.modalID] == cbID {
-				delete(modalCBByID, entry.modalID)
-			}
-			pluginMu.Unlock()
-		}
-	}
+	cbID, prevCBID, replaceKey := cbReg.register(service, method, payload, cb)
 
 	bufCap := uint64(initialInvokeBufCap)
 	for attempt := 0; attempt < 2; attempt++ {
@@ -236,6 +166,8 @@ func (cHostCaller) InvokeHost(service, method string, payload []byte, cb plugina
 			}
 			C.free(unsafe.Pointer(cOut))
 			C.free(cOutBuf)
+			cbReg.commitReplace(prevCBID)
+			cbReg.evictForHostCall(service, method, payload, cb != nil)
 			return pluginapi.Handle(req.out_handle), outCopy, nil
 		}
 		C.free(unsafe.Pointer(cOut))
@@ -245,16 +177,15 @@ func (cHostCaller) InvokeHost(service, method string, payload []byte, cb plugina
 			bufCap = needed
 			continue
 		}
-		cleanupCallback()
+		cbReg.rollback(cbID, prevCBID, replaceKey)
 		return 0, nil, fmt.Errorf("invoke_host %s.%s failed: status %d", service, method, int(st))
 	}
-	cleanupCallback()
+	cbReg.rollback(cbID, prevCBID, replaceKey)
 	return 0, nil, fmt.Errorf("invoke_host %s.%s exceeded buffer retry", service, method)
 }
 
 func clearCallbacksLocked() {
-	clear(callbacks)
-	clear(modalCBByID)
+	cbReg.clear()
 }
 
 //export go_init
@@ -336,32 +267,12 @@ func go_handler(instance C.nsgo_nativeext_handle_t, resHandle C.nsgo_nativeext_h
 		inBytes = C.GoBytes(unsafe.Pointer(input.ptr), C.int(input.len))
 	}
 
-	pluginMu.Lock()
-	entry, ok := callbacks[cbID]
-	if ok {
-		evict := entry.oneShot
-		if entry.isModal {
-			var mres pluginapi.ModalDialogResult
-			if err := json.Unmarshal(inBytes, &mres); err == nil {
-				if mres.Cancelled || !entry.keepOpenButtons[mres.ButtonID] {
-					evict = true
-				}
-			}
-		}
-		if evict {
-			delete(callbacks, cbID)
-			if entry.isModal && entry.modalID != "" && modalCBByID[entry.modalID] == cbID {
-				delete(modalCBByID, entry.modalID)
-			}
-		}
-	}
-	pluginMu.Unlock()
-
-	if !ok || entry.handler == nil {
+	handler, ok := cbReg.lookupAndEvict(cbID, inBytes)
+	if !ok {
 		return C.NSGO_NATIVEEXT_ERR_NOT_FOUND
 	}
 
-	res, err := entry.handler(inBytes)
+	res, err := handler(inBytes)
 	if err != nil {
 		return C.NSGO_NATIVEEXT_ERR_EXTENSION
 	}

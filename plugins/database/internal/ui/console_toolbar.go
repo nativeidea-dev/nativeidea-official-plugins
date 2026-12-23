@@ -9,9 +9,10 @@ import (
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/model"
 )
 
-// SQL editor toolbar identifier and control IDs.
+// SQL & Redis editor toolbar identifiers and control IDs.
 const (
-	EditorToolbarSQLID = "nativeidea.database.sql_toolbar"
+	EditorToolbarSQLID   = "nativeidea.database.sql_toolbar"
+	EditorToolbarRedisID = "nativeidea.database.redis_toolbar"
 
 	ConsoleActRun        = "run"
 	ConsoleActStop       = "stop"
@@ -26,10 +27,12 @@ const (
 	ConsoleActHistory    = "history"
 )
 
-// ConsoleToolbarState captures the current state for the SQL editor header toolbar.
+// ConsoleToolbarState captures the current state for the SQL/Redis editor header toolbar.
 type ConsoleToolbarState struct {
 	DataSourceOptions []string
 	ActiveDataSource  string
+	Engine            model.Engine
+	ColorTag          string
 	SchemaOptions     []string
 	ActiveSchema      string
 	TxMode            string // "auto" | "manual"
@@ -55,6 +58,14 @@ func BuildConsoleToolbar(state ConsoleToolbarState, msg i18n.Messages) []plugina
 		pageOptions = append(pageOptions, limitStr)
 	}
 
+	isRedis := state.Engine == model.EngineRedis
+	schemaLabel := "Schema"
+	schemaTip := "Active Schema"
+	if isRedis {
+		schemaLabel = "DB"
+		schemaTip = "Active Redis DB"
+	}
+
 	items := []pluginapi.ViewToolbarItem{
 		{
 			ID:       ConsoleActRun,
@@ -77,7 +88,7 @@ func BuildConsoleToolbar(state ConsoleToolbarState, msg i18n.Messages) []plugina
 			Kind:     pluginapi.ToolbarItemButton,
 			Label:    msg.T(i18n.KeyConsoleExplain),
 			Tooltip:  msg.T(i18n.KeyConsoleExplain),
-			Disabled: state.Running || state.ActiveDataSource == "",
+			Disabled: state.Running || state.ActiveDataSource == "" || isRedis,
 		},
 		{Kind: pluginapi.ToolbarItemSeparator},
 		{
@@ -91,34 +102,35 @@ func BuildConsoleToolbar(state ConsoleToolbarState, msg i18n.Messages) []plugina
 		{
 			ID:       ConsoleActSchema,
 			Kind:     pluginapi.ToolbarItemSelect,
-			Label:    "Schema",
-			Tooltip:  "Active Schema",
+			Label:    schemaLabel,
+			Tooltip:  schemaTip,
 			Value:    state.ActiveSchema,
 			Options:  state.SchemaOptions,
 			Disabled: len(state.SchemaOptions) == 0,
 		},
 		{Kind: pluginapi.ToolbarItemSeparator},
 		{
-			ID:      ConsoleActTxMode,
-			Kind:    pluginapi.ToolbarItemSelect,
-			Label:   "Tx",
-			Tooltip: msg.T(i18n.KeyDialogFieldTxMode),
-			Value:   txLabel,
-			Options: []string{"Auto", "Manual"},
+			ID:       ConsoleActTxMode,
+			Kind:     pluginapi.ToolbarItemSelect,
+			Label:    "Tx",
+			Tooltip:  msg.T(i18n.KeyDialogFieldTxMode),
+			Value:    txLabel,
+			Options:  []string{"Auto", "Manual"},
+			Disabled: isRedis,
 		},
 		{
 			ID:       ConsoleActCommit,
 			Kind:     pluginapi.ToolbarItemButton,
 			Label:    msg.T(i18n.KeyConsoleCommit),
 			Tooltip:  msg.T(i18n.KeyConsoleCommit),
-			Disabled: !state.InTransaction,
+			Disabled: !state.InTransaction || isRedis,
 		},
 		{
 			ID:       ConsoleActRollback,
 			Kind:     pluginapi.ToolbarItemButton,
 			Label:    msg.T(i18n.KeyConsoleRollback),
 			Tooltip:  msg.T(i18n.KeyConsoleRollback),
-			Disabled: !state.InTransaction,
+			Disabled: !state.InTransaction || isRedis,
 		},
 		{Kind: pluginapi.ToolbarItemSeparator},
 		{
@@ -130,10 +142,11 @@ func BuildConsoleToolbar(state ConsoleToolbarState, msg i18n.Messages) []plugina
 			Options: pageOptions,
 		},
 		{
-			ID:      ConsoleActFormat,
-			Kind:    pluginapi.ToolbarItemButton,
-			Label:   msg.T(i18n.KeyConsoleFormat),
-			Tooltip: msg.T(i18n.KeyConsoleFormat),
+			ID:       ConsoleActFormat,
+			Kind:     pluginapi.ToolbarItemButton,
+			Label:    msg.T(i18n.KeyConsoleFormat),
+			Tooltip:  msg.T(i18n.KeyConsoleFormat),
+			Disabled: isRedis,
 		},
 		{
 			ID:      ConsoleActHistory,
@@ -141,6 +154,10 @@ func BuildConsoleToolbar(state ConsoleToolbarState, msg i18n.Messages) []plugina
 			Label:   msg.T(i18n.KeyConsoleHistory),
 			Tooltip: msg.T(i18n.KeyConsoleHistory),
 		},
+	}
+
+	if badge, ok := EnvTagToolbarBadge(state.ColorTag, msg); ok {
+		items = append(items, badge)
 	}
 
 	if state.ReadOnly {

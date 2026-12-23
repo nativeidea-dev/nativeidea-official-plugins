@@ -7,6 +7,7 @@ import (
 	"github.com/nativeidea-dev/nativeidea-plugin-sdk/pkg/pluginapi"
 
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/assets"
+	redisdrv "github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/driver/redis"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/i18n"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/model"
 )
@@ -18,34 +19,41 @@ const (
 	ExplorerFilterNodeID = "explorer_filter"
 
 	// Explorer toolbar & menu action IDs.
-	ExplorerActNewDataSource = "new_datasource"
-	ExplorerActRefresh       = "refresh"
-	ExplorerActNewConsole    = "new_console"
-	ExplorerActProperties    = "properties"
-	ExplorerActDisconnect    = "disconnect"
-	ExplorerActToggleFilter  = "toggle_filter"
-	ExplorerActDelete        = "delete"
-	ExplorerActViewData      = "view_data"
-	ExplorerActViewDDL       = "view_ddl"
-	ExplorerActCopyQualified = "copy_qualified_name"
-	ExplorerActExportTable   = "export_table"
-	ExplorerActMybatisXGen   = "mybatisx_generate"
+	ExplorerActNewDataSource   = "new_datasource"
+	ExplorerActRefresh         = "refresh"
+	ExplorerActNewConsole      = "new_console"
+	ExplorerActProperties      = "properties"
+	ExplorerActDisconnect      = "disconnect"
+	ExplorerActToggleFilter    = "toggle_filter"
+	ExplorerActDelete          = "delete"
+	ExplorerActViewData        = "view_data"
+	ExplorerActViewDDL         = "view_ddl"
+	ExplorerActCopyQualified   = "copy_qualified_name"
+	ExplorerActExportTable     = "export_table"
+	ExplorerActMybatisXGen     = "mybatisx_generate"
+	ExplorerActRedisInspectKey = "redis_inspect_key"
+	ExplorerActRedisEditTTL    = "redis_edit_ttl"
+	ExplorerActRedisDeleteKey  = "redis_delete_key"
+	ExplorerActRedisLoadMore   = "redis_load_more"
 )
 
 // ExplorerNodeKind classifies a decoded Database Explorer tree item ID.
 type ExplorerNodeKind string
 
 const (
-	NodeKindUnknown    ExplorerNodeKind = ""
-	NodeKindDataSource ExplorerNodeKind = "ds"
-	NodeKindSchema     ExplorerNodeKind = "schema"
-	NodeKindFolder     ExplorerNodeKind = "folder"
-	NodeKindTable      ExplorerNodeKind = "table"
-	NodeKindView       ExplorerNodeKind = "view"
-	NodeKindRoutine    ExplorerNodeKind = "routine"
-	NodeKindColumn     ExplorerNodeKind = "col"
-	NodeKindIndex      ExplorerNodeKind = "idx"
-	NodeKindForeignKey ExplorerNodeKind = "fk"
+	NodeKindUnknown        ExplorerNodeKind = ""
+	NodeKindDataSource     ExplorerNodeKind = "ds"
+	NodeKindSchema         ExplorerNodeKind = "schema"
+	NodeKindFolder         ExplorerNodeKind = "folder"
+	NodeKindTable          ExplorerNodeKind = "table"
+	NodeKindView           ExplorerNodeKind = "view"
+	NodeKindRoutine        ExplorerNodeKind = "routine"
+	NodeKindColumn         ExplorerNodeKind = "col"
+	NodeKindIndex          ExplorerNodeKind = "idx"
+	NodeKindForeignKey     ExplorerNodeKind = "fk"
+	NodeKindRedisNamespace ExplorerNodeKind = "rns"
+	NodeKindRedisKey       ExplorerNodeKind = "rkey"
+	NodeKindRedisLoadMore  ExplorerNodeKind = "rmore"
 )
 
 // ExplorerNodeRef is a parsed reference to a node in the Database Explorer tree.
@@ -64,11 +72,11 @@ func EncodeExplorerNodeID(ref ExplorerNodeRef) string {
 	switch ref.Kind {
 	case NodeKindDataSource:
 		return strings.Join(parts, "\x1f")
-	case NodeKindSchema:
+	case NodeKindSchema, NodeKindRedisLoadMore:
 		return strings.Join(append(parts, ref.Schema), "\x1f")
 	case NodeKindFolder:
 		return strings.Join(append(parts, ref.Schema, ref.Folder), "\x1f")
-	case NodeKindTable, NodeKindView, NodeKindRoutine:
+	case NodeKindTable, NodeKindView, NodeKindRoutine, NodeKindRedisNamespace, NodeKindRedisKey:
 		return strings.Join(append(parts, ref.Schema, ref.Object), "\x1f")
 	case NodeKindColumn, NodeKindIndex, NodeKindForeignKey:
 		return strings.Join(append(parts, ref.Schema, ref.Object, ref.SubObject), "\x1f")
@@ -91,7 +99,7 @@ func ParseExplorerNodeID(id string) ExplorerNodeRef {
 	switch kind {
 	case NodeKindDataSource:
 		return ref
-	case NodeKindSchema:
+	case NodeKindSchema, NodeKindRedisLoadMore:
 		if len(parts) >= 3 {
 			ref.Schema = parts[2]
 		}
@@ -100,7 +108,7 @@ func ParseExplorerNodeID(id string) ExplorerNodeRef {
 			ref.Schema = parts[2]
 			ref.Folder = parts[3]
 		}
-	case NodeKindTable, NodeKindView, NodeKindRoutine:
+	case NodeKindTable, NodeKindView, NodeKindRoutine, NodeKindRedisNamespace, NodeKindRedisKey:
 		if len(parts) >= 4 {
 			ref.Schema = parts[2]
 			ref.Object = parts[3]
@@ -123,14 +131,15 @@ type DataSourceStatus struct {
 
 // ExplorerState holds all view-model data required to render the Database Explorer.
 type ExplorerState struct {
-	DataSources []model.DataSourceConfig
-	Statuses    map[string]DataSourceStatus
-	Catalogs    map[string]*model.SchemaCatalog
-	Expanded    map[string]bool
-	SelectedID  string
-	Filter      string
-	ShowFilter  bool
-	HasMybatisX bool
+	DataSources   []model.DataSourceConfig
+	Statuses      map[string]DataSourceStatus
+	Catalogs      map[string]*model.SchemaCatalog
+	RedisKeyPages map[string]*redisdrv.KeyScanPage // keyed by dsID + ":" + dbName
+	Expanded      map[string]bool
+	SelectedID    string
+	Filter        string
+	ShowFilter    bool
+	HasMybatisX   bool
 }
 
 // BuildExplorerToolbar returns the Database Explorer tool window header toolbar.
@@ -266,14 +275,20 @@ func buildDataSourceItem(ds model.DataSourceConfig, state ExplorerState, filterL
 		subtitle = st.ErrorText
 	}
 
-	badge := formatDataSourceBadge(ds)
+	badge := formatDataSourceBadge(ds, msg)
 	expanded := state.Expanded[dsNodeID] || filterLower != ""
 
 	var schemaItems []pluginapi.ViewListItem
 	if cat := state.Catalogs[ds.ID]; cat != nil {
 		for _, sc := range cat.Schemas {
-			if scItem, ok := buildSchemaItem(ds.ID, sc, state, filterLower, msg); ok {
-				schemaItems = append(schemaItems, scItem)
+			if ds.Engine == model.EngineRedis {
+				if scItem, ok := buildRedisDBItem(ds, sc, state, filterLower, msg); ok {
+					schemaItems = append(schemaItems, scItem)
+				}
+			} else {
+				if scItem, ok := buildSchemaItem(ds.ID, sc, state, filterLower, msg); ok {
+					schemaItems = append(schemaItems, scItem)
+				}
 			}
 		}
 	}
@@ -619,17 +634,157 @@ func formatDataSourceSubtitle(ds model.DataSourceConfig) string {
 	return fmt.Sprintf("%s · %s", ds.Engine.DisplayName(), target)
 }
 
-func formatDataSourceBadge(ds model.DataSourceConfig) string {
+func buildRedisDBItem(
+	ds model.DataSourceConfig,
+	sc model.SchemaInfo,
+	state ExplorerState,
+	filterLower string,
+	msg i18n.Messages,
+) (pluginapi.ViewListItem, bool) {
+	scNodeID := EncodeExplorerNodeID(ExplorerNodeRef{
+		Kind:         NodeKindSchema,
+		DataSourceID: ds.ID,
+		Schema:       sc.Name,
+	})
+
+	var keys []redisdrv.KeyMeta
+	hasMore := false
+	if page := state.RedisKeyPages[ds.ID+":"+sc.Name]; page != nil {
+		keys = page.Keys
+		hasMore = page.HasMore
+	} else if len(sc.Tables) > 0 {
+		keys = make([]redisdrv.KeyMeta, 0, len(sc.Tables))
+		for _, t := range sc.Tables {
+			kt := t.Comment
+			if kt == "" {
+				kt = "string"
+			}
+			keys = append(keys, redisdrv.KeyMeta{
+				Key:  t.Name,
+				Type: kt,
+			})
+		}
+	}
+
+	var filteredKeys []redisdrv.KeyMeta
+	if filterLower == "" {
+		filteredKeys = keys
+	} else {
+		for _, km := range keys {
+			if strings.Contains(strings.ToLower(km.Key), filterLower) || strings.Contains(strings.ToLower(km.Type), filterLower) {
+				filteredKeys = append(filteredKeys, km)
+			}
+		}
+	}
+
+	if filterLower != "" && len(filteredKeys) == 0 && !strings.Contains(strings.ToLower(sc.Name), filterLower) {
+		return pluginapi.ViewListItem{}, false
+	}
+
+	grouped := redisdrv.GroupKeysByNamespace(filteredKeys, redisdrv.DefaultNamespaceDelimiter)
+	children := buildRedisTreeItems(ds, sc.Name, grouped, state, filterLower, msg)
+	if hasMore && filterLower == "" {
+		loadMoreID := EncodeExplorerNodeID(ExplorerNodeRef{
+			Kind:         NodeKindRedisLoadMore,
+			DataSourceID: ds.ID,
+			Schema:       sc.Name,
+		})
+		children = append(children, pluginapi.ViewListItem{
+			ID:       loadMoreID,
+			Title:    msg.T(i18n.KeyRedisLoadMoreKeys),
+			Subtitle: fmt.Sprintf("%d loaded", len(keys)),
+			ActionID: ExplorerActRedisLoadMore,
+			Selected: state.SelectedID == loadMoreID,
+		})
+	}
+
+	badge := fmt.Sprintf("%d", len(filteredKeys))
+	if hasMore && filterLower == "" {
+		badge = fmt.Sprintf("%d+", len(filteredKeys))
+	}
+	subtitle := ""
+	if sc.IsDefault {
+		subtitle = "default"
+	}
+
+	return pluginapi.ViewListItem{
+		ID:          scNodeID,
+		Title:       sc.Name,
+		Subtitle:    subtitle,
+		Badge:       badge,
+		IconSVG:     assets.NodeSchemaSVG,
+		HasChildren: true,
+		Expanded:    state.Expanded[scNodeID] || filterLower != "",
+		Selected:    state.SelectedID == scNodeID,
+		Children:    children,
+	}, true
+}
+
+func buildRedisTreeItems(
+	ds model.DataSourceConfig,
+	dbName string,
+	nodes []redisdrv.KeyTreeNode,
+	state ExplorerState,
+	filterLower string,
+	msg i18n.Messages,
+) []pluginapi.ViewListItem {
+	items := make([]pluginapi.ViewListItem, 0, len(nodes))
+	for _, n := range nodes {
+		if n.IsFolder {
+			nsID := EncodeExplorerNodeID(ExplorerNodeRef{
+				Kind:         NodeKindRedisNamespace,
+				DataSourceID: ds.ID,
+				Schema:       dbName,
+				Object:       n.FullPath,
+			})
+			children := buildRedisTreeItems(ds, dbName, n.Children, state, filterLower, msg)
+			items = append(items, pluginapi.ViewListItem{
+				ID:          nsID,
+				Title:       n.Name + ":",
+				Badge:       fmt.Sprintf("%d", n.KeyCount),
+				IconSVG:     assets.NodeSchemaSVG,
+				HasChildren: len(children) > 0,
+				Expanded:    state.Expanded[nsID] || filterLower != "",
+				Selected:    state.SelectedID == nsID,
+				Children:    children,
+			})
+			continue
+		}
+
+		keyID := EncodeExplorerNodeID(ExplorerNodeRef{
+			Kind:         NodeKindRedisKey,
+			DataSourceID: ds.ID,
+			Schema:       dbName,
+			Object:       n.FullPath,
+		})
+		badge := ""
+		if n.KeyMeta != nil && n.KeyMeta.Type != "" {
+			badge = strings.ToUpper(n.KeyMeta.Type)
+		}
+		menu := []pluginapi.ViewMenuItem{
+			{ID: ExplorerActRedisInspectKey, Label: msg.T(i18n.KeyRedisInspectKey)},
+			{ID: ExplorerActRedisEditTTL, Label: msg.T(i18n.KeyRedisEditTTL), Disabled: ds.ReadOnly},
+			{ID: ExplorerActCopyQualified, Label: "Copy Key Name"},
+			{Separator: true},
+			{ID: ExplorerActRedisDeleteKey, Label: msg.T(i18n.KeyRedisDeleteKey), Disabled: ds.ReadOnly, Danger: true},
+		}
+		items = append(items, pluginapi.ViewListItem{
+			ID:          keyID,
+			Title:       n.Name,
+			Subtitle:    n.FullPath,
+			Badge:       badge,
+			IconSVG:     assets.NodeKeySVG,
+			Selected:    state.SelectedID == keyID,
+			ContextMenu: menu,
+		})
+	}
+	return items
+}
+
+func formatDataSourceBadge(ds model.DataSourceConfig, msg i18n.Messages) string {
 	var parts []string
-	switch ds.ColorTag {
-	case model.ColorTagProd:
-		parts = append(parts, "PROD")
-	case model.ColorTagStaging:
-		parts = append(parts, "STAGING")
-	case model.ColorTagDev:
-		parts = append(parts, "DEV")
-	case model.ColorTagLocal:
-		parts = append(parts, "LOCAL")
+	if envLabel := EnvTagLabel(ds.ColorTag, msg); envLabel != "" {
+		parts = append(parts, envLabel)
 	}
 	if ds.ReadOnly {
 		parts = append(parts, "RO")

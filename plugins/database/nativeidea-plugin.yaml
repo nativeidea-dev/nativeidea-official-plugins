@@ -5,7 +5,7 @@ publisher: nativeidea
 version: "0.1.0"
 min_ide_version: "0.1.4"
 icon: "assets/icon.png"
-description: "Official Database plugin for NativeIDEA: pure-Go PostgreSQL, MySQL/MariaDB, and SQLite drivers, Database Explorer, SQL Query Console, virtualized Table Data Editor with transactional inline editing, Explain Plan, streaming export, OS Keychain & SSH tunnels, and schema-aware SQL intelligence."
+description: "Official Database plugin for NativeIDEA: pure-Go PostgreSQL, MySQL/MariaDB, SQLite, and Redis drivers, Database Explorer, SQL & Redis Query Console, virtualized Table Data Editor & Redis Key Inspector, Explain Plan, streaming export, Connection URL/JDBC/.env import, OS Keychain & SSH tunnels, and schema-aware SQL intelligence."
 category: "tools"
 homepage: "https://github.com/nativeidea-dev/nativeidea-official-plugins/tree/main/plugins/database"
 repository: "https://github.com/nativeidea-dev/nativeidea-official-plugins"
@@ -18,6 +18,7 @@ activation_events:
   - onView:nativeidea.database.explorer
   - onView:nativeidea.database.output
   - onLanguage:sql
+  - onLanguage:redis
   - onCommand:nativeidea.database.newDataSource
   - onCommand:nativeidea.database.openExplorer
   - onCommand:nativeidea.database.newConsole
@@ -38,7 +39,7 @@ contributes:
     - id: nativeidea.database.newDataSource
       title: "Database: New Data Source..."
       menu: Tools
-      description: "Configure a new PostgreSQL, MySQL/MariaDB, or SQLite data source"
+      description: "Configure a new PostgreSQL, MySQL/MariaDB, SQLite, or Redis data source"
       keywords:
         - database
         - datasource
@@ -46,6 +47,7 @@ contributes:
         - postgres
         - mysql
         - sqlite
+        - redis
     - id: nativeidea.database.openExplorer
       title: "Database: Open Database Explorer"
       menu: View
