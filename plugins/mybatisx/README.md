@@ -1,6 +1,6 @@
 # MybatisX for NativeIDEA
 
-Official MyBatis & MyBatis-Plus productivity plugin for NativeIDEA (`nativeidea.mybatisx`), powered by a 100% pure-Go parser, incremental index, and native NSGo workbench services over `nativeidea-plugin-sdk` v0.3.0.
+Official MyBatis & MyBatis-Plus productivity plugin for NativeIDEA (`nativeidea.mybatisx`), powered by a 100% pure-Go parser, incremental index, and native NSGo workbench services over `nativeidea-plugin-sdk` v0.4.0.
 
 ## Features
 
@@ -19,6 +19,9 @@ Official MyBatis & MyBatis-Plus productivity plugin for NativeIDEA (`nativeidea.
 - **MyBatis Dynamic Tag-Preserving SQL Formatter**: Formats Mapper XML and Java/Kotlin annotation SQL (`<script>`, text blocks, string arrays) while preserving all MyBatis dynamic tags (`<if>`, `<where>`, `<set>`, `<choose>`, `<when>`, `<otherwise>`, `<foreach>`, `<trim>`, `<bind>`, `<include>`), `<![CDATA[...]]>`, and `#{...}`/`${...}` placeholders, honoring project-root `.sqlformat` / `.sqlformat.yml` / `.sqlformat.json`.
 - **XML / Placeholder / Mapper Hover**: Markdown hover tooltips for XML `namespace`, `resultMap`, `<include refid>`, `resultType` (with TypeAlias FQN resolution), `#{param.prop}` (Java type & `@TableField` column), and Mapper interface/method XML summaries.
 - **Project View & Editor Tab Bird Icons**: Idempotent `projectview.v1.setFileIconOverrides` applying sanitized red/blue bird or classic icons to recognized Mapper interfaces and Mapper XML files.
+
+### v0.3.0
+- **Database Query Console Handoff**: Detects the optional `nativeidea.database` plugin (`nativeidea.database.openConsoleWithSql`) and adds toolbar/context-menu actions in the MybatisX SQL Log tool window to open restored SQL directly in a Database Query Console (requires NativeIDEA `>= 0.1.4`).
 
 ## Build & Test
 

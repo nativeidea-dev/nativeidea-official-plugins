@@ -30,7 +30,7 @@ import (
 const (
 	mybatisxPluginID      = "nativeidea.mybatisx"
 	mybatisxPluginName    = "MybatisX"
-	mybatisxPluginVersion = "0.2.0"
+	mybatisxPluginVersion = "0.3.0"
 
 	actionJumpBetweenMapperAndXML = "nativeidea.mybatisx.jumpBetweenMapperAndXml"
 	actionGenerateStatement       = "nativeidea.mybatisx.generateStatement"
