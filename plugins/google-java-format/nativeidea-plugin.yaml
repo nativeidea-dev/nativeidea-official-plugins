@@ -1,0 +1,163 @@
+schema_version: 1
+id: nativeidea.google-java-format
+name: "google-java-format"
+publisher: nativeidea
+version: "0.1.0"
+min_ide_version: "0.1.4"
+icon: "assets/icon.png"
+description: "Official google-java-format plugin for NativeIDEA: reformats Java files and selections using Google Java Style (2-space) or AOSP Style (4-space), optimizes Java imports, supports Reformat Code and Format on Save, manages on-demand all-deps JAR downloads, automatically configures JDK 16+ --add-exports, and enforces Restricted Mode safety."
+category: "tools"
+homepage: "https://github.com/nativeidea-dev/nativeidea-official-plugins/tree/main/plugins/google-java-format"
+repository: "https://github.com/nativeidea-dev/nativeidea-official-plugins"
+permissions:
+  - host_service
+  - log
+activation_events:
+  - onLanguage:java
+  - onWorkspaceContains:*.java
+  - onWorkspaceContains:pom.xml
+  - onWorkspaceContains:build.gradle
+  - onWorkspaceContains:build.gradle.kts
+  - onCommand:nativeidea.google-java-format.formatFile
+  - onCommand:nativeidea.google-java-format.formatSelection
+  - onCommand:nativeidea.google-java-format.fixImports
+  - onCommand:nativeidea.google-java-format.toggleStyle
+  - onCommand:nativeidea.google-java-format.installManaged
+contributes:
+  actions:
+    - id: nativeidea.google-java-format.formatFile
+      title: "google-java-format: Format Java File"
+      menu: Code
+      editor_only: true
+      description: "Format the active Java file using google-java-format"
+      keywords:
+        - google-java-format
+        - java
+        - format
+        - reformat
+        - gjf
+    - id: nativeidea.google-java-format.formatSelection
+      title: "google-java-format: Format Selection"
+      menu: Code
+      editor_only: true
+      description: "Format the selected Java code range using google-java-format"
+      keywords:
+        - google-java-format
+        - java
+        - format
+        - selection
+        - range
+        - gjf
+    - id: nativeidea.google-java-format.fixImports
+      title: "google-java-format: Optimize Java Imports"
+      menu: Code
+      editor_only: true
+      description: "Sort and remove unused Java imports using google-java-format (--fix-imports-only)"
+      keywords:
+        - google-java-format
+        - java
+        - imports
+        - optimize
+        - sort
+        - gjf
+    - id: nativeidea.google-java-format.toggleStyle
+      title: "google-java-format: Switch Style (Google / AOSP)"
+      menu: Code
+      description: "Toggle google-java-format indentation style between Google (2 spaces) and AOSP (4 spaces)"
+      keywords:
+        - google-java-format
+        - java
+        - style
+        - google
+        - aosp
+        - gjf
+    - id: nativeidea.google-java-format.installManaged
+      title: "google-java-format: Download / Update Managed JAR"
+      menu: Tools
+      description: "Download or update the latest google-java-format all-deps JAR into the plugin data directory"
+      keywords:
+        - google-java-format
+        - java
+        - download
+        - install
+        - update
+        - jar
+        - gjf
+  status_bar:
+    - id: nativeidea.google-java-format.status
+      text: "GJF · Google"
+      tooltip: "google-java-format style indicator (click to switch Google / AOSP)"
+      action_id: nativeidea.google-java-format.toggleStyle
+  settings_schema:
+    - id: google-java-format
+      title: "Tools › google-java-format"
+      description: "Configure Google / AOSP Java code style, import/Javadoc/string options, Format on Save, and custom google-java-format or JDK paths."
+      fields:
+        - key: enabled
+          type: bool
+          label: "Enable google-java-format"
+          description: "Delegate Java formatting (including Reformat Code) to google-java-format."
+          section: "General"
+          default: true
+        - key: style
+          type: select
+          label: "Code Style"
+          description: "Google Java Style uses 2-space indentation; AOSP Style uses 4-space indentation (--aosp)."
+          section: "General"
+          default: google
+          options:
+            - google
+            - aosp
+        - key: format_on_save
+          type: bool
+          label: "Format Java Files on Save"
+          description: "Automatically run google-java-format when saving a .java file in a trusted workspace."
+          section: "General"
+          default: false
+        - key: skip_sorting_imports
+          type: bool
+          label: "Skip Sorting Imports (--skip-sorting-imports)"
+          description: "Do not reorder import statements when formatting or optimizing imports."
+          section: "Formatting Options"
+          default: false
+        - key: skip_removing_unused_imports
+          type: bool
+          label: "Skip Removing Unused Imports (--skip-removing-unused-imports)"
+          description: "Retain unused import statements when formatting or optimizing imports."
+          section: "Formatting Options"
+          default: false
+        - key: skip_reflowing_long_strings
+          type: bool
+          label: "Skip Reflowing Long Strings (--skip-reflowing-long-strings)"
+          description: "Do not split or reflow long string literals across lines."
+          section: "Formatting Options"
+          default: false
+        - key: skip_javadoc_formatting
+          type: bool
+          label: "Skip Formatting Javadoc (--skip-javadoc-formatting)"
+          description: "Leave Javadoc comment blocks untouched during formatting."
+          section: "Formatting Options"
+          default: false
+        - key: executable_path
+          type: file
+          label: "Custom Executable or JAR Path"
+          description: "Optional path to a google-java-format binary or google-java-format-*-all-deps.jar. Leave empty to use the managed JAR or system PATH."
+          placeholder: "Leave empty for managed JAR or PATH"
+          section: "Runtime"
+          default: ""
+        - key: java_path
+          type: file
+          label: "Custom Java Path"
+          description: "Optional path to a java executable (JDK 17+ recommended). Defaults to JAVA_HOME or PATH."
+          placeholder: "Defaults to JAVA_HOME/bin/java or PATH"
+          section: "Runtime"
+          default: ""
+        - key: timeout_seconds
+          type: number
+          label: "Execution Timeout (seconds)"
+          description: "Maximum time to wait for google-java-format to finish formatting a file."
+          section: "Runtime"
+          default: 15
+          min: 3
+          max: 120
+          step: 1

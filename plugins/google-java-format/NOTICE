@@ -1,0 +1,17 @@
+google-java-format Plugin for NativeIDEA
+Copyright 2026 NativeIDEA Contributors
+
+This product includes software developed by the NativeIDEA Contributors,
+licensed under the Apache License, Version 2.0 (the "License").
+
+This plugin integrates with Google's google-java-format formatter
+(https://github.com/google/google-java-format, Apache License 2.0),
+which may be invoked from the user's system or downloaded on demand into
+the plugin's managed data directory.
+
+Supporting Go modules:
+- github.com/nativeidea-dev/nativeidea-plugin-sdk (Apache-2.0 License)
+- go.yaml.in/yaml/v3 (MIT / Apache-2.0 License)
+
+You may obtain a copy of the Apache License, Version 2.0 at:
+    http://www.apache.org/licenses/LICENSE-2.0

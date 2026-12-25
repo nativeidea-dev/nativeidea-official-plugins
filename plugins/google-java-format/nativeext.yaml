@@ -1,0 +1,32 @@
+schema_version: 1
+id: nativeidea.google-java-format
+name: "google-java-format"
+version: "0.1.0"
+abi:
+  major: 1
+  minor: 0
+unload_policy: resident
+capabilities:
+  required:
+    - host_service
+  optional:
+    - log
+targets:
+  macos_arm64:
+    path: lib/libgoogle_java_format.dylib
+    format: dylib
+  macos_x64:
+    path: lib/libgoogle_java_format.dylib
+    format: dylib
+  linux_x64:
+    path: lib/libgoogle_java_format.so
+    format: so
+  linux_arm64:
+    path: lib/libgoogle_java_format.so
+    format: so
+  windows_x64:
+    path: lib/google_java_format.dll
+    format: dll
+  windows_arm64:
+    path: lib/google_java_format.dll
+    format: dll

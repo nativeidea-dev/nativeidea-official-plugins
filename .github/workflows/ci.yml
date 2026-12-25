@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        plugin: [nativevim, mybatisx, database]
+        plugin: [nativevim, mybatisx, database, google-java-format]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -70,6 +70,7 @@ jobs:
             plugins/nativevim/go.sum
             plugins/mybatisx/go.sum
             plugins/database/go.sum
+            plugins/google-java-format/go.sum
       - name: Setup llvm-mingw for Windows ARM64
         if: matrix.target == 'windows_arm64'
         shell: pwsh
@@ -97,7 +98,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          for PLUGIN in nativevim mybatisx database; do
+          for PLUGIN in nativevim mybatisx database google-java-format; do
             echo "=== Building ${PLUGIN} for ${TARGET} ==="
             (
               cd "plugins/${PLUGIN}"
