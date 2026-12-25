@@ -133,6 +133,7 @@ contributes:
     - id: nativeidea.mybatisx.sqlLog
       title: "MybatisX SQL Log"
       slot: bottom_left
+      icon: code
   settings_schema:
     - id: mybatisx
       title: "Tools › MybatisX"

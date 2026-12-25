@@ -1,16 +1,21 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
+	"os"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/nativeidea-dev/nativeidea-plugin-sdk/pkg/pluginapi"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/codeaction"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/diagnostics"
+	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/sqllog"
 )
 
 type mockHost struct {
@@ -36,34 +41,36 @@ type mockHost struct {
 	toolWinCB  map[string]pluginapi.CallbackHandler
 	dialogCB   map[string]pluginapi.CallbackHandler
 
-	gutters          map[string][]pluginapi.GutterMarker
-	diagnostics      map[string][]pluginapi.EditorDiagnostic
-	openedLocs       []pluginapi.OpenLocationRequest
-	shownLocs        []pluginapi.ShowLocationsRequest
-	appliedEdit      []pluginapi.ApplyWorkspaceEditRequest
-	balloons         []pluginapi.ShowBalloonRequest
-	fileIconCalls    []pluginapi.FileIconOverridesRequest
-	toolWindowRoots  map[string]pluginapi.ViewNode
-	shownToolWindows []string
-	modalDialogs     []pluginapi.ShowModalDialogRequest
-	clipboard        string
-	externalActions  map[string]bool
-	executedActions  []pluginapi.ExecuteActionRequest
+	gutters            map[string][]pluginapi.GutterMarker
+	diagnostics        map[string][]pluginapi.EditorDiagnostic
+	openedLocs         []pluginapi.OpenLocationRequest
+	shownLocs          []pluginapi.ShowLocationsRequest
+	appliedEdit        []pluginapi.ApplyWorkspaceEditRequest
+	balloons           []pluginapi.ShowBalloonRequest
+	fileIconCalls      []pluginapi.FileIconOverridesRequest
+	registeredToolWins map[string]pluginapi.RegisterToolWindowRequest
+	toolWindowRoots    map[string]pluginapi.ViewNode
+	shownToolWindows   []string
+	modalDialogs       []pluginapi.ShowModalDialogRequest
+	clipboard          string
+	externalActions    map[string]bool
+	executedActions    []pluginapi.ExecuteActionRequest
 }
 
 func newMockHost(projectRoot string, trusted bool, files map[string]string) *mockHost {
 	return &mockHost{
-		projectRoot:     projectRoot,
-		trusted:         trusted,
-		files:           files,
-		settings:        make(map[string]any),
-		actions:         make(map[string]pluginapi.CallbackHandler),
-		toolWinCB:       make(map[string]pluginapi.CallbackHandler),
-		dialogCB:        make(map[string]pluginapi.CallbackHandler),
-		gutters:         make(map[string][]pluginapi.GutterMarker),
-		diagnostics:     make(map[string][]pluginapi.EditorDiagnostic),
-		toolWindowRoots: make(map[string]pluginapi.ViewNode),
-		externalActions: make(map[string]bool),
+		projectRoot:        projectRoot,
+		trusted:            trusted,
+		files:              files,
+		settings:           make(map[string]any),
+		actions:            make(map[string]pluginapi.CallbackHandler),
+		toolWinCB:          make(map[string]pluginapi.CallbackHandler),
+		dialogCB:           make(map[string]pluginapi.CallbackHandler),
+		gutters:            make(map[string][]pluginapi.GutterMarker),
+		diagnostics:        make(map[string][]pluginapi.EditorDiagnostic),
+		registeredToolWins: make(map[string]pluginapi.RegisterToolWindowRequest),
+		toolWindowRoots:    make(map[string]pluginapi.ViewNode),
+		externalActions:    make(map[string]bool),
 	}
 }
 
@@ -131,6 +138,7 @@ func (h *mockHost) InvokeHost(service, method string, payload []byte, cb plugina
 		case pluginapi.MethodViewRegisterToolWindow:
 			var req pluginapi.RegisterToolWindowRequest
 			_ = json.Unmarshal(payload, &req)
+			h.registeredToolWins[req.ID] = req
 			h.toolWindowRoots[req.ID] = req.Root
 			h.toolWinCB[req.ID] = cb
 			return handle, nil, nil
@@ -955,5 +963,123 @@ public interface ImportBodyMapper {
 	afterSVG := host.gutters["module-a/src/main/java/com/example/mapper/UserMapper.java"][0].IconSVG
 	if afterSVG == beforeSVG {
 		t.Fatalf("expected gutter icon SVG to refresh after icon_style changed to classic")
+	}
+}
+
+func TestSQLLogToolWindowIconAndManifestMetadata(t *testing.T) {
+	host := newMockHost("/workspace/demo", true, nil)
+	ctrl := newMybatisXController(pluginapi.NewClient(host))
+	if err := ctrl.activate(); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	defer ctrl.deactivate()
+
+	req, ok := host.registeredToolWins[sqllog.ToolWindowID]
+	if !ok {
+		t.Fatalf("tool window %q not registered", sqllog.ToolWindowID)
+	}
+	if req.Icon != "code" {
+		t.Fatalf("tool window %q Icon = %q, want %q", sqllog.ToolWindowID, req.Icon, "code")
+	}
+	if req.IconSVG != "" {
+		t.Fatalf("tool window %q IconSVG should be empty when using named icon, got len=%d", sqllog.ToolWindowID, len(req.IconSVG))
+	}
+
+	raw, err := os.ReadFile("nativeidea-plugin.yaml")
+	if err != nil {
+		t.Fatalf("read nativeidea-plugin.yaml: %v", err)
+	}
+
+	// Strict v0.1.4/v0.1.5-compatible manifest schema with KnownFields(true)
+	// matching NativeIDEA host ParsePluginManifest to prevent accidentally
+	// introducing fields unsupported by min_ide_version (e.g. on_use).
+	type actionContribution struct {
+		ID              string   `yaml:"id"`
+		Title           string   `yaml:"title"`
+		Menu            string   `yaml:"menu,omitempty"`
+		Shortcut        string   `yaml:"shortcut,omitempty"`
+		Keywords        []string `yaml:"keywords,omitempty"`
+		Description     string   `yaml:"description,omitempty"`
+		RequiresProject bool     `yaml:"requires_project,omitempty"`
+		EditorOnly      bool     `yaml:"editor_only,omitempty"`
+	}
+	type toolWindowContribution struct {
+		ID    string `yaml:"id"`
+		Title string `yaml:"title"`
+		Slot  string `yaml:"slot,omitempty"`
+		Icon  string `yaml:"icon,omitempty"`
+	}
+	type statusBarContribution struct {
+		ID       string `yaml:"id"`
+		Text     string `yaml:"text"`
+		Tooltip  string `yaml:"tooltip,omitempty"`
+		ActionID string `yaml:"action_id,omitempty"`
+	}
+	type uiThemeContribution struct {
+		ID   string `yaml:"id"`
+		Name string `yaml:"name"`
+		Path string `yaml:"path"`
+		Dark bool   `yaml:"dark,omitempty"`
+	}
+	type fileIconThemeContribution struct {
+		ID   string `yaml:"id"`
+		Name string `yaml:"name"`
+		Path string `yaml:"path"`
+	}
+	type colorSchemeContribution struct {
+		ID   string `yaml:"id"`
+		Name string `yaml:"name"`
+		Path string `yaml:"path"`
+	}
+	type settingsPageContribution struct {
+		ID          string                    `yaml:"id"`
+		Title       string                    `yaml:"title"`
+		Description string                    `yaml:"description,omitempty"`
+		Fields      []pluginapi.SettingsField `yaml:"fields,omitempty"`
+	}
+	type staticContributes struct {
+		Actions        []actionContribution        `yaml:"actions,omitempty"`
+		ToolWindows    []toolWindowContribution    `yaml:"tool_windows,omitempty"`
+		StatusBar      []statusBarContribution     `yaml:"status_bar,omitempty"`
+		UIThemes       []uiThemeContribution       `yaml:"ui_themes,omitempty"`
+		FileIconThemes []fileIconThemeContribution `yaml:"file_icon_themes,omitempty"`
+		ColorSchemes   []colorSchemeContribution   `yaml:"color_schemes,omitempty"`
+		SettingsSchema []settingsPageContribution  `yaml:"settings_schema,omitempty"`
+	}
+	type pluginManifestV014 struct {
+		SchemaVersion    int               `yaml:"schema_version,omitempty"`
+		ID               string            `yaml:"id"`
+		Name             string            `yaml:"name"`
+		Publisher        string            `yaml:"publisher"`
+		Version          string            `yaml:"version"`
+		MinIDEVersion    string            `yaml:"min_ide_version,omitempty"`
+		Description      string            `yaml:"description,omitempty"`
+		Category         string            `yaml:"category,omitempty"`
+		Icon             string            `yaml:"icon,omitempty"`
+		Homepage         string            `yaml:"homepage,omitempty"`
+		Repository       string            `yaml:"repository,omitempty"`
+		ReleaseNotes     string            `yaml:"release_notes,omitempty"`
+		Permissions      []string          `yaml:"permissions,omitempty"`
+		ActivationEvents []string          `yaml:"activation_events,omitempty"`
+		Contributes      staticContributes `yaml:"contributes,omitempty"`
+	}
+
+	var manifest pluginManifestV014
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&manifest); err != nil {
+		t.Fatalf("strict v0.1.4 KnownFields(true) decode of nativeidea-plugin.yaml failed: %v", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		t.Fatalf("unexpected trailing YAML document in nativeidea-plugin.yaml: %v", err)
+	}
+
+	if len(manifest.Contributes.ToolWindows) != 1 {
+		t.Fatalf("expected 1 tool window in manifest, got %d", len(manifest.Contributes.ToolWindows))
+	}
+	tw := manifest.Contributes.ToolWindows[0]
+	if tw.ID != sqllog.ToolWindowID || tw.Slot != pluginapi.SlotBottomLeft || tw.Icon != "code" {
+		t.Fatalf("unexpected sqlLog manifest entry: %+v", tw)
 	}
 }
