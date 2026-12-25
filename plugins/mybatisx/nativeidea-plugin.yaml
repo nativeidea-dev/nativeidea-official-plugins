@@ -134,7 +134,6 @@ contributes:
       title: "MybatisX SQL Log"
       slot: bottom_left
       icon: code
-      on_use: true
   settings_schema:
     - id: mybatisx
       title: "Tools › MybatisX"

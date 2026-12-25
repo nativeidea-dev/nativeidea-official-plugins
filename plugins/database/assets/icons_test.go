@@ -153,6 +153,9 @@ func TestIconPNGTransparentAndCentered(t *testing.T) {
 			}
 		}
 	}
+	if maxX < minX || maxY < minY {
+		t.Fatal("icon.png is completely transparent (no non-transparent pixels found)")
+	}
 	left := minX - b.Min.X
 	right := (b.Max.X - 1) - maxX
 	top := minY - b.Min.Y

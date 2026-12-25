@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"slices"
 	"strings"
@@ -987,24 +989,97 @@ func TestSQLLogToolWindowIconAndManifestMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read nativeidea-plugin.yaml: %v", err)
 	}
-	var manifest struct {
-		Contributes struct {
-			ToolWindows []struct {
-				ID    string `yaml:"id"`
-				Slot  string `yaml:"slot"`
-				Icon  string `yaml:"icon"`
-				OnUse *bool  `yaml:"on_use"`
-			} `yaml:"tool_windows"`
-		} `yaml:"contributes"`
+
+	// Strict v0.1.4/v0.1.5-compatible manifest schema with KnownFields(true)
+	// matching NativeIDEA host ParsePluginManifest to prevent accidentally
+	// introducing fields unsupported by min_ide_version (e.g. on_use).
+	type actionContribution struct {
+		ID              string   `yaml:"id"`
+		Title           string   `yaml:"title"`
+		Menu            string   `yaml:"menu,omitempty"`
+		Shortcut        string   `yaml:"shortcut,omitempty"`
+		Keywords        []string `yaml:"keywords,omitempty"`
+		Description     string   `yaml:"description,omitempty"`
+		RequiresProject bool     `yaml:"requires_project,omitempty"`
+		EditorOnly      bool     `yaml:"editor_only,omitempty"`
 	}
-	if err := yaml.Unmarshal(raw, &manifest); err != nil {
-		t.Fatalf("unmarshal manifest: %v", err)
+	type toolWindowContribution struct {
+		ID    string `yaml:"id"`
+		Title string `yaml:"title"`
+		Slot  string `yaml:"slot,omitempty"`
+		Icon  string `yaml:"icon,omitempty"`
 	}
+	type statusBarContribution struct {
+		ID       string `yaml:"id"`
+		Text     string `yaml:"text"`
+		Tooltip  string `yaml:"tooltip,omitempty"`
+		ActionID string `yaml:"action_id,omitempty"`
+	}
+	type uiThemeContribution struct {
+		ID   string `yaml:"id"`
+		Name string `yaml:"name"`
+		Path string `yaml:"path"`
+		Dark bool   `yaml:"dark,omitempty"`
+	}
+	type fileIconThemeContribution struct {
+		ID   string `yaml:"id"`
+		Name string `yaml:"name"`
+		Path string `yaml:"path"`
+	}
+	type colorSchemeContribution struct {
+		ID   string `yaml:"id"`
+		Name string `yaml:"name"`
+		Path string `yaml:"path"`
+	}
+	type settingsPageContribution struct {
+		ID          string                    `yaml:"id"`
+		Title       string                    `yaml:"title"`
+		Description string                    `yaml:"description,omitempty"`
+		Fields      []pluginapi.SettingsField `yaml:"fields,omitempty"`
+	}
+	type staticContributes struct {
+		Actions        []actionContribution        `yaml:"actions,omitempty"`
+		ToolWindows    []toolWindowContribution    `yaml:"tool_windows,omitempty"`
+		StatusBar      []statusBarContribution     `yaml:"status_bar,omitempty"`
+		UIThemes       []uiThemeContribution       `yaml:"ui_themes,omitempty"`
+		FileIconThemes []fileIconThemeContribution `yaml:"file_icon_themes,omitempty"`
+		ColorSchemes   []colorSchemeContribution   `yaml:"color_schemes,omitempty"`
+		SettingsSchema []settingsPageContribution  `yaml:"settings_schema,omitempty"`
+	}
+	type pluginManifestV014 struct {
+		SchemaVersion    int               `yaml:"schema_version,omitempty"`
+		ID               string            `yaml:"id"`
+		Name             string            `yaml:"name"`
+		Publisher        string            `yaml:"publisher"`
+		Version          string            `yaml:"version"`
+		MinIDEVersion    string            `yaml:"min_ide_version,omitempty"`
+		Description      string            `yaml:"description,omitempty"`
+		Category         string            `yaml:"category,omitempty"`
+		Icon             string            `yaml:"icon,omitempty"`
+		Homepage         string            `yaml:"homepage,omitempty"`
+		Repository       string            `yaml:"repository,omitempty"`
+		ReleaseNotes     string            `yaml:"release_notes,omitempty"`
+		Permissions      []string          `yaml:"permissions,omitempty"`
+		ActivationEvents []string          `yaml:"activation_events,omitempty"`
+		Contributes      staticContributes `yaml:"contributes,omitempty"`
+	}
+
+	var manifest pluginManifestV014
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&manifest); err != nil {
+		t.Fatalf("strict v0.1.4 KnownFields(true) decode of nativeidea-plugin.yaml failed: %v", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		t.Fatalf("unexpected trailing YAML document in nativeidea-plugin.yaml: %v", err)
+	}
+
 	if len(manifest.Contributes.ToolWindows) != 1 {
 		t.Fatalf("expected 1 tool window in manifest, got %d", len(manifest.Contributes.ToolWindows))
 	}
 	tw := manifest.Contributes.ToolWindows[0]
-	if tw.ID != sqllog.ToolWindowID || tw.Slot != pluginapi.SlotBottomLeft || tw.Icon != "code" || tw.OnUse == nil || !*tw.OnUse {
+	if tw.ID != sqllog.ToolWindowID || tw.Slot != pluginapi.SlotBottomLeft || tw.Icon != "code" {
 		t.Fatalf("unexpected sqlLog manifest entry: %+v", tw)
 	}
 }
