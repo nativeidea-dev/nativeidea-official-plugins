@@ -8,6 +8,8 @@ Official first-party plugins for [NativeIDEA](https://github.com/nativeidea-dev/
 | --- | --- | --- |
 | [NativeVim](plugins/nativevim) | `nativeidea.vim` | Official IdeaVim-style modal editing engine (Normal/Insert/Visual/Visual-Line/Visual-Block/Replace, text objects, registers, macros, `.ideavimrc`, Ex commands, and incremental search) |
 | [MybatisX](plugins/mybatisx) | `nativeidea.mybatisx` | Official MyBatis & MyBatis-Plus productivity plugin (bidirectional Java/Kotlin Mapper <-> XML navigation, gutter icons, XML/`#{}`/OGNL completion, diagnostics, quick fixes, and rename augmentation) |
+| [Database](plugins/database) | `nativeidea.database` | Official Database plugin (pure-Go PostgreSQL, MySQL/MariaDB, SQLite, and Redis drivers, Database Explorer, SQL & Redis Query Console, Table Data Editor, Explain Plan, SSH tunnels, and SQL intelligence) |
+| [google-java-format](plugins/google-java-format) | `nativeidea.google-java-format` | Official Google Java Style & AOSP Java formatter plugin (Reformat Code & Format on Save delegation, selection formatting, optimize imports, managed JAR installer, JDK 16+ `--add-exports`, and Restricted Mode safety) |
 
 ## Repository Structure
 

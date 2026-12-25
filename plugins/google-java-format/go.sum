@@ -1,0 +1,4 @@
+github.com/nativeidea-dev/nativeidea-plugin-sdk v0.4.0 h1:n4p8dA3d8aomm1IYglZ61UnwYYeh1fcC9l25vwraV4Q=
+github.com/nativeidea-dev/nativeidea-plugin-sdk v0.4.0/go.mod h1:keMWYeTocx0mk772LFsCTqTvFP/L1WQnNML1oPM6e0M=
+go.yaml.in/yaml/v3 v3.0.6 h1:zcDfvjXEqTQmpjniUBLc91xYJMB2c4QOFxEF/LCEckM=
+go.yaml.in/yaml/v3 v3.0.6/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=

@@ -15,6 +15,7 @@ on:
           - nativevim
           - mybatisx
           - database
+          - google-java-format
       version:
         description: "Release semver version without leading v (e.g. 0.1.0)"
         required: true
