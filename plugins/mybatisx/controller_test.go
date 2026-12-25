@@ -1082,4 +1082,29 @@ func TestSQLLogToolWindowIconAndManifestMetadata(t *testing.T) {
 	if tw.ID != sqllog.ToolWindowID || tw.Slot != pluginapi.SlotBottomLeft || tw.Icon != "code" {
 		t.Fatalf("unexpected sqlLog manifest entry: %+v", tw)
 	}
+
+	if manifest.ID != mybatisxPluginID {
+		t.Fatalf("nativeidea-plugin.yaml id = %q, want %q", manifest.ID, mybatisxPluginID)
+	}
+	if manifest.Version != mybatisxPluginVersion {
+		t.Fatalf("nativeidea-plugin.yaml version = %q, want %q", manifest.Version, mybatisxPluginVersion)
+	}
+	if manifest.MinIDEVersion != "0.1.4" {
+		t.Fatalf("nativeidea-plugin.yaml min_ide_version = %q, want %q", manifest.MinIDEVersion, "0.1.4")
+	}
+
+	extRaw, err := os.ReadFile("nativeext.yaml")
+	if err != nil {
+		t.Fatalf("read nativeext.yaml: %v", err)
+	}
+	var extManifest struct {
+		ID      string `yaml:"id"`
+		Version string `yaml:"version"`
+	}
+	if err := yaml.Unmarshal(extRaw, &extManifest); err != nil {
+		t.Fatalf("unmarshal nativeext.yaml: %v", err)
+	}
+	if extManifest.ID != mybatisxPluginID || extManifest.Version != mybatisxPluginVersion {
+		t.Fatalf("nativeext.yaml mismatch: id=%q version=%q, want id=%q version=%q", extManifest.ID, extManifest.Version, mybatisxPluginID, mybatisxPluginVersion)
+	}
 }
