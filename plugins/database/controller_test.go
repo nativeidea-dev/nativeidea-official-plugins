@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nativeidea-dev/nativeidea-plugin-sdk/pkg/pluginapi"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/driver"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/driver/sqlite"
@@ -22,43 +23,44 @@ import (
 type mockHost struct {
 	mu sync.Mutex
 
-	workspaceInfo   pluginapi.WorkspaceInfoResponse
-	settings        map[string]any
-	secrets         map[string]string
-	secretsAvail    bool
-	sshProfiles     []pluginapi.SSHProfileInfo
-	registeredAct   map[string]bool
-	actionHandlers  map[string]pluginapi.CallbackHandler
-	viewHandlers    map[string]pluginapi.CallbackHandler
-	tabHandlers     map[string]pluginapi.CallbackHandler
-	toolbarHandler  pluginapi.CallbackHandler
-	gutterHandler   pluginapi.CallbackHandler
-	workspaceSub    pluginapi.CallbackHandler
-	completionCB    pluginapi.CallbackHandler
-	hoverCB         pluginapi.CallbackHandler
-	formattingCB    pluginapi.CallbackHandler
-	definitionCB    pluginapi.CallbackHandler
-	modalCallbacks  map[string]pluginapi.CallbackHandler
-	modalRequests   []pluginapi.ShowModalDialogRequest
-	modalUpdates    []pluginapi.UpdateModalDialogRequest
-	closedModals    []string
-	toolWindows     map[string]pluginapi.UpdateToolWindowRequest
-	openedTabs      map[string]pluginapi.OpenEditorTabRequest
-	closedTabs      []string
-	dataTables      map[string]pluginapi.ViewDataTable
-	virtualDocs     []pluginapi.OpenVirtualDocumentRequest
-	activeDoc       *pluginapi.EditorDocumentSnapshot
-	docsByID        map[string]*pluginapi.EditorDocumentSnapshot
-	docsByPath      map[string]*pluginapi.EditorDocumentSnapshot
-	gutterMarkers   map[string][]pluginapi.GutterMarker
-	balloons        []pluginapi.ShowBalloonRequest
-	clipboard       string
-	executedActions []pluginapi.ExecuteActionRequest
-	statusBar       pluginapi.SetStatusBarItemRequest
-	pickFilesPaths  []string
-	saveDestPath    string
-	appliedEdits    []pluginapi.ApplyEditRequest
-	nextHandle      pluginapi.Handle
+	workspaceInfo      pluginapi.WorkspaceInfoResponse
+	settings           map[string]any
+	secrets            map[string]string
+	secretsAvail       bool
+	sshProfiles        []pluginapi.SSHProfileInfo
+	registeredAct      map[string]bool
+	actionHandlers     map[string]pluginapi.CallbackHandler
+	viewHandlers       map[string]pluginapi.CallbackHandler
+	tabHandlers        map[string]pluginapi.CallbackHandler
+	toolbarHandler     pluginapi.CallbackHandler
+	gutterHandler      pluginapi.CallbackHandler
+	workspaceSub       pluginapi.CallbackHandler
+	completionCB       pluginapi.CallbackHandler
+	hoverCB            pluginapi.CallbackHandler
+	formattingCB       pluginapi.CallbackHandler
+	definitionCB       pluginapi.CallbackHandler
+	modalCallbacks     map[string]pluginapi.CallbackHandler
+	modalRequests      []pluginapi.ShowModalDialogRequest
+	modalUpdates       []pluginapi.UpdateModalDialogRequest
+	closedModals       []string
+	registeredToolWins map[string]pluginapi.RegisterToolWindowRequest
+	toolWindows        map[string]pluginapi.UpdateToolWindowRequest
+	openedTabs         map[string]pluginapi.OpenEditorTabRequest
+	closedTabs         []string
+	dataTables         map[string]pluginapi.ViewDataTable
+	virtualDocs        []pluginapi.OpenVirtualDocumentRequest
+	activeDoc          *pluginapi.EditorDocumentSnapshot
+	docsByID           map[string]*pluginapi.EditorDocumentSnapshot
+	docsByPath         map[string]*pluginapi.EditorDocumentSnapshot
+	gutterMarkers      map[string][]pluginapi.GutterMarker
+	balloons           []pluginapi.ShowBalloonRequest
+	clipboard          string
+	executedActions    []pluginapi.ExecuteActionRequest
+	statusBar          pluginapi.SetStatusBarItemRequest
+	pickFilesPaths     []string
+	saveDestPath       string
+	appliedEdits       []pluginapi.ApplyEditRequest
+	nextHandle         pluginapi.Handle
 }
 
 func newMockHost(trusted bool, projectRoot string) *mockHost {
@@ -68,21 +70,22 @@ func newMockHost(trusted bool, projectRoot string) *mockHost {
 			ProjectRoot: projectRoot,
 			Trusted:     trusted,
 		},
-		settings:       make(map[string]any),
-		secrets:        make(map[string]string),
-		secretsAvail:   true,
-		registeredAct:  map[string]bool{actionMybatisXGenerateFromDDL: true},
-		actionHandlers: make(map[string]pluginapi.CallbackHandler),
-		viewHandlers:   make(map[string]pluginapi.CallbackHandler),
-		tabHandlers:    make(map[string]pluginapi.CallbackHandler),
-		modalCallbacks: make(map[string]pluginapi.CallbackHandler),
-		toolWindows:    make(map[string]pluginapi.UpdateToolWindowRequest),
-		openedTabs:     make(map[string]pluginapi.OpenEditorTabRequest),
-		dataTables:     make(map[string]pluginapi.ViewDataTable),
-		docsByID:       make(map[string]*pluginapi.EditorDocumentSnapshot),
-		docsByPath:     make(map[string]*pluginapi.EditorDocumentSnapshot),
-		gutterMarkers:  make(map[string][]pluginapi.GutterMarker),
-		nextHandle:     100,
+		settings:           make(map[string]any),
+		secrets:            make(map[string]string),
+		secretsAvail:       true,
+		registeredAct:      map[string]bool{actionMybatisXGenerateFromDDL: true},
+		actionHandlers:     make(map[string]pluginapi.CallbackHandler),
+		viewHandlers:       make(map[string]pluginapi.CallbackHandler),
+		tabHandlers:        make(map[string]pluginapi.CallbackHandler),
+		modalCallbacks:     make(map[string]pluginapi.CallbackHandler),
+		registeredToolWins: make(map[string]pluginapi.RegisterToolWindowRequest),
+		toolWindows:        make(map[string]pluginapi.UpdateToolWindowRequest),
+		openedTabs:         make(map[string]pluginapi.OpenEditorTabRequest),
+		dataTables:         make(map[string]pluginapi.ViewDataTable),
+		docsByID:           make(map[string]*pluginapi.EditorDocumentSnapshot),
+		docsByPath:         make(map[string]*pluginapi.EditorDocumentSnapshot),
+		gutterMarkers:      make(map[string][]pluginapi.GutterMarker),
+		nextHandle:         100,
 	}
 }
 
@@ -144,6 +147,7 @@ func (h *mockHost) InvokeHost(service, method string, payload []byte, cb plugina
 			var req pluginapi.RegisterToolWindowRequest
 			_ = json.Unmarshal(payload, &req)
 			h.viewHandlers[req.ID] = cb
+			h.registeredToolWins[req.ID] = req
 			h.toolWindows[req.ID] = pluginapi.UpdateToolWindowRequest{
 				ID:      req.ID,
 				Title:   req.Title,
@@ -1358,4 +1362,71 @@ func TestP1ActiveQueryMonotonicIDAndConsoleSwitchResetsSchema(t *testing.T) {
 	}
 	ctrl.cancelRunningQuerySilent("ds-1")
 	ctrl.waitAsync()
+}
+
+func TestToolWindowIconAndManifestMetadata(t *testing.T) {
+	tmp := t.TempDir()
+	host := newMockHost(true, tmp)
+	ctrl := newDatabaseController(pluginapi.NewClient(host), pluginapi.InitConfig{
+		PluginID: databasePluginID,
+		Version:  databasePluginVersion,
+		DataDir:  filepath.Join(tmp, "data"),
+		CacheDir: filepath.Join(tmp, "cache"),
+	})
+	if err := ctrl.activate(); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	defer ctrl.deactivate()
+
+	for _, id := range []string{ui.ToolWindowExplorerID, ui.ToolWindowOutputID} {
+		req, ok := host.registeredToolWins[id]
+		if !ok {
+			t.Fatalf("tool window %q not registered", id)
+		}
+		if req.Icon != "database" {
+			t.Fatalf("tool window %q Icon = %q, want %q", id, req.Icon, "database")
+		}
+		if req.IconSVG != "" {
+			t.Fatalf("tool window %q IconSVG should be empty when using named icon, got len=%d", id, len(req.IconSVG))
+		}
+	}
+
+	raw, err := os.ReadFile("nativeidea-plugin.yaml")
+	if err != nil {
+		t.Fatalf("read nativeidea-plugin.yaml: %v", err)
+	}
+	var manifest struct {
+		Contributes struct {
+			ToolWindows []struct {
+				ID    string `yaml:"id"`
+				Slot  string `yaml:"slot"`
+				Icon  string `yaml:"icon"`
+				OnUse *bool  `yaml:"on_use"`
+			} `yaml:"tool_windows"`
+		} `yaml:"contributes"`
+	}
+	if err := yaml.Unmarshal(raw, &manifest); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	byID := make(map[string]struct {
+		slot  string
+		icon  string
+		onUse *bool
+	})
+	for _, tw := range manifest.Contributes.ToolWindows {
+		byID[tw.ID] = struct {
+			slot  string
+			icon  string
+			onUse *bool
+		}{slot: tw.Slot, icon: tw.Icon, onUse: tw.OnUse}
+	}
+
+	exp, ok := byID[ui.ToolWindowExplorerID]
+	if !ok || exp.icon != "database" || exp.slot != pluginapi.SlotRightTop {
+		t.Fatalf("unexpected explorer manifest entry: %+v", exp)
+	}
+	out, ok := byID[ui.ToolWindowOutputID]
+	if !ok || out.icon != "database" || out.slot != pluginapi.SlotBottomLeft || out.onUse == nil || !*out.onUse {
+		t.Fatalf("unexpected output manifest entry: %+v", out)
+	}
 }

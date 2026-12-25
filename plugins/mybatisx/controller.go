@@ -198,6 +198,7 @@ func (c *mybatisxController) activate() error {
 		ID:    sqllog.ToolWindowID,
 		Title: i18n.New(settings.Locale).SQLLogTitle(),
 		Slot:  pluginapi.SlotBottomLeft,
+		Icon:  "code",
 		Root:  c.sqlLog.BuildToolWindowRoot(settings.Locale),
 	}, c.handleSQLLogViewEvent); err != nil {
 		return err

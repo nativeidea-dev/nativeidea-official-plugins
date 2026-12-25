@@ -146,9 +146,12 @@ contributes:
     - id: nativeidea.database.explorer
       title: "Database"
       slot: right_top
+      icon: database
     - id: nativeidea.database.output
       title: "Database Output"
       slot: bottom_left
+      icon: database
+      on_use: true
   status_bar:
     - id: nativeidea.database.status
       text: "DB: Disconnected"

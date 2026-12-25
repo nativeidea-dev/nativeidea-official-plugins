@@ -2,15 +2,18 @@ package main
 
 import (
 	"encoding/json"
+	"os"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/nativeidea-dev/nativeidea-plugin-sdk/pkg/pluginapi"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/codeaction"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/diagnostics"
+	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/sqllog"
 )
 
 type mockHost struct {
@@ -36,34 +39,36 @@ type mockHost struct {
 	toolWinCB  map[string]pluginapi.CallbackHandler
 	dialogCB   map[string]pluginapi.CallbackHandler
 
-	gutters          map[string][]pluginapi.GutterMarker
-	diagnostics      map[string][]pluginapi.EditorDiagnostic
-	openedLocs       []pluginapi.OpenLocationRequest
-	shownLocs        []pluginapi.ShowLocationsRequest
-	appliedEdit      []pluginapi.ApplyWorkspaceEditRequest
-	balloons         []pluginapi.ShowBalloonRequest
-	fileIconCalls    []pluginapi.FileIconOverridesRequest
-	toolWindowRoots  map[string]pluginapi.ViewNode
-	shownToolWindows []string
-	modalDialogs     []pluginapi.ShowModalDialogRequest
-	clipboard        string
-	externalActions  map[string]bool
-	executedActions  []pluginapi.ExecuteActionRequest
+	gutters            map[string][]pluginapi.GutterMarker
+	diagnostics        map[string][]pluginapi.EditorDiagnostic
+	openedLocs         []pluginapi.OpenLocationRequest
+	shownLocs          []pluginapi.ShowLocationsRequest
+	appliedEdit        []pluginapi.ApplyWorkspaceEditRequest
+	balloons           []pluginapi.ShowBalloonRequest
+	fileIconCalls      []pluginapi.FileIconOverridesRequest
+	registeredToolWins map[string]pluginapi.RegisterToolWindowRequest
+	toolWindowRoots    map[string]pluginapi.ViewNode
+	shownToolWindows   []string
+	modalDialogs       []pluginapi.ShowModalDialogRequest
+	clipboard          string
+	externalActions    map[string]bool
+	executedActions    []pluginapi.ExecuteActionRequest
 }
 
 func newMockHost(projectRoot string, trusted bool, files map[string]string) *mockHost {
 	return &mockHost{
-		projectRoot:     projectRoot,
-		trusted:         trusted,
-		files:           files,
-		settings:        make(map[string]any),
-		actions:         make(map[string]pluginapi.CallbackHandler),
-		toolWinCB:       make(map[string]pluginapi.CallbackHandler),
-		dialogCB:        make(map[string]pluginapi.CallbackHandler),
-		gutters:         make(map[string][]pluginapi.GutterMarker),
-		diagnostics:     make(map[string][]pluginapi.EditorDiagnostic),
-		toolWindowRoots: make(map[string]pluginapi.ViewNode),
-		externalActions: make(map[string]bool),
+		projectRoot:        projectRoot,
+		trusted:            trusted,
+		files:              files,
+		settings:           make(map[string]any),
+		actions:            make(map[string]pluginapi.CallbackHandler),
+		toolWinCB:          make(map[string]pluginapi.CallbackHandler),
+		dialogCB:           make(map[string]pluginapi.CallbackHandler),
+		gutters:            make(map[string][]pluginapi.GutterMarker),
+		diagnostics:        make(map[string][]pluginapi.EditorDiagnostic),
+		registeredToolWins: make(map[string]pluginapi.RegisterToolWindowRequest),
+		toolWindowRoots:    make(map[string]pluginapi.ViewNode),
+		externalActions:    make(map[string]bool),
 	}
 }
 
@@ -131,6 +136,7 @@ func (h *mockHost) InvokeHost(service, method string, payload []byte, cb plugina
 		case pluginapi.MethodViewRegisterToolWindow:
 			var req pluginapi.RegisterToolWindowRequest
 			_ = json.Unmarshal(payload, &req)
+			h.registeredToolWins[req.ID] = req
 			h.toolWindowRoots[req.ID] = req.Root
 			h.toolWinCB[req.ID] = cb
 			return handle, nil, nil
@@ -955,5 +961,50 @@ public interface ImportBodyMapper {
 	afterSVG := host.gutters["module-a/src/main/java/com/example/mapper/UserMapper.java"][0].IconSVG
 	if afterSVG == beforeSVG {
 		t.Fatalf("expected gutter icon SVG to refresh after icon_style changed to classic")
+	}
+}
+
+func TestSQLLogToolWindowIconAndManifestMetadata(t *testing.T) {
+	host := newMockHost("/workspace/demo", true, nil)
+	ctrl := newMybatisXController(pluginapi.NewClient(host))
+	if err := ctrl.activate(); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	defer ctrl.deactivate()
+
+	req, ok := host.registeredToolWins[sqllog.ToolWindowID]
+	if !ok {
+		t.Fatalf("tool window %q not registered", sqllog.ToolWindowID)
+	}
+	if req.Icon != "code" {
+		t.Fatalf("tool window %q Icon = %q, want %q", sqllog.ToolWindowID, req.Icon, "code")
+	}
+	if req.IconSVG != "" {
+		t.Fatalf("tool window %q IconSVG should be empty when using named icon, got len=%d", sqllog.ToolWindowID, len(req.IconSVG))
+	}
+
+	raw, err := os.ReadFile("nativeidea-plugin.yaml")
+	if err != nil {
+		t.Fatalf("read nativeidea-plugin.yaml: %v", err)
+	}
+	var manifest struct {
+		Contributes struct {
+			ToolWindows []struct {
+				ID    string `yaml:"id"`
+				Slot  string `yaml:"slot"`
+				Icon  string `yaml:"icon"`
+				OnUse *bool  `yaml:"on_use"`
+			} `yaml:"tool_windows"`
+		} `yaml:"contributes"`
+	}
+	if err := yaml.Unmarshal(raw, &manifest); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	if len(manifest.Contributes.ToolWindows) != 1 {
+		t.Fatalf("expected 1 tool window in manifest, got %d", len(manifest.Contributes.ToolWindows))
+	}
+	tw := manifest.Contributes.ToolWindows[0]
+	if tw.ID != sqllog.ToolWindowID || tw.Slot != pluginapi.SlotBottomLeft || tw.Icon != "code" || tw.OnUse == nil || !*tw.OnUse {
+		t.Fatalf("unexpected sqlLog manifest entry: %+v", tw)
 	}
 }

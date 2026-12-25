@@ -2,7 +2,9 @@ package assets
 
 import (
 	"encoding/xml"
+	"image/png"
 	"io"
+	"os"
 	"strings"
 	"testing"
 )
@@ -98,5 +100,67 @@ func TestNodeIconLookup(t *testing.T) {
 		if !strings.Contains(svg, "<svg") {
 			t.Fatalf("NodeIcon(%q) returned invalid SVG", k)
 		}
+	}
+}
+
+func TestIconPNGTransparentAndCentered(t *testing.T) {
+	f, err := os.Open("icon.png")
+	if err != nil {
+		t.Fatalf("open icon.png: %v", err)
+	}
+	defer f.Close()
+
+	img, err := png.Decode(f)
+	if err != nil {
+		t.Fatalf("decode icon.png: %v", err)
+	}
+	b := img.Bounds()
+	if b.Dx() != 256 || b.Dy() != 256 {
+		t.Fatalf("icon.png dimensions = %dx%d, want 256x256", b.Dx(), b.Dy())
+	}
+
+	corners := [][2]int{
+		{b.Min.X, b.Min.Y},
+		{b.Max.X - 1, b.Min.Y},
+		{b.Min.X, b.Max.Y - 1},
+		{b.Max.X - 1, b.Max.Y - 1},
+	}
+	for _, pt := range corners {
+		r, g, bl, a := img.At(pt[0], pt[1]).RGBA()
+		if r != 0 || g != 0 || bl != 0 || a != 0 {
+			t.Fatalf("corner (%d,%d) RGBA = (%d,%d,%d,%d), want fully transparent (0,0,0,0)", pt[0], pt[1], r, g, bl, a)
+		}
+	}
+
+	minX, minY := b.Max.X, b.Max.Y
+	maxX, maxY := b.Min.X-1, b.Min.Y-1
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			_, _, _, a := img.At(x, y).RGBA()
+			if a > 0 {
+				if x < minX {
+					minX = x
+				}
+				if x > maxX {
+					maxX = x
+				}
+				if y < minY {
+					minY = y
+				}
+				if y > maxY {
+					maxY = y
+				}
+			}
+		}
+	}
+	left := minX - b.Min.X
+	right := (b.Max.X - 1) - maxX
+	top := minY - b.Min.Y
+	bottom := (b.Max.Y - 1) - maxY
+	if left != right || top != bottom || left != top {
+		t.Fatalf("icon.png margins not symmetric: L=%d R=%d T=%d B=%d", left, right, top, bottom)
+	}
+	if left <= 0 {
+		t.Fatalf("icon.png expected positive transparent margin, got %d", left)
 	}
 }

@@ -15,7 +15,6 @@ import (
 
 	"github.com/nativeidea-dev/nativeidea-plugin-sdk/pkg/pluginapi"
 
-	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/assets"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/driver"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/driver/mysql"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/database/internal/driver/postgres"
@@ -278,7 +277,7 @@ func (c *databaseController) activate() error {
 		ID:         ui.ToolWindowExplorerID,
 		Title:      msg.T(i18n.KeyPluginTitle),
 		Slot:       pluginapi.SlotRightTop,
-		IconSVG:    assets.NodeDataSourceSVG,
+		Icon:       "database",
 		LayoutMode: pluginapi.LayoutModeFill,
 		Toolbar:    ui.BuildExplorerToolbar(expState, msg),
 		Root:       ui.BuildExplorerRoot(expState, msg),
@@ -291,7 +290,7 @@ func (c *databaseController) activate() error {
 		ID:         ui.ToolWindowOutputID,
 		Title:      "Database Output",
 		Slot:       pluginapi.SlotBottomLeft,
-		IconSVG:    assets.IconSVG,
+		Icon:       "database",
 		LayoutMode: pluginapi.LayoutModeFill,
 		Root:       ui.BuildOutputRoot(outState, msg),
 	}, c.handleOutputEvent); err != nil {
