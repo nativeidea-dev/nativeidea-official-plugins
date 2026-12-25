@@ -32,7 +32,7 @@ import (
 const (
 	databasePluginID      = "nativeidea.database"
 	databasePluginName    = "Database"
-	databasePluginVersion = "0.1.0"
+	databasePluginVersion = "0.1.1"
 
 	// Workbench action IDs contributed in nativeidea-plugin.yaml.
 	actionNewDataSource      = "nativeidea.database.newDataSource"

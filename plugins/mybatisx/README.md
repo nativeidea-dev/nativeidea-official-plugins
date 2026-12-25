@@ -23,6 +23,9 @@ Official MyBatis & MyBatis-Plus productivity plugin for NativeIDEA (`nativeidea.
 ### v0.3.0
 - **Database Query Console Handoff**: Detects the optional `nativeidea.database` plugin (`nativeidea.database.openConsoleWithSql`) and adds toolbar/context-menu actions in the MybatisX SQL Log tool window to open restored SQL directly in a Database Query Console (requires NativeIDEA `>= 0.1.4`).
 
+### v0.3.1
+- **Tool Window Stripe Icon & Manifest Compatibility**: Uses the named `code` stripe icon for the MybatisX SQL Log tool window and enforces strict `v0.1.4`/`v0.1.5` `KnownFields(true)` manifest compatibility.
+
 ## Build & Test
 
 ```sh

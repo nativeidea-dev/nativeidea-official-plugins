@@ -2,7 +2,7 @@ schema_version: 1
 id: nativeidea.mybatisx
 name: "MybatisX"
 publisher: nativeidea
-version: "0.3.0"
+version: "0.3.1"
 min_ide_version: "0.1.4"
 icon: "assets/icon.png"
 description: "Official MyBatis & MyBatis-Plus productivity plugin for NativeIDEA: bidirectional Mapper/XML navigation, SmartJPA method completion & SQL generation, real-time SQL log restoration with Database Query Console handoff, offline DDL/Entity code generator, MyBatis tag-preserving SQL formatter, hover type hints, diagnostics, quick fixes, rename augmentation, and Project View bird icons."

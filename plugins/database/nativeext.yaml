@@ -1,7 +1,7 @@
 schema_version: 1
 id: nativeidea.database
 name: "Database"
-version: "0.1.0"
+version: "0.1.1"
 abi:
   major: 1
   minor: 0
