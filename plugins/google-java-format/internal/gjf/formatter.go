@@ -62,23 +62,30 @@ var (
 func ResolveTarget(settings Settings, managedDir string) (ResolvedTarget, error) {
 	s := settings.Normalize()
 	if s.ExecutablePath != "" {
-		st, err := os.Stat(s.ExecutablePath)
+		if err := validateCLIPathArg(s.ExecutablePath, "executable path"); err != nil {
+			return ResolvedTarget{}, err
+		}
+		absPath, err := filepath.Abs(s.ExecutablePath)
+		if err != nil {
+			return ResolvedTarget{}, fmt.Errorf("resolve configured executable path %q: %w", s.ExecutablePath, err)
+		}
+		st, err := os.Stat(absPath)
 		if err != nil {
 			return ResolvedTarget{}, fmt.Errorf("configured executable path %q not found: %w", s.ExecutablePath, err)
 		}
 		if st.IsDir() {
 			return ResolvedTarget{}, fmt.Errorf("configured executable path %q is a directory; specify a google-java-format binary or -all-deps.jar file", s.ExecutablePath)
 		}
-		if strings.EqualFold(filepath.Ext(s.ExecutablePath), ".jar") {
+		if strings.EqualFold(filepath.Ext(absPath), ".jar") {
 			return ResolvedTarget{
 				Kind:   TargetJAR,
-				Path:   s.ExecutablePath,
+				Path:   absPath,
 				Source: "custom",
 			}, nil
 		}
 		return ResolvedTarget{
 			Kind:   TargetBinary,
-			Path:   s.ExecutablePath,
+			Path:   absPath,
 			Source: "custom",
 		}, nil
 	}

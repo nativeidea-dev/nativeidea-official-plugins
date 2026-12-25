@@ -67,7 +67,10 @@ func PositionToUTF8Offset(text string, pos pluginapi.EditorPosition) int {
 	}
 	col := 0
 	for i < len(text) {
-		if text[i] == '\n' || text[i] == '\r' {
+		if text[i] == '\n' {
+			break
+		}
+		if text[i] == '\r' && i+1 < len(text) && text[i+1] == '\n' {
 			break
 		}
 		r, size := utf8.DecodeRuneInString(text[i:])
@@ -85,6 +88,8 @@ func PositionToUTF8Offset(text string, pos pluginapi.EditorPosition) int {
 }
 
 // UTF8OffsetToPosition converts a UTF-8 byte offset to a 0-based line and UTF-16 column.
+// CRLF ("\r\n") terminators are treated symmetrically with PositionToUTF8Offset so the
+// trailing "\r" before "\n" does not inflate the line's column count.
 func UTF8OffsetToPosition(text string, byteOffset int) pluginapi.EditorPosition {
 	if byteOffset < 0 {
 		byteOffset = 0
@@ -95,6 +100,10 @@ func UTF8OffsetToPosition(text string, byteOffset int) pluginapi.EditorPosition 
 	line := 0
 	col := 0
 	for i := 0; i < byteOffset; {
+		if text[i] == '\r' && i+1 < len(text) && text[i+1] == '\n' {
+			i++
+			continue
+		}
 		r, size := utf8.DecodeRuneInString(text[i:])
 		if i+size > byteOffset {
 			break
@@ -232,6 +241,17 @@ func ComputeMinimalDiff(before, after string) (startByte, endByte int, replaceme
 		}
 		endBefore -= s1
 		endAfter -= s2
+	}
+
+	// Never split a CRLF ("\r\n") terminator at either boundary of the diff span.
+	if prefix > 0 && prefix < len(before) && before[prefix-1] == '\r' && before[prefix] == '\n' {
+		prefix--
+	}
+	if endBefore > prefix && endBefore < len(before) && before[endBefore-1] == '\r' && before[endBefore] == '\n' {
+		endBefore++
+		if endAfter < len(after) {
+			endAfter++
+		}
 	}
 
 	return prefix, endBefore, after[prefix:endAfter], true

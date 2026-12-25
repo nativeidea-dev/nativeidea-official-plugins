@@ -74,7 +74,7 @@ contributes:
     - id: nativeidea.google-java-format.installManaged
       title: "google-java-format: Download / Update Managed JAR"
       menu: Tools
-      description: "Download or update the latest google-java-format all-deps JAR into the plugin data directory"
+      description: "Download or update the verified google-java-format all-deps JAR into the plugin data directory"
       keywords:
         - google-java-format
         - java
@@ -110,8 +110,8 @@ contributes:
             - aosp
         - key: format_on_save
           type: bool
-          label: "Format Java Files on Save"
-          description: "Automatically run google-java-format when saving a .java file in a trusted workspace."
+          label: "Format Java Files on Save (Post-Save Fallback)"
+          description: "Recommended: use NativeIDEA Settings › Tools › Actions on Save › Reformat Code, which runs google-java-format pre-save via the native formatting provider. Enable this toggle only if you want post-save Java formatting independently."
           section: "General"
           default: false
         - key: skip_sorting_imports

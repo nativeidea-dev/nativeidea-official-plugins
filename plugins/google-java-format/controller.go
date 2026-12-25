@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/nativeidea-dev/nativeidea-plugin-sdk/pkg/pluginapi"
 
@@ -34,7 +35,20 @@ const (
 	formatterProviderID = "nativeidea.google-java-format.formatter"
 	statusBarID         = "nativeidea.google-java-format.status"
 	settingsPageID      = "google-java-format"
+
+	recentFormatWindow = 5 * time.Second
+	autoSaveCooldown   = 2 * time.Second
 )
+
+type docCancelEntry struct {
+	seq    uint64
+	cancel context.CancelFunc
+}
+
+type recentFormatEntry struct {
+	hash string
+	at   time.Time
+}
 
 type gjfController struct {
 	client    *pluginapi.Client
@@ -50,44 +64,58 @@ type gjfController struct {
 	wg          sync.WaitGroup
 
 	installing atomic.Bool
+	nowFn      func() time.Time // injectable clock for deterministic cooldown tests
 
 	// mu protects all in-memory controller state.
 	// INVARIANT: NEVER hold mu across any c.client.* (invoke_host) call or blocking I/O.
-	mu                sync.RWMutex
-	active            bool
-	settings          gjf.Settings
-	hasProject        bool
-	workspaceTrusted  bool
-	activeDocPath     string
-	activeDocLang     string
-	lastStatusSent    bool
-	lastStatusReq     pluginapi.SetStatusBarItemRequest
-	lastSavedHashByID map[string]string
+	mu                    sync.RWMutex
+	active                bool
+	settings              gjf.Settings
+	hasProject            bool
+	workspaceTrusted      bool
+	activeDocPath         string
+	activeDocLang         string
+	lastStatusSent        bool
+	lastStatusReq         pluginapi.SetStatusBarItemRequest
+	lastSavedHashByID     map[string]string
+	lastAutoSaveAtByID    map[string]time.Time
+	recentFormattedByPath map[string]recentFormatEntry
+	docFormatSeq          uint64
+	docFormatCancels      map[string]docCancelEntry
 }
 
 func newGJFController(client *pluginapi.Client, initCfg pluginapi.InitConfig) *gjfController {
 	dataDir := strings.TrimSpace(initCfg.DataDir)
 	if dataDir == "" {
-		if base, err := os.UserConfigDir(); err == nil && base != "" {
+		if base, err := os.UserConfigDir(); err == nil && strings.TrimSpace(base) != "" {
 			dataDir = filepath.Join(base, "nativeidea", "plugins", pluginID)
-		} else {
-			dataDir = filepath.Join(os.TempDir(), "nativeidea-google-java-format-data")
 		}
 	}
 
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 
 	return &gjfController{
-		client:            client,
-		initCfg:           initCfg,
-		dataDir:           dataDir,
-		runner:            gjf.NewRunner(dataDir),
-		installer:         gjf.NewInstaller(dataDir),
-		rootCtx:           rootCtx,
-		rootCancel:        rootCancel,
-		settings:          gjf.DefaultSettings(),
-		lastSavedHashByID: make(map[string]string),
+		client:                client,
+		initCfg:               initCfg,
+		dataDir:               dataDir,
+		runner:                gjf.NewRunner(dataDir),
+		installer:             gjf.NewInstaller(dataDir),
+		rootCtx:               rootCtx,
+		rootCancel:            rootCancel,
+		nowFn:                 time.Now,
+		settings:              gjf.DefaultSettings(),
+		lastSavedHashByID:     make(map[string]string),
+		lastAutoSaveAtByID:    make(map[string]time.Time),
+		recentFormattedByPath: make(map[string]recentFormatEntry),
+		docFormatCancels:      make(map[string]docCancelEntry),
 	}
+}
+
+func (c *gjfController) now() time.Time {
+	if c != nil && c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
 }
 
 func (c *gjfController) context() context.Context {
@@ -115,6 +143,103 @@ func (c *gjfController) startAsync(fn func(ctx context.Context)) bool {
 		fn(ctx)
 	}()
 	return true
+}
+
+func (c *gjfController) beginDocFormat(parent context.Context, docID string) (context.Context, context.CancelFunc, uint64) {
+	ctx, cancel := context.WithCancel(parent)
+	if docID == "" {
+		return ctx, cancel, 0
+	}
+	c.mu.Lock()
+	prev, hadPrev := c.docFormatCancels[docID]
+	c.docFormatSeq++
+	seq := c.docFormatSeq
+	c.docFormatCancels[docID] = docCancelEntry{seq: seq, cancel: cancel}
+	c.mu.Unlock()
+	if hadPrev && prev.cancel != nil {
+		prev.cancel()
+	}
+	return ctx, cancel, seq
+}
+
+func (c *gjfController) endDocFormat(docID string, seq uint64, cancel context.CancelFunc) {
+	if cancel != nil {
+		cancel()
+	}
+	if docID == "" || seq == 0 {
+		return
+	}
+	c.mu.Lock()
+	if cur, ok := c.docFormatCancels[docID]; ok && cur.seq == seq {
+		delete(c.docFormatCancels, docID)
+	}
+	c.mu.Unlock()
+}
+
+func (c *gjfController) cancelDocFormat(docID string) {
+	if docID == "" {
+		return
+	}
+	c.mu.Lock()
+	prev, ok := c.docFormatCancels[docID]
+	if ok {
+		delete(c.docFormatCancels, docID)
+	}
+	c.mu.Unlock()
+	if ok && prev.cancel != nil {
+		prev.cancel()
+	}
+}
+
+func normalizeDocPathKey(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	return filepath.ToSlash(filepath.Clean(trimmed))
+}
+
+func (c *gjfController) recordRecentFormatted(path, text string) {
+	key := normalizeDocPathKey(path)
+	if key == "" {
+		return
+	}
+	now := c.now()
+	h := textHash(text)
+	c.mu.Lock()
+	c.recentFormattedByPath[key] = recentFormatEntry{hash: h, at: now}
+	// Prune stale entries to keep map bounded.
+	if len(c.recentFormattedByPath) > 64 {
+		for k, entry := range c.recentFormattedByPath {
+			if now.Sub(entry.at) > recentFormatWindow {
+				delete(c.recentFormattedByPath, k)
+			}
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *gjfController) wasRecentlyFormatted(path, hash string) bool {
+	key := normalizeDocPathKey(path)
+	if key == "" || hash == "" {
+		return false
+	}
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.recentFormattedByPath[key]
+	if !ok {
+		return false
+	}
+	if now.Sub(entry.at) > recentFormatWindow {
+		delete(c.recentFormattedByPath, key)
+		return false
+	}
+	if entry.hash == hash {
+		delete(c.recentFormattedByPath, key)
+		return true
+	}
+	return false
 }
 
 func (c *gjfController) activate() error {
@@ -178,7 +303,7 @@ func (c *gjfController) activate() error {
 		ID:          actionInstallManaged,
 		Title:       "google-java-format: Download / Update Managed JAR",
 		Menu:        "Tools",
-		Description: "Download or update the latest google-java-format all-deps JAR into the plugin data directory",
+		Description: "Download or update the verified google-java-format all-deps JAR into the plugin data directory",
 		Keywords:    []string{"google-java-format", "java", "download", "install", "update", "jar", "gjf"},
 	}, c.handleInstallManagedAction); err != nil {
 		return err
@@ -224,6 +349,19 @@ func (c *gjfController) deactivate() {
 	cancel := c.rootCancel
 	c.lifecycleMu.Unlock()
 
+	c.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(c.docFormatCancels))
+	for _, entry := range c.docFormatCancels {
+		if entry.cancel != nil {
+			cancels = append(cancels, entry.cancel)
+		}
+	}
+	clear(c.docFormatCancels)
+	c.mu.Unlock()
+
+	for _, fn := range cancels {
+		fn()
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -233,6 +371,8 @@ func (c *gjfController) deactivate() {
 	c.active = false
 	c.lastStatusSent = false
 	clear(c.lastSavedHashByID)
+	clear(c.lastAutoSaveAtByID)
+	clear(c.recentFormattedByPath)
 	c.mu.Unlock()
 }
 
@@ -262,8 +402,8 @@ func settingsPageRequest() pluginapi.RegisterSettingsPageRequest {
 			{
 				Key:         "format_on_save",
 				Type:        pluginapi.FieldBool,
-				Label:       "Format Java Files on Save",
-				Description: "Automatically run google-java-format when saving a .java file in a trusted workspace.",
+				Label:       "Format Java Files on Save (Post-Save Fallback)",
+				Description: "Recommended: use NativeIDEA Settings › Tools › Actions on Save › Reformat Code, which runs google-java-format pre-save via the native formatting provider. Enable this toggle only if you want post-save Java formatting independently.",
 				Section:     "General",
 				Default:     false,
 			},
@@ -441,25 +581,20 @@ func (c *gjfController) refreshWorkspaceAndActiveDoc() {
 	}
 }
 
-// checkTrusted queries current host workspace trust state. In Restricted Mode
-// (an open untrusted workspace), external formatter execution and downloads
-// are strictly blocked.
+// checkTrusted queries current host workspace trust state.
+// It fails closed whenever WorkspaceInfo() IPC fails or when an open workspace
+// is untrusted (Restricted Mode).
 func (c *gjfController) checkTrusted() (trusted bool, restricted bool) {
-	if info, err := c.client.WorkspaceInfo(); err == nil {
-		c.mu.Lock()
-		c.hasProject = info.HasProject
-		c.workspaceTrusted = info.Trusted
-		c.mu.Unlock()
-		if info.HasProject && !info.Trusted {
-			return false, true
-		}
-		return true, false
+	info, err := c.client.WorkspaceInfo()
+	if err != nil {
+		// Fail closed on IPC error: never assume trust when host state is unknown.
+		return false, true
 	}
-	c.mu.RLock()
-	hasProj := c.hasProject
-	wsTrusted := c.workspaceTrusted
-	c.mu.RUnlock()
-	if hasProj && !wsTrusted {
+	c.mu.Lock()
+	c.hasProject = info.HasProject
+	c.workspaceTrusted = info.Trusted
+	c.mu.Unlock()
+	if info.HasProject && !info.Trusted {
 		return false, true
 	}
 	return true, false
@@ -589,13 +724,17 @@ func (c *gjfController) handleFormattingProvider(req pluginapi.FormattingProvide
 
 	res, err := c.runner.Format(c.context(), formatReq)
 	if err != nil {
+		// Notify the user and return Handled=true with nil error so the C-ABI boundary
+		// serializes Handled=true and the host does NOT fall back to a conflicting formatter.
 		c.notifyFormatError(err)
-		return pluginapi.FormattingProviderResponse{Handled: true}, err
+		return pluginapi.FormattingProviderResponse{Handled: true}, nil
 	}
 	if !res.Changed {
+		c.recordRecentFormatted(req.Path, req.Text)
 		return pluginapi.FormattingProviderResponse{Handled: true}, nil
 	}
 
+	c.recordRecentFormatted(req.Path, res.Formatted)
 	edits := gjf.ComputeLanguageTextEdits(req.Text, res.Formatted)
 	return pluginapi.FormattingProviderResponse{
 		Handled: true,
@@ -637,7 +776,7 @@ func (c *gjfController) runEditorFormatAction(mode gjf.FormatMode) (pluginapi.Ac
 		c.notify(pluginapi.SeverityInfo, "No Active Editor", msg)
 		return pluginapi.ActionInvokeResult{OK: false, Message: msg}, nil
 	}
-	doc := active.Document
+	doc := *active.Document
 	if !isJavaDocument(doc.Path, doc.LanguageID) {
 		msg := "google-java-format only applies to Java (.java) files."
 		c.notify(pluginapi.SeverityInfo, "Not a Java File", msg)
@@ -670,32 +809,51 @@ func (c *gjfController) runEditorFormatAction(mode gjf.FormatMode) (pluginapi.Ac
 		req.SelLengthUTF16 = length
 	}
 
-	res, err := c.runner.Format(c.context(), req)
-	if err != nil {
-		c.notifyFormatError(err)
-		return pluginapi.ActionInvokeResult{OK: false, Message: err.Error()}, nil
-	}
+	started := c.startAsync(func(rootCtx context.Context) {
+		docCtx, cancel, seq := c.beginDocFormat(rootCtx, doc.ID)
+		defer c.endDocFormat(doc.ID, seq, cancel)
 
-	if !res.Changed {
-		return pluginapi.ActionInvokeResult{OK: true, Message: "Already formatted"}, nil
-	}
+		res, err := c.runner.Format(docCtx, req)
+		if err != nil {
+			if docCtx.Err() == nil {
+				c.notifyFormatError(err)
+			}
+			return
+		}
+		if docCtx.Err() != nil {
+			return
+		}
+		if !res.Changed {
+			c.recordRecentFormatted(doc.Path, doc.Text)
+			return
+		}
 
-	if err := c.applyMinimalEditorEdit(doc, res.Formatted); err != nil {
-		c.notify(pluginapi.SeverityError, "Failed to Apply Format Edit", err.Error())
-		return pluginapi.ActionInvokeResult{OK: false, Message: err.Error()}, nil
-	}
+		applied, applyErr := c.applyMinimalEditorEdit(&doc, res.Formatted)
+		if applyErr != nil {
+			c.notify(pluginapi.SeverityError, "Failed to Apply Format Edit", applyErr.Error())
+			return
+		}
+		if !applied {
+			c.notify(pluginapi.SeverityInfo, "Format Skipped", "Document changed while google-java-format was running; re-run to format the latest buffer.")
+			return
+		}
 
-	c.updateStatusBar()
-	return pluginapi.ActionInvokeResult{OK: true, Message: "Formatted"}, nil
+		c.recordRecentFormatted(doc.Path, res.Formatted)
+		c.updateStatusBar()
+	})
+	if !started {
+		return pluginapi.ActionInvokeResult{OK: false, Message: "Plugin is deactivating"}, nil
+	}
+	return pluginapi.ActionInvokeResult{OK: true, Message: "Formatting..."}, nil
 }
 
-func (c *gjfController) applyMinimalEditorEdit(doc *pluginapi.EditorDocumentSnapshot, formatted string) error {
+func (c *gjfController) applyMinimalEditorEdit(doc *pluginapi.EditorDocumentSnapshot, formatted string) (bool, error) {
 	startByte, endByte, replacement, changed := gjf.ComputeMinimalDiff(doc.Text, formatted)
 	if !changed {
-		return nil
+		return false, nil
 	}
 	nextCaret := gjf.AdjustCaretOffset(doc.CaretOffsetUTF8, startByte, endByte, len(replacement), len(formatted))
-	_, err := c.client.ApplyEdit(pluginapi.ApplyEditRequest{
+	resp, err := c.client.ApplyEdit(pluginapi.ApplyEditRequest{
 		DocumentID:      doc.ID,
 		ExpectedVersion: doc.Version,
 		Edits: []pluginapi.EditorTextEdit{
@@ -708,7 +866,10 @@ func (c *gjfController) applyMinimalEditorEdit(doc *pluginapi.EditorDocumentSnap
 		CaretOffsetUTF8: &nextCaret,
 		RevealCaret:     false,
 	})
-	return err
+	if err != nil {
+		return false, err
+	}
+	return resp.Applied, nil
 }
 
 func (c *gjfController) handleToggleStyleAction(_ pluginapi.ActionInvokeEvent) (pluginapi.ActionInvokeResult, error) {
@@ -743,13 +904,18 @@ func (c *gjfController) handleInstallManagedAction(_ pluginapi.ActionInvokeEvent
 		c.updateStatusBar()
 		return pluginapi.ActionInvokeResult{OK: false, Message: msg}, nil
 	}
+	if strings.TrimSpace(c.dataDir) == "" {
+		msg := "Managed JAR download is unavailable because no plugin data directory is configured. Set Executable Path in Settings instead."
+		c.notify(pluginapi.SeverityError, "Managed Storage Unavailable", msg)
+		return pluginapi.ActionInvokeResult{OK: false, Message: msg}, nil
+	}
 	if !c.installing.CompareAndSwap(false, true) {
 		msg := "A google-java-format JAR download is already in progress."
 		c.notify(pluginapi.SeverityInfo, "Download In Progress", msg)
 		return pluginapi.ActionInvokeResult{OK: true, Message: msg}, nil
 	}
 
-	c.notify(pluginapi.SeverityInfo, "google-java-format", "Downloading latest google-java-format all-deps JAR from GitHub Releases...")
+	c.notify(pluginapi.SeverityInfo, "google-java-format", fmt.Sprintf("Downloading verified google-java-format %s all-deps JAR from GitHub Releases...", gjf.PinnedDefaultVersion))
 
 	started := c.startAsync(func(ctx context.Context) {
 		defer c.installing.Store(false)
@@ -763,7 +929,7 @@ func (c *gjfController) handleInstallManagedAction(_ pluginapi.ActionInvokeEvent
 		c.notify(
 			pluginapi.SeveritySuccess,
 			"google-java-format Installed",
-			fmt.Sprintf("Installed google-java-format %s into plugin managed storage.", installed.Version),
+			fmt.Sprintf("Installed verified google-java-format %s into plugin managed storage.", installed.Version),
 		)
 	})
 	if !started {
@@ -782,6 +948,8 @@ func (c *gjfController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) error 
 		c.hasProject = strings.TrimSpace(ev.ProjectRoot) != ""
 		c.workspaceTrusted = ev.Trusted
 		clear(c.lastSavedHashByID)
+		clear(c.lastAutoSaveAtByID)
+		clear(c.recentFormattedByPath)
 		c.mu.Unlock()
 		c.reloadSettings()
 		c.updateStatusBar()
@@ -793,11 +961,17 @@ func (c *gjfController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) error 
 		c.activeDocPath = ""
 		c.activeDocLang = ""
 		clear(c.lastSavedHashByID)
+		clear(c.lastAutoSaveAtByID)
+		clear(c.recentFormattedByPath)
 		c.mu.Unlock()
 		c.updateStatusBar()
 
 	case pluginapi.WorkspaceEventActiveChanged, pluginapi.WorkspaceEventDocumentOpened:
 		c.mu.Lock()
+		if strings.TrimSpace(ev.ProjectRoot) != "" {
+			c.hasProject = true
+			c.workspaceTrusted = ev.Trusted
+		}
 		if ev.Document != nil {
 			c.activeDocPath = ev.Document.Path
 			c.activeDocLang = ev.Document.LanguageID
@@ -810,13 +984,28 @@ func (c *gjfController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) error 
 		c.updateStatusBar()
 
 	case pluginapi.WorkspaceEventDocumentClosed:
+		if strings.TrimSpace(ev.ProjectRoot) != "" {
+			c.mu.Lock()
+			c.hasProject = true
+			c.workspaceTrusted = ev.Trusted
+			c.mu.Unlock()
+		}
 		if ev.Document != nil {
+			c.cancelDocFormat(ev.Document.ID)
 			c.mu.Lock()
 			delete(c.lastSavedHashByID, ev.Document.ID)
+			delete(c.lastAutoSaveAtByID, ev.Document.ID)
+			delete(c.recentFormattedByPath, normalizeDocPathKey(ev.Document.Path))
 			c.mu.Unlock()
 		}
 
 	case pluginapi.WorkspaceEventDocumentSaved:
+		if strings.TrimSpace(ev.ProjectRoot) != "" {
+			c.mu.Lock()
+			c.hasProject = true
+			c.workspaceTrusted = ev.Trusted
+			c.mu.Unlock()
+		}
 		c.handleDocumentSaved(ev)
 	}
 	return nil
@@ -842,30 +1031,49 @@ func (c *gjfController) handleDocumentSaved(ev pluginapi.WorkspaceEvent) {
 	}
 
 	docID := ev.Document.ID
+	docPath := ev.Document.Path
 	docVersion := ev.Document.Version
 	docText := ev.Document.Text
 	savedHash := textHash(docText)
 
-	// Guard against re-formatting the save we just triggered.
+	// 1. Skip if native host Actions on Save -> Reformat Code already formatted this exact text
+	// via handleFormattingProvider just before save.
+	if c.wasRecentlyFormatted(docPath, savedHash) {
+		return
+	}
+
+	now := c.now()
 	c.mu.Lock()
+	// 2. Skip the follow-up save triggered by our own auto-save.
 	if c.lastSavedHashByID[docID] == savedHash {
 		delete(c.lastSavedHashByID, docID)
 		c.mu.Unlock()
 		return
 	}
+	// 3. Per-doc auto-save circuit breaker (max 1 auto-save per autoSaveCooldown window)
+	// so conflicting host save actions can never create an infinite save loop.
+	if lastAt, ok := c.lastAutoSaveAtByID[docID]; ok && now.Sub(lastAt) < autoSaveCooldown {
+		c.mu.Unlock()
+		return
+	}
 	c.mu.Unlock()
 
-	c.startAsync(func(ctx context.Context) {
-		res, err := c.runner.Format(ctx, gjf.FormatRequest{
+	c.startAsync(func(rootCtx context.Context) {
+		docCtx, cancel, seq := c.beginDocFormat(rootCtx, docID)
+		defer c.endDocFormat(docID, seq, cancel)
+
+		res, err := c.runner.Format(docCtx, gjf.FormatRequest{
 			Source:   docText,
 			Settings: settings,
 			Mode:     gjf.ModeFullFile,
 		})
 		if err != nil {
-			c.notifyFormatError(err)
+			if docCtx.Err() == nil {
+				c.notifyFormatError(err)
+			}
 			return
 		}
-		if !res.Changed {
+		if docCtx.Err() != nil || !res.Changed {
 			return
 		}
 
@@ -890,11 +1098,28 @@ func (c *gjfController) handleDocumentSaved(ev pluginapi.WorkspaceEvent) {
 			return
 		}
 
+		// Verify docID is STILL the active tab before issuing DocCmdSave so we NEVER
+		// accidentally save a different file if the user switched tabs mid-format.
+		active, activeErr := c.client.ActiveDocument()
+		if activeErr != nil || !active.HasDocument || active.Document == nil || active.Document.ID != docID {
+			return
+		}
+
+		formattedHash := textHash(res.Formatted)
+		saveTime := c.now()
 		c.mu.Lock()
-		c.lastSavedHashByID[docID] = textHash(res.Formatted)
+		c.lastSavedHashByID[docID] = formattedHash
+		c.lastAutoSaveAtByID[docID] = saveTime
 		c.mu.Unlock()
 
-		_, _ = c.client.DocumentCommand(pluginapi.DocCmdSave)
+		cmdResp, cmdErr := c.client.DocumentCommand(pluginapi.DocCmdSave)
+		if cmdErr != nil || !cmdResp.OK {
+			c.mu.Lock()
+			if c.lastSavedHashByID[docID] == formattedHash {
+				delete(c.lastSavedHashByID, docID)
+			}
+			c.mu.Unlock()
+		}
 	})
 }
 

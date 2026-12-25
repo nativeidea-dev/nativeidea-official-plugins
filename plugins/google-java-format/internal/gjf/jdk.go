@@ -123,22 +123,29 @@ func ResolveJavaBinary(customPath string) (string, error) {
 	}
 
 	if custom := strings.TrimSpace(customPath); custom != "" {
-		info, err := os.Stat(custom)
+		if err := validateCLIPathArg(custom, "Java path"); err != nil {
+			return "", err
+		}
+		absCustom, err := filepath.Abs(custom)
+		if err != nil {
+			return "", fmt.Errorf("resolve configured Java path %q: %w", custom, err)
+		}
+		info, err := os.Stat(absCustom)
 		if err != nil {
 			return "", fmt.Errorf("configured Java path %q not found: %w", custom, err)
 		}
 		if info.IsDir() {
-			candidate := filepath.Join(custom, "bin", javaName)
+			candidate := filepath.Join(absCustom, "bin", javaName)
 			if isExecutableFile(candidate) {
 				return candidate, nil
 			}
-			candidate = filepath.Join(custom, javaName)
+			candidate = filepath.Join(absCustom, javaName)
 			if isExecutableFile(candidate) {
 				return candidate, nil
 			}
 			return "", fmt.Errorf("configured Java path %q is a directory without %s", custom, javaName)
 		}
-		return custom, nil
+		return absCustom, nil
 	}
 
 	if javaHome := strings.TrimSpace(os.Getenv("JAVA_HOME")); javaHome != "" {
@@ -176,7 +183,7 @@ func DetectJDKVersion(ctx context.Context, javaPath string) (JDKInfo, error) {
 	defer cancel()
 
 	cmd := exec.CommandContext(probeCtx, clean, "-version")
-	applyHiddenProcessAttrs(cmd)
+	configureSubprocess(cmd)
 	outBuf := newLimitedBuffer(64 << 10)
 	cmd.Stdout = outBuf
 	cmd.Stderr = outBuf
@@ -201,15 +208,34 @@ func DetectJDKVersion(ctx context.Context, javaPath string) (JDKInfo, error) {
 	return info, nil
 }
 
+// validateCLIPathArg rejects relative paths starting with "-" or "@" to prevent
+// flag injection and OpenJDK @argfile expansion.
+func validateCLIPathArg(raw, label string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "@") {
+		return fmt.Errorf("invalid %s %q: paths must not start with '-' or '@' (use an absolute path)", label, raw)
+	}
+	return nil
+}
+
 // BuildJavaJARArgs builds the full `java` argument list for running a
 // google-java-format all-deps JAR, automatically adding the 6 required
 // --add-exports flags on JDK 16+.
 func BuildJavaJARArgs(jdkMajor int, jarPath string, gjfArgs []string) []string {
+	cleanJar := strings.TrimSpace(jarPath)
+	if cleanJar != "" && !filepath.IsAbs(cleanJar) && !strings.HasPrefix(cleanJar, "-") && !strings.HasPrefix(cleanJar, "@") {
+		if abs, err := filepath.Abs(cleanJar); err == nil {
+			cleanJar = abs
+		}
+	}
 	var args []string
 	if jdkMajor >= AddExportsJDKMajor {
 		args = append(args, JDKAddExportsArgs...)
 	}
-	args = append(args, "-jar", jarPath)
+	args = append(args, "-jar", cleanJar)
 	args = append(args, gjfArgs...)
 	return args
 }

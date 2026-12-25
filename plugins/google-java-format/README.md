@@ -13,15 +13,15 @@ Official first-party [`google-java-format`](https://github.com/google/google-jav
   - `skip_removing_unused_imports` (`--skip-removing-unused-imports`)
   - `skip_reflowing_long_strings` (`--skip-reflowing-long-strings`)
   - `skip_javadoc_formatting` (`--skip-javadoc-formatting`)
-  - `format_on_save` — format `.java` files on save in trusted workspaces
+  - `format_on_save` — optional post-save Java formatting fallback in trusted workspaces (recommended: use NativeIDEA **Settings › Tools › Actions on Save › Reformat Code**, which runs `google-java-format` pre-save via `registerFormattingProvider`)
   - `executable_path` — optional custom `google-java-format` binary or `-all-deps.jar`
   - `java_path` — optional custom `java` executable (defaults to `JAVA_HOME/bin/java` or `PATH`)
   - `timeout_seconds` — bounded execution timeout (default `15s`, range `3–120s`)
 - **Selection Formatting & Optimize Imports**:
   - Exact UTF-16 code-unit `--offset` / `--length` selection formatting (safe with CJK and emoji surrogate pairs).
   - Dedicated **Optimize Java Imports** action using `--fix-imports-only`.
-- **Zero-Config Managed JAR Installer**:
-  - Downloads the latest `google-java-format-<version>-all-deps.jar` over strict HTTPS-only requests (with redirect downgrade protection, bounded size, ZIP/JAR validation, and atomic rename) into the plugin's own managed data directory.
+- **Verified Managed JAR Installer**:
+  - Downloads the pinned official `google-java-format-<version>-all-deps.jar` over strict HTTPS-only, GitHub-domain-allowlisted requests (with redirect downgrade protection, cross-host sensitive header stripping, mandatory pinned SHA-256 verification, `META-INF/MANIFEST.MF` `Main-Class` validation, bounded size, `0600` permissions, and atomic rename) into the plugin's own managed data directory.
   - Resolution priority: (1) custom `executable_path`, (2) managed JAR, (3) system `google-java-format` on `PATH` (isolated from third-party IDE directories).
 - **Automatic JDK 16+ `--add-exports`**: Automatically detects JDK version and supplies all 6 required `jdk.compiler` `--add-exports` JVM flags on JDK 16+ when invoking `-all-deps.jar`.
 - **Windows Console Suppression**: Sets `HideWindow: true` and `CREATE_NO_WINDOW` (`0x08000000`) on Windows so formatting never flashes a console window.

@@ -137,7 +137,7 @@ func (r *Runner) Format(ctx context.Context, req FormatRequest) (FormatResult, e
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, binPath, cmdArgs...)
-	applyHiddenProcessAttrs(cmd)
+	configureSubprocess(cmd)
 
 	stdoutBuf := newLimitedBuffer(MaxStdoutBytes)
 	stderrBuf := newLimitedBuffer(MaxStderrBytes)
