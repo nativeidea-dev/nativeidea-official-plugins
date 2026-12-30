@@ -4,6 +4,16 @@ Copyright 2026 NativeIDEA Contributors
 This product includes software developed by the NativeIDEA Contributors,
 licensed under the Apache License, Version 2.0 (the "License").
 
+This plugin includes icon artwork adapted from the JetBrains IntelliJ IDEA
+Community Edition Lombok plugin
+(https://github.com/JetBrains/intellij-community/tree/master/plugins/lombok),
+licensed under the Apache License, Version 2.0 (the "License").
+
+Specifically, assets/icon.svg and assets/icon.png are derived from the
+Apache-2.0 icon asset plugins/lombok/plugin/resources/META-INF/pluginIcon.svg,
+normalized for strict inline SVG sanitization and centered 256x256 transparent
+PNG rendering.
+
 This plugin provides native Go tooling for Project Lombok annotations and
 lombok.config files (https://projectlombok.org). Project Lombok is a
 separate project licensed under the MIT License and is not bundled with

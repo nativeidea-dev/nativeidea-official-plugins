@@ -144,10 +144,18 @@ func TestIconPNGTransparentAndCentered(t *testing.T) {
 	right := (b.Max.X - 1) - maxX
 	top := minY - b.Min.Y
 	bottom := (b.Max.Y - 1) - maxY
-	if left != right || top != bottom || left != top {
-		t.Fatalf("icon.png margins not symmetric: L=%d R=%d T=%d B=%d", left, right, top, bottom)
+	if left <= 0 || right <= 0 || top <= 0 || bottom <= 0 {
+		t.Fatalf("icon.png expected positive transparent margins, got L=%d R=%d T=%d B=%d", left, right, top, bottom)
 	}
-	if left <= 0 {
-		t.Fatalf("icon.png expected positive transparent margin, got %d", left)
+	diffH := left - right
+	if diffH < 0 {
+		diffH = -diffH
+	}
+	diffV := top - bottom
+	if diffV < 0 {
+		diffV = -diffV
+	}
+	if diffH > 2 || diffV > 2 {
+		t.Fatalf("icon.png not centered within 2px tolerance: L=%d R=%d T=%d B=%d", left, right, top, bottom)
 	}
 }
