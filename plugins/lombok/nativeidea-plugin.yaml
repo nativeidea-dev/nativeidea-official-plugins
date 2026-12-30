@@ -1,0 +1,129 @@
+schema_version: 1
+id: nativeidea.lombok
+name: "Lombok"
+publisher: nativeidea
+version: "0.1.0"
+min_ide_version: "0.1.4"
+icon: "assets/icon.png"
+description: "Official Project Lombok plugin for NativeIDEA: Delombok individual annotations, classes, or entire Java files, refactor Java boilerplate to Lombok annotations, detect JPA/Builder/Value/dependency pitfalls with one-click quick fixes, and provide full lombok.config hierarchy resolution, validation, completion, and hover documentation."
+category: "languages"
+homepage: "https://github.com/nativeidea-dev/nativeidea-official-plugins/tree/main/plugins/lombok"
+repository: "https://github.com/nativeidea-dev/nativeidea-official-plugins"
+permissions:
+  - host_service
+  - log
+activation_events:
+  - onLanguage:java
+  - onWorkspaceContains:lombok.config
+  - onWorkspaceContains:pom.xml
+  - onWorkspaceContains:build.gradle
+  - onWorkspaceContains:build.gradle.kts
+  - onWorkspaceContains:*.java
+  - onCommand:nativeidea.lombok.delombokAnnotation
+  - onCommand:nativeidea.lombok.delombokClass
+  - onCommand:nativeidea.lombok.delombokFile
+  - onCommand:nativeidea.lombok.lombokifyClass
+  - onCommand:nativeidea.lombok.lombokifyFile
+contributes:
+  actions:
+    - id: nativeidea.lombok.delombokAnnotation
+      title: "Lombok: Delombok Annotation at Cursor"
+      menu: Refactor
+      editor_only: true
+      description: "Expand the Lombok annotation under the cursor into explicit Java code"
+      keywords:
+        - lombok
+        - delombok
+        - annotation
+        - java
+        - refactor
+    - id: nativeidea.lombok.delombokClass
+      title: "Lombok: Delombok Class at Cursor"
+      menu: Refactor
+      editor_only: true
+      description: "Expand all supported Lombok annotations on the Java class at the cursor"
+      keywords:
+        - lombok
+        - delombok
+        - class
+        - java
+        - refactor
+    - id: nativeidea.lombok.delombokFile
+      title: "Lombok: Delombok Entire File"
+      menu: Refactor
+      editor_only: true
+      description: "Expand all supported Lombok annotations across all classes in the active Java file"
+      keywords:
+        - lombok
+        - delombok
+        - file
+        - java
+        - refactor
+    - id: nativeidea.lombok.lombokifyClass
+      title: "Lombok: Refactor Class to Lombok"
+      menu: Refactor
+      editor_only: true
+      description: "Replace standard getters, setters, constructors, toString, equals/hashCode, and logger fields in the current class with Lombok annotations"
+      keywords:
+        - lombok
+        - lombokify
+        - refactor
+        - boilerplate
+        - java
+    - id: nativeidea.lombok.lombokifyFile
+      title: "Lombok: Refactor File to Lombok"
+      menu: Refactor
+      editor_only: true
+      description: "Replace standard Java boilerplate across all classes in the active file with Lombok annotations"
+      keywords:
+        - lombok
+        - lombokify
+        - refactor
+        - file
+        - java
+  settings_schema:
+    - id: lombok
+      title: "Tools › Lombok"
+      description: "Configure Lombok inspections, JPA/Builder pitfall diagnostics, lombok.config intelligence, and Delombok formatting."
+      fields:
+        - key: enable_diagnostics
+          type: bool
+          label: "Enable Lombok Inspections"
+          description: "Analyze Java files and lombok.config files for common Lombok bugs, redundancies, and configuration errors."
+          section: "Inspections"
+          default: true
+        - key: warn_jpa_entity_pitfalls
+          type: bool
+          label: "Warn on JPA @Entity Pitfalls"
+          description: "Report warnings when @Data, @EqualsAndHashCode, or @ToString are used directly on JPA @Entity classes."
+          section: "Inspections"
+          default: true
+        - key: warn_missing_dependency
+          type: bool
+          label: "Warn When Lombok Dependency Is Missing"
+          description: "Report a warning when Lombok annotations are used in a Maven or Gradle project without org.projectlombok:lombok declared."
+          section: "Inspections"
+          default: true
+        - key: enable_config_support
+          type: bool
+          label: "Enable lombok.config Support"
+          description: "Resolve ancestor lombok.config hierarchy for Delombok, validate keys and values, and provide completions and hover documentation."
+          section: "Configuration"
+          default: true
+        - key: delombok_add_generated_annotation
+          type: bool
+          label: "Add @lombok.Generated on Delomboked Methods"
+          description: "Annotate generated methods and constructors with @lombok.Generated when not explicitly overridden by lombok.config."
+          section: "Delombok"
+          default: false
+        - key: delombok_indent
+          type: select
+          label: "Delombok Indentation"
+          description: "Indentation style used when generating Java code during Delombok."
+          section: "Delombok"
+          default: auto
+          options:
+            - auto
+            - "2"
+            - "4"
+            - tab
