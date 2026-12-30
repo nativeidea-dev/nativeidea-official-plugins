@@ -14,7 +14,7 @@ Official MyBatis & MyBatis-Plus productivity plugin for NativeIDEA (`nativeidea.
 
 ### Phase 2 (v0.2.0)
 - **SmartJPA Method Completion & One-Click SQL Generation**: Chained method name completion (`selectBy`, `findBy`, `getBy`, `queryBy`, `countBy`, `existsBy`, `deleteBy`, `removeBy`, `update...By`, `insertBatch`, `insertSelective`, `And`/`Or`, `In`/`NotIn`/`Between`/`Like`/`NotLike`/`StartingWith`/`EndingWith`/`Containing`/`IsNull`/`IsNotNull`/`GreaterThan`/`LessThan`/`GreaterThanEqual`/`LessThanEqual`/`True`/`False`, `OrderBy...Asc/Desc`) and one-click signature + XML or annotation SQL generation (with JDK 17 text block & MySQL/PostgreSQL/Oracle dialect support).
-- **MyBatis SQL Log Real-time Tool Window**: Subscribes to Run/Test console output (`tasks.v1.subscribeRunOutput`), pairs interleaved multi-thread `Preparing:` / `Parameters:` / `Total:` / `Updates:` logs into executable SQL with safe escaping and truncation protection, plus clipboard/manual paste restoration, keyword filter, history clear, and one-click copy.
+- **MyBatis SQL Log Restoration Actions**: Clipboard and manual paste actions (`MybatisX: Restore SQL from Clipboard` / `MybatisX: Restore SQL from Log Text...`) that pair interleaved multi-thread `Preparing:` / `Parameters:` / `Total:` / `Updates:` logs into executable SQL with safe escaping and truncation protection, copying the restored SQL directly to the clipboard.
 - **Offline Code Generator**: Pure-Go DDL SQL parser (MySQL / PostgreSQL / Oracle / H2) and Java/Kotlin Entity extractor feeding a unified `TableMeta`/`ColumnMeta` model, with native modal wizard and 4 built-in templates (`mybatis-plus3`, `mybatis-plus2`, `default-all`, `mybatis-plus3-kotlin`) supporting Lombok, Swagger2/OpenAPI3, and Restricted Mode / relative path safety checks.
 - **MyBatis Dynamic Tag-Preserving SQL Formatter**: Formats Mapper XML and Java/Kotlin annotation SQL (`<script>`, text blocks, string arrays) while preserving all MyBatis dynamic tags (`<if>`, `<where>`, `<set>`, `<choose>`, `<when>`, `<otherwise>`, `<foreach>`, `<trim>`, `<bind>`, `<include>`), `<![CDATA[...]]>`, and `#{...}`/`${...}` placeholders, honoring project-root `.sqlformat` / `.sqlformat.yml` / `.sqlformat.json`.
 - **XML / Placeholder / Mapper Hover**: Markdown hover tooltips for XML `namespace`, `resultMap`, `<include refid>`, `resultType` (with TypeAlias FQN resolution), `#{param.prop}` (Java type & `@TableField` column), and Mapper interface/method XML summaries.
@@ -25,6 +25,9 @@ Official MyBatis & MyBatis-Plus productivity plugin for NativeIDEA (`nativeidea.
 
 ### v0.3.1
 - **Tool Window Stripe Icon & Manifest Compatibility**: Uses the named `code` stripe icon for the MybatisX SQL Log tool window and enforces strict `v0.1.4`/`v0.1.5` `KnownFields(true)` manifest compatibility.
+
+### v0.3.2
+- **Remove Standalone SQL Log Tool Window**: Removed the standalone `MybatisX SQL Log` tool window and its bottom-left sidebar stripe button (`nativeidea.mybatisx.sqlLog` / `nativeidea.mybatisx.openSqlLog`) to keep the workbench tool-window stripe uncluttered. Non-tool-window SQL log restoration actions (`MybatisX: Restore SQL from Clipboard` and `MybatisX: Restore SQL from Log Text...`) remain available from the Tools menu and Command Palette.
 
 ## Build & Test
 

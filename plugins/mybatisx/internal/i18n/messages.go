@@ -202,34 +202,6 @@ func (m Messages) NotifySmartJPANoTarget() string {
 
 // --- Phase 2: SQL Log ---
 
-func (m Messages) SQLLogTitle() string {
-	if m.zh {
-		return "MybatisX SQL 日志"
-	}
-	return "MybatisX SQL Log"
-}
-
-func (m Messages) SQLLogEmpty() string {
-	if m.zh {
-		return "暂无捕获的 MyBatis SQL 日志。运行测试/应用，或点击“从剪贴板还原”/“粘贴日志”。"
-	}
-	return "No MyBatis SQL logs captured yet. Run your app/tests, or click Restore from Clipboard / Paste Log."
-}
-
-func (m Messages) SQLLogEmptyFiltered(filter string) string {
-	if m.zh {
-		return fmt.Sprintf("没有匹配关键字 %q 的 SQL 记录。", filter)
-	}
-	return fmt.Sprintf("No SQL entries match filter %q.", filter)
-}
-
-func (m Messages) SQLLogCopied() string {
-	if m.zh {
-		return "已复制可执行 SQL 到剪贴板"
-	}
-	return "Executable SQL copied to clipboard"
-}
-
 func (m Messages) SQLLogRestoredCount(n int) string {
 	if m.zh {
 		return fmt.Sprintf("已还原 %d 条可执行 SQL 并复制到剪贴板", n)
@@ -249,76 +221,6 @@ func (m Messages) SQLLogDialogTitle() string {
 		return "粘贴 MyBatis 日志还原 SQL"
 	}
 	return "Restore Executable SQL from MyBatis Log"
-}
-
-func (m Messages) SQLLogFilterDialogTitle() string {
-	if m.zh {
-		return "过滤 MyBatis SQL 日志"
-	}
-	return "Filter MyBatis SQL Log"
-}
-
-func (m Messages) SQLLogBtnFilter() string {
-	if m.zh {
-		return "过滤"
-	}
-	return "Filter"
-}
-
-func (m Messages) SQLLogBtnClearFilter() string {
-	if m.zh {
-		return "清除过滤"
-	}
-	return "Clear Filter"
-}
-
-func (m Messages) SQLLogBtnPaste() string {
-	if m.zh {
-		return "粘贴日志"
-	}
-	return "Paste Log"
-}
-
-func (m Messages) SQLLogBtnClipboard() string {
-	if m.zh {
-		return "从剪贴板还原"
-	}
-	return "From Clipboard"
-}
-
-func (m Messages) SQLLogBtnCopyLatest() string {
-	if m.zh {
-		return "复制最新 SQL"
-	}
-	return "Copy Latest"
-}
-
-func (m Messages) SQLLogBtnClear() string {
-	if m.zh {
-		return "清空"
-	}
-	return "Clear"
-}
-
-func (m Messages) SQLLogBtnOpenInConsole() string {
-	if m.zh {
-		return "在数据库控制台打开"
-	}
-	return "Open in Database Console"
-}
-
-func (m Messages) SQLLogMenuCopySQL() string {
-	if m.zh {
-		return "复制 SQL"
-	}
-	return "Copy SQL"
-}
-
-func (m Messages) SQLLogDatabasePluginUnavailable() string {
-	if m.zh {
-		return "未安装官方 Database 插件，无法打开数据库控制台"
-	}
-	return "Official Database plugin is not installed"
 }
 
 // --- Phase 2: Offline Code Generator ---

@@ -15,7 +15,6 @@ import (
 
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/codeaction"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/diagnostics"
-	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/sqllog"
 )
 
 type mockHost struct {
@@ -966,7 +965,7 @@ public interface ImportBodyMapper {
 	}
 }
 
-func TestSQLLogToolWindowIconAndManifestMetadata(t *testing.T) {
+func TestManifestMetadataAndNoStandaloneToolWindow(t *testing.T) {
 	host := newMockHost("/workspace/demo", true, nil)
 	ctrl := newMybatisXController(pluginapi.NewClient(host))
 	if err := ctrl.activate(); err != nil {
@@ -974,15 +973,14 @@ func TestSQLLogToolWindowIconAndManifestMetadata(t *testing.T) {
 	}
 	defer ctrl.deactivate()
 
-	req, ok := host.registeredToolWins[sqllog.ToolWindowID]
-	if !ok {
-		t.Fatalf("tool window %q not registered", sqllog.ToolWindowID)
+	if len(host.registeredToolWins) != 0 {
+		t.Fatalf("expected no standalone tool windows registered, got %+v", host.registeredToolWins)
 	}
-	if req.Icon != "code" {
-		t.Fatalf("tool window %q Icon = %q, want %q", sqllog.ToolWindowID, req.Icon, "code")
+	if host.runOutCB != nil {
+		t.Fatal("expected no run output subscription without standalone SQL Log tool window")
 	}
-	if req.IconSVG != "" {
-		t.Fatalf("tool window %q IconSVG should be empty when using named icon, got len=%d", sqllog.ToolWindowID, len(req.IconSVG))
+	if _, exists := host.actions["nativeidea.mybatisx.openSqlLog"]; exists {
+		t.Fatal("unexpected legacy nativeidea.mybatisx.openSqlLog action registered")
 	}
 
 	raw, err := os.ReadFile("nativeidea-plugin.yaml")
@@ -1075,12 +1073,18 @@ func TestSQLLogToolWindowIconAndManifestMetadata(t *testing.T) {
 		t.Fatalf("unexpected trailing YAML document in nativeidea-plugin.yaml: %v", err)
 	}
 
-	if len(manifest.Contributes.ToolWindows) != 1 {
-		t.Fatalf("expected 1 tool window in manifest, got %d", len(manifest.Contributes.ToolWindows))
+	if len(manifest.Contributes.ToolWindows) != 0 {
+		t.Fatalf("expected 0 tool windows in manifest, got %+v", manifest.Contributes.ToolWindows)
 	}
-	tw := manifest.Contributes.ToolWindows[0]
-	if tw.ID != sqllog.ToolWindowID || tw.Slot != pluginapi.SlotBottomLeft || tw.Icon != "code" {
-		t.Fatalf("unexpected sqlLog manifest entry: %+v", tw)
+	for _, ev := range manifest.ActivationEvents {
+		if ev == "onView:nativeidea.mybatisx.sqlLog" || ev == "onCommand:nativeidea.mybatisx.openSqlLog" {
+			t.Fatalf("unexpected removed SQL Log tool window activation event %q in manifest", ev)
+		}
+	}
+	for _, act := range manifest.Contributes.Actions {
+		if act.ID == "nativeidea.mybatisx.openSqlLog" {
+			t.Fatalf("unexpected removed SQL Log tool window action %q in manifest", act.ID)
+		}
 	}
 
 	if manifest.ID != mybatisxPluginID {

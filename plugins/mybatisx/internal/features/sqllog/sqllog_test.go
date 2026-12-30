@@ -3,8 +3,6 @@ package sqllog
 import (
 	"strings"
 	"testing"
-
-	"github.com/nativeidea-dev/nativeidea-plugin-sdk/pkg/pluginapi"
 )
 
 func TestRestoreSQLTypesAndEscaping(t *testing.T) {
@@ -31,29 +29,17 @@ func TestRestoreSQLTypesAndEscaping(t *testing.T) {
 	}
 }
 
-func TestInterleavedMultiThreadStreamingPairing(t *testing.T) {
-	mgr := NewManager()
+func TestInterleavedMultiThreadPairing(t *testing.T) {
+	logBlock := strings.Join([]string{
+		"2026-01-01 10:00:00.001 DEBUG 100 --- [http-nio-8080-exec-1] c.e.m.UserMapper.selectById : ==>  Preparing: SELECT * FROM t_user WHERE id = ? AND status = ?",
+		"2026-01-01 10:00:00.002 DEBUG 100 --- [http-nio-8080-exec-2] c.e.m.OrderMapper.updateStatus : ==>  Preparing: UPDATE t_order SET status = ? WHERE id = ?",
+		"2026-01-01 10:00:00.003 DEBUG 100 --- [http-nio-8080-exec-2] c.e.m.OrderMapper.updateStatus : ==> Parameters: PAID(String), 888(Long)",
+		"2026-01-01 10:00:00.004 DEBUG 100 --- [http-nio-8080-exec-1] c.e.m.UserMapper.selectById : ==> Parameters: 42(Long), ACTIVE(String)",
+		"2026-01-01 10:00:00.005 DEBUG 100 --- [http-nio-8080-exec-2] c.e.m.OrderMapper.updateStatus : <==    Updates: 1",
+		"2026-01-01 10:00:00.006 DEBUG 100 --- [http-nio-8080-exec-1] c.e.m.UserMapper.selectById : <==      Total: 3",
+	}, "\n")
 
-	// Interleave two threads in the same session, split across arbitrary chunks!
-	chunks := []string{
-		"2026-01-01 10:00:00.001 DEBUG 100 --- [http-nio-8080-exec-1] c.e.m.UserMapper.selectById : ==>  Preparing: SELECT * FROM t_user WHERE id = ? AND status = ?\n",
-		"2026-01-01 10:00:00.002 DEBUG 100 --- [http-nio-8080-exec-2] c.e.m.OrderMapper.updateStatus : ==>  Preparing: UPDATE t_order SET status = ? WHERE ",
-		"id = ?\n2026-01-01 10:00:00.003 DEBUG 100 --- [http-nio-8080-exec-2] c.e.m.OrderMapper.updateStatus : ==> Parameters: PAID(String), 888(Long)\n",
-		"2026-01-01 10:00:00.004 DEBUG 100 --- [http-nio-8080-exec-1] c.e.m.UserMapper.selectById : ==> Parameters: 42(Long), ACTIVE(String)\n",
-		"2026-01-01 10:00:00.005 DEBUG 100 --- [http-nio-8080-exec-2] c.e.m.OrderMapper.updateStatus : <==    Updates: 1\n",
-		"2026-01-01 10:00:00.006 DEBUG 100 --- [http-nio-8080-exec-1] c.e.m.UserMapper.selectById : <==      Total: 3\n",
-	}
-
-	for _, ch := range chunks {
-		mgr.FeedOutput(pluginapi.RunOutputEvent{
-			SessionID:  "run-1",
-			ConfigName: "DemoApp",
-			Stream:     pluginapi.RunOutputStreamStdout,
-			Text:       ch,
-		})
-	}
-
-	entries := mgr.Entries()
+	entries := RestoreText("paste", logBlock)
 	if len(entries) != 2 {
 		t.Fatalf("got %d entries, want 2: %+v", len(entries), entries)
 	}
@@ -81,17 +67,6 @@ func TestInterleavedMultiThreadStreamingPairing(t *testing.T) {
 	if e1.RowCount == nil || *e1.RowCount != 3 {
 		t.Fatalf("entry 1 row count = %v, want 3", e1.RowCount)
 	}
-
-	// Keyword filter & tool window rendering.
-	mgr.SetFilter("t_order")
-	filtered := mgr.Entries()
-	if len(filtered) != 1 || filtered[0].ID != e0.ID {
-		t.Fatalf("expected 1 filtered entry, got %d", len(filtered))
-	}
-	root := mgr.BuildToolWindowRoot("zh-Hans")
-	if root.Type != pluginapi.NodeColumn || len(root.Children) < 4 {
-		t.Fatalf("unexpected tool window tree: %+v", root)
-	}
 }
 
 func TestParamListTruncationProtection(t *testing.T) {
@@ -109,9 +84,8 @@ func TestParamListTruncationProtection(t *testing.T) {
 	}
 }
 
-func TestIngestBulkTextWithoutTrailingNewline(t *testing.T) {
-	mgr := NewManager()
-	added := mgr.IngestText("clipboard", "==>  Preparing: DELETE FROM t_log WHERE id = ?\n==> Parameters: 77(Long)")
+func TestRestoreBulkTextWithoutTrailingNewline(t *testing.T) {
+	added := RestoreText("clipboard", "==>  Preparing: DELETE FROM t_log WHERE id = ?\n==> Parameters: 77(Long)")
 	if len(added) != 1 {
 		t.Fatalf("expected 1 entry, got %d", len(added))
 	}
@@ -120,7 +94,7 @@ func TestIngestBulkTextWithoutTrailingNewline(t *testing.T) {
 	}
 }
 
-func TestSQLLogP1ArrayTypesParenCommaCommentsBoundsAndUTF8Truncation(t *testing.T) {
+func TestSQLLogP1ArrayTypesParenCommaCommentsAndBounds(t *testing.T) {
 	// 1. Array type byte[] and lowercase parenthetical "(world)," inside String value.
 	prep := "INSERT INTO t_doc (title, payload, tag) VALUES (?, ?, ?)"
 	params := "hello (world), more(String), [B@1a2b(byte[]), ok(String)"
@@ -136,36 +110,17 @@ func TestSQLLogP1ArrayTypesParenCommaCommentsBoundsAndUTF8Truncation(t *testing.
 		t.Fatalf("comments mangled in restored SQL:\n%s", commentGot)
 	}
 
-	// 3. Oversized chunk drains complete lines without losing tail SQL.
-	mgr := NewManager()
-	bigNoise := strings.Repeat("INFO noise line\n", 20000)
-	tailLog := "==>  Preparing: SELECT id FROM t_tail WHERE id = ?\n==> Parameters: 999(Long)\n"
-	mgr.FeedOutput(pluginapi.RunOutputEvent{
-		SessionID: "big",
-		Stream:    pluginapi.RunOutputStreamStdout,
-		Text:      bigNoise + tailLog,
-	})
-	if len(mgr.Entries()) != 1 || !strings.Contains(mgr.Entries()[0].RestoredSQL, "id = 999") {
-		t.Fatalf("oversized chunk lost tail SQL: %+v", mgr.Entries())
-	}
-
-	// 4. Bounded pending map prevents unbounded memory growth.
+	// 3. Bounded pending map prevents unbounded memory growth on unmatched Preparing lines.
+	p := newLogParser()
+	var lines strings.Builder
 	for i := 0; i < maxPendingMapEntries+50; i++ {
-		mgr.FeedOutput(pluginapi.RunOutputEvent{
-			SessionID: "leak",
-			Stream:    pluginapi.RunOutputStreamStdout,
-			Text:      "[t-" + strings.Repeat("x", 1) + string(rune('a'+i%26)) + string(rune('0'+i/26)) + "] ==>  Preparing: SELECT 1\n",
-		})
+		lines.WriteString("[t-x")
+		lines.WriteByte(byte('a' + i%26))
+		lines.WriteByte(byte('0' + i/26))
+		lines.WriteString("] ==>  Preparing: SELECT * FROM t_x WHERE id = ?\n")
 	}
-	if len(mgr.pending) > maxPendingMapEntries {
-		t.Fatalf("pending map grew past cap: %d > %d", len(mgr.pending), maxPendingMapEntries)
-	}
-
-	// 5. UTF-8 rune-safe truncation in tool window subtitle.
-	zh := strings.Repeat("中", 200)
-	trunc := truncateRunes(zh, 160)
-	if !strings.HasSuffix(trunc, "...") || len([]rune(trunc)) != 160 {
-		t.Fatalf("expected valid 160-rune UTF-8 truncation, got len=%d", len([]rune(trunc)))
+	_ = p.ingestText("paste", lines.String())
+	if len(p.pending) > maxPendingMapEntries {
+		t.Fatalf("pending map grew past cap: %d > %d", len(p.pending), maxPendingMapEntries)
 	}
 }
-
