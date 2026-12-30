@@ -2,10 +2,10 @@ schema_version: 1
 id: nativeidea.database
 name: "Database"
 publisher: nativeidea
-version: "0.1.1"
-min_ide_version: "0.1.4"
+version: "0.2.0"
+min_ide_version: "0.1.7"
 icon: "assets/icon.png"
-description: "Official Database plugin for NativeIDEA: pure-Go PostgreSQL, MySQL/MariaDB, SQLite, and Redis drivers, Database Explorer, SQL & Redis Query Console, virtualized Table Data Editor & Redis Key Inspector, Explain Plan, streaming export, Connection URL/JDBC/.env import, OS Keychain & SSH tunnels, and schema-aware SQL intelligence."
+description: "Official Database plugin for NativeIDEA: pure-Go PostgreSQL, MySQL/MariaDB, SQLite, and Redis drivers, Database Explorer, SQL & Redis Query Console, virtualized Table Data Editor & Redis Key Inspector, Explain Plan, streaming export, Connection URL/JDBC/.env import, OS Keychain & SSH tunnels, schema-aware SQL intelligence, and host-brokered nativeidea.database.v1 read-only schema provider."
 category: "tools"
 homepage: "https://github.com/nativeidea-dev/nativeidea-official-plugins/tree/main/plugins/database"
 repository: "https://github.com/nativeidea-dev/nativeidea-official-plugins"

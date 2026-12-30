@@ -5,7 +5,7 @@ go 1.25.0
 require (
 	github.com/go-sql-driver/mysql v1.9.3
 	github.com/jackc/pgx/v5 v5.9.1
-	github.com/nativeidea-dev/nativeidea-plugin-sdk v0.4.0
+	github.com/nativeidea-dev/nativeidea-plugin-sdk v0.5.0
 	github.com/ncruces/go-sqlite3 v0.30.5
 	github.com/redis/go-redis/v9 v9.17.3
 	go.yaml.in/yaml/v3 v3.0.6

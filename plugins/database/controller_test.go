@@ -41,6 +41,9 @@ type mockHost struct {
 	hoverCB            pluginapi.CallbackHandler
 	formattingCB       pluginapi.CallbackHandler
 	definitionCB       pluginapi.CallbackHandler
+	schemaProviderReq  *pluginapi.RegisterDatabaseSchemaProviderRequest
+	schemaProviderCB   pluginapi.CallbackHandler
+	schemaChanges      []pluginapi.NotifyDatabaseSchemaChangedRequest
 	modalCallbacks     map[string]pluginapi.CallbackHandler
 	modalRequests      []pluginapi.ShowModalDialogRequest
 	modalUpdates       []pluginapi.UpdateModalDialogRequest
@@ -380,6 +383,21 @@ func (h *mockHost) InvokeHost(service, method string, payload []byte, cb plugina
 			var req pluginapi.ShowBalloonRequest
 			_ = json.Unmarshal(payload, &req)
 			h.balloons = append(h.balloons, req)
+			return 0, nil, nil
+		}
+
+	case pluginapi.ServiceDatabase:
+		switch method {
+		case pluginapi.MethodDatabaseRegisterSchemaProvider:
+			var req pluginapi.RegisterDatabaseSchemaProviderRequest
+			_ = json.Unmarshal(payload, &req)
+			h.schemaProviderReq = &req
+			h.schemaProviderCB = cb
+			return h.allocHandle(), nil, nil
+		case pluginapi.MethodDatabaseNotifySchemaChanged:
+			var req pluginapi.NotifyDatabaseSchemaChangedRequest
+			_ = json.Unmarshal(payload, &req)
+			h.schemaChanges = append(h.schemaChanges, req)
 			return 0, nil, nil
 		}
 	}
@@ -1503,8 +1521,8 @@ func TestToolWindowIconAndManifestMetadata(t *testing.T) {
 	if manifest.Version != databasePluginVersion {
 		t.Fatalf("nativeidea-plugin.yaml version = %q, want %q", manifest.Version, databasePluginVersion)
 	}
-	if manifest.MinIDEVersion != "0.1.4" {
-		t.Fatalf("nativeidea-plugin.yaml min_ide_version = %q, want %q", manifest.MinIDEVersion, "0.1.4")
+	if manifest.MinIDEVersion != "0.1.7" {
+		t.Fatalf("nativeidea-plugin.yaml min_ide_version = %q, want %q", manifest.MinIDEVersion, "0.1.7")
 	}
 
 	extRaw, err := os.ReadFile("nativeext.yaml")

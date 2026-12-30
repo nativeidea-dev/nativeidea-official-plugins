@@ -266,3 +266,53 @@ func (m Messages) GenInvalidPath(errMsg string) string {
 	}
 	return fmt.Sprintf("Invalid output path: %s", errMsg)
 }
+
+// --- Phase 3: Live Database Integration ---
+
+func (m Messages) GenDialogDatabaseTitle() string {
+	if m.zh {
+		return "MybatisX：从数据库表生成代码"
+	}
+	return "MybatisX: Generate Code from Database"
+}
+
+func (m Messages) GenNoDatabaseAvailable() string {
+	if m.zh {
+		return "未检测到已连接的 SQL 数据源。请先在 Database 工具窗口中连接数据源，或使用“从 DDL SQL 生成代码”。"
+	}
+	return "No connected SQL data source available. Connect a SQL data source in Database Explorer first, or use \"Generate Code from DDL SQL...\"."
+}
+
+func (m Messages) GenDatabaseTableLoading(table string) string {
+	if m.zh {
+		return fmt.Sprintf("正在加载表 %s 的列元数据...", table)
+	}
+	return fmt.Sprintf("Loading column metadata for table %s...", table)
+}
+
+func (m Messages) GenDatabaseTableNotLoaded(table string) string {
+	if m.zh {
+		return fmt.Sprintf("表 %s 的列元数据尚未加载，请先点击“Load / Refresh Table”或在 Database 工具窗口中展开该表。", table)
+	}
+	return fmt.Sprintf("Column metadata for table %s is not loaded yet. Click \"Load / Refresh Table\" or connect the data source first.", table)
+}
+
+func (m Messages) DiagUnknownTable(table string) string {
+	if m.zh {
+		return fmt.Sprintf("当前连接的数据库中未找到表 %q", table)
+	}
+	return fmt.Sprintf("Table %q not found in connected database schema", table)
+}
+
+func (m Messages) DiagUnknownColumn(column, table string) string {
+	if m.zh {
+		if table != "" {
+			return fmt.Sprintf("表 %q 中未找到列 %q", table, column)
+		}
+		return fmt.Sprintf("当前查询引用的表中未找到列 %q", column)
+	}
+	if table != "" {
+		return fmt.Sprintf("Column %q not found in table %q", column, table)
+	}
+	return fmt.Sprintf("Column %q not found in referenced database table(s)", column)
+}

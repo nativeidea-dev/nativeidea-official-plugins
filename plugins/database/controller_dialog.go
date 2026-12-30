@@ -322,6 +322,7 @@ func (c *databaseController) handleDialogSave(existingID string, values map[stri
 	if !replaced {
 		c.dataSources = append(c.dataSources, cfg)
 	}
+	prevActive := c.activeDSID
 	c.activeDSID = cfg.ID
 	c.explorerSelected = ui.EncodeExplorerNodeID(ui.ExplorerNodeRef{
 		Kind:         ui.NodeKindDataSource,
@@ -333,6 +334,12 @@ func (c *databaseController) handleDialogSave(existingID string, values map[stri
 	c.refreshExplorer()
 	c.refreshStatusBar()
 	c.refreshSQLToolbar("")
+	if detachedConn != nil {
+		c.emitSchemaChange(pluginapi.DatabaseEventDataSourceDisconnected, cfg.ID, "", "")
+	}
+	if prevActive != cfg.ID {
+		c.emitSchemaChange(pluginapi.DatabaseEventActiveDataSourceChanged, cfg.ID, "", "")
+	}
 	c.showInfoBalloon(msg.T(i18n.KeyNotifySaved, cfg.Name), pluginapi.SeveritySuccess)
 }
 
@@ -363,6 +370,7 @@ func (c *databaseController) confirmDeleteDataSource(dsID string) {
 			}
 			_ = c.secrets.DeleteDataSource(dsID)
 
+			var newActive string
 			c.mu.Lock()
 			kept := make([]model.DataSourceConfig, 0, len(c.dataSources))
 			for _, item := range c.dataSources {
@@ -381,6 +389,7 @@ func (c *databaseController) confirmDeleteDataSource(dsID string) {
 				c.activeDSID = ""
 				if len(kept) > 0 {
 					c.activeDSID = kept[0].ID
+					newActive = c.activeDSID
 				}
 			}
 			c.mu.Unlock()
@@ -388,6 +397,10 @@ func (c *databaseController) confirmDeleteDataSource(dsID string) {
 			c.refreshExplorer()
 			c.refreshStatusBar()
 			c.refreshSQLToolbar("")
+			c.emitSchemaChange(pluginapi.DatabaseEventDataSourceRemoved, dsID, "", "")
+			if newActive != "" {
+				c.emitSchemaChange(pluginapi.DatabaseEventActiveDataSourceChanged, newActive, "", "")
+			}
 			c.showInfoBalloon(msg.T(i18n.KeyNotifyDeleted, ds.Name), pluginapi.SeverityInfo)
 		})
 		return nil
