@@ -2,10 +2,10 @@ schema_version: 1
 id: nativeidea.mybatisx
 name: "MybatisX"
 publisher: nativeidea
-version: "0.3.2"
-min_ide_version: "0.1.4"
+version: "0.4.0"
+min_ide_version: "0.1.7"
 icon: "assets/icon.png"
-description: "Official MyBatis & MyBatis-Plus productivity plugin for NativeIDEA: bidirectional Mapper/XML navigation, SmartJPA method completion & SQL generation, MyBatis SQL log restoration, offline DDL/Entity code generator, MyBatis tag-preserving SQL formatter, hover type hints, diagnostics, quick fixes, rename augmentation, and Project View bird icons."
+description: "Official MyBatis & MyBatis-Plus productivity plugin for NativeIDEA: bidirectional Mapper/XML navigation, SmartJPA method completion & SQL generation, MyBatis SQL log restoration, live Database & offline DDL/Entity code generator, schema-level SQL validation & completion, MyBatis tag-preserving SQL formatter, hover type hints, diagnostics, quick fixes, rename augmentation, and Project View bird icons."
 category: "frameworks"
 homepage: "https://github.com/nativeidea-dev/nativeidea-official-plugins/tree/main/plugins/mybatisx"
 repository: "https://github.com/nativeidea-dev/nativeidea-official-plugins"
@@ -24,6 +24,7 @@ activation_events:
   - onCommand:nativeidea.mybatisx.smartJpaGenerate
   - onCommand:nativeidea.mybatisx.restoreSqlFromClipboard
   - onCommand:nativeidea.mybatisx.restoreSqlFromText
+  - onCommand:nativeidea.mybatisx.generateFromDatabase
   - onCommand:nativeidea.mybatisx.generateFromDdl
   - onCommand:nativeidea.mybatisx.generateFromEntity
   - onCommand:nativeidea.mybatisx.reindex
@@ -87,6 +88,18 @@ contributes:
         - sql
         - log
         - paste
+    - id: nativeidea.mybatisx.generateFromDatabase
+      title: "MybatisX: Generate Code from Database..."
+      menu: Tools
+      requires_project: true
+      description: "Generate Entity, Mapper, Mapper XML, and optional Service/ServiceImpl directly from a live connected database table"
+      keywords:
+        - mybatis
+        - mybatisx
+        - generator
+        - database
+        - table
+        - sql
     - id: nativeidea.mybatisx.generateFromDdl
       title: "MybatisX: Generate Code from DDL SQL..."
       menu: Tools
@@ -192,6 +205,11 @@ contributes:
           type: bool
           label: "Enable Mapper/XML Diagnostics"
           description: "Report missing XML statements, broken XML references, and invalid OGNL test expressions."
+          default: true
+        - key: enable_live_db_sql_validation
+          type: bool
+          label: "Enable Live Database SQL Validation"
+          description: "Validate SQL table and column references in Mapper XML and @Select/@Update/@Delete/@Insert annotations against connected database schemas."
           default: true
         - key: locale
           type: select

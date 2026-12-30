@@ -1,6 +1,6 @@
 # MybatisX for NativeIDEA
 
-Official MyBatis & MyBatis-Plus productivity plugin for NativeIDEA (`nativeidea.mybatisx`), powered by a 100% pure-Go parser, incremental index, and native NSGo workbench services over `nativeidea-plugin-sdk` v0.4.0.
+Official MyBatis & MyBatis-Plus productivity plugin for NativeIDEA (`nativeidea.mybatisx`), powered by a 100% pure-Go parser, incremental index, live `nativeidea.database.v1` schema integration, and native NSGo workbench services over `nativeidea-plugin-sdk` v0.5.0 (requires NativeIDEA `>= 0.1.7`).
 
 ## Features
 
@@ -28,6 +28,11 @@ Official MyBatis & MyBatis-Plus productivity plugin for NativeIDEA (`nativeidea.
 
 ### v0.3.2
 - **Remove Standalone SQL Log Tool Window**: Removed the standalone `MybatisX SQL Log` tool window and its bottom-left sidebar stripe button (`nativeidea.mybatisx.sqlLog` / `nativeidea.mybatisx.openSqlLog`) to keep the workbench tool-window stripe uncluttered. Non-tool-window SQL log restoration actions (`MybatisX: Restore SQL from Clipboard` and `MybatisX: Restore SQL from Log Text...`) remain available from the Tools menu and Command Palette.
+
+### Phase 3 (v0.4.0)
+- **Live Database Schema Integration (`nativeidea.database.v1`)**: Subscribes to host-brokered schema change events and caches active connected SQL schemas in memory, seamlessly degrading to offline Entity/DDL mode on disconnect, provider removal, project close, or Restricted Mode — with zero new sidebar tool windows.
+- **Generate Code from Database (`nativeidea.mybatisx.generateFromDatabase`)**: Native modal wizard (accessible from Tools / Command Palette or pre-filled via Database Explorer table context menu) generating Entity, Mapper interface, Mapper XML, and optional Service/ServiceImpl directly from live introspected table metadata (strictly fail-closed in Restricted Mode).
+- **Schema-Level SQL Validation & Completion**: Live table and column completion (with offline indexed Entity fallback) and live-only `mybatisx.unknown_table` / `mybatisx.unknown_column` diagnostics in Mapper XML statements and Java/Kotlin `@Select`/`@Update`/`@Delete`/`@Insert` annotations, respecting CTEs, aliases, SQL functions, dynamic tags, and lazy table-detail introspection.
 
 ## Build & Test
 

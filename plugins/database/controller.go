@@ -32,7 +32,7 @@ import (
 const (
 	databasePluginID      = "nativeidea.database"
 	databasePluginName    = "Database"
-	databasePluginVersion = "0.1.1"
+	databasePluginVersion = "0.2.0"
 
 	// Workbench action IDs contributed in nativeidea-plugin.yaml.
 	actionNewDataSource      = "nativeidea.database.newDataSource"
@@ -47,8 +47,9 @@ const (
 	actionImportYAML         = "nativeidea.database.importYaml"
 	actionExportYAML         = "nativeidea.database.exportYaml"
 
-	// Cross-plugin action ID owned by nativeidea.mybatisx.
-	actionMybatisXGenerateFromDDL = "nativeidea.mybatisx.generateFromDdl"
+	// Cross-plugin action IDs owned by nativeidea.mybatisx.
+	actionMybatisXGenerateFromDatabase = "nativeidea.mybatisx.generateFromDatabase"
+	actionMybatisXGenerateFromDDL      = "nativeidea.mybatisx.generateFromDdl"
 
 	statusBarID     = "nativeidea.database.status"
 	gutterNamespace = "nativeidea.database.gutter"
@@ -148,12 +149,14 @@ type databaseController struct {
 	explorerFilter   string
 	showFilter       bool
 
-	outputState ui.OutputState
-	tableTabs   map[string]*tableTabState
-	consoles    map[string]*consoleBinding // keyed by document ID or path
-	consoleSeq  atomic.Int64
-	dsSeq       atomic.Int64
-	resultSeq   atomic.Int64
+	outputState          ui.OutputState
+	tableTabs            map[string]*tableTabState
+	consoles             map[string]*consoleBinding // keyed by document ID or path
+	inflightTableDetails map[string]bool            // guarded by mu; coalesces FetchIfMissing introspection
+	schemaRev            atomic.Uint64
+	consoleSeq           atomic.Int64
+	dsSeq                atomic.Int64
+	resultSeq            atomic.Int64
 }
 
 func newDatabaseController(client *pluginapi.Client, initCfg pluginapi.InitConfig) *databaseController {
@@ -180,23 +183,24 @@ func newDatabaseController(client *pluginapi.Client, initCfg pluginapi.InitConfi
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 
 	return &databaseController{
-		client:           client,
-		initCfg:          initCfg,
-		registry:         reg,
-		store:            st,
-		secrets:          secrets.NewManager(client),
-		rootCtx:          rootCtx,
-		rootCancel:       rootCancel,
-		settings:         defaultPluginSettings(),
-		statuses:         make(map[string]ui.DataSourceStatus),
-		catalogs:         make(map[string]*model.SchemaCatalog),
-		redisPages:       make(map[string]*redisdrv.KeyScanPage),
-		conns:            make(map[string]*activeConnection),
-		activeQuery:      make(map[string]activeQueryEntry),
-		explorerExpanded: make(map[string]bool),
-		showFilter:       true,
-		tableTabs:        make(map[string]*tableTabState),
-		consoles:         make(map[string]*consoleBinding),
+		client:               client,
+		initCfg:              initCfg,
+		registry:             reg,
+		store:                st,
+		secrets:              secrets.NewManager(client),
+		rootCtx:              rootCtx,
+		rootCancel:           rootCancel,
+		settings:             defaultPluginSettings(),
+		statuses:             make(map[string]ui.DataSourceStatus),
+		catalogs:             make(map[string]*model.SchemaCatalog),
+		redisPages:           make(map[string]*redisdrv.KeyScanPage),
+		conns:                make(map[string]*activeConnection),
+		activeQuery:          make(map[string]activeQueryEntry),
+		explorerExpanded:     make(map[string]bool),
+		showFilter:           true,
+		tableTabs:            make(map[string]*tableTabState),
+		consoles:             make(map[string]*consoleBinding),
+		inflightTableDetails: make(map[string]bool),
 	}
 }
 
@@ -256,14 +260,22 @@ func (c *databaseController) activate() error {
 		c.workspaceTrusted = ws.Trusted
 		c.mu.Unlock()
 	}
-	if has, err := c.client.HasAction(actionMybatisXGenerateFromDDL); err == nil {
+	if has := c.detectMybatisX(); has {
 		c.mu.Lock()
-		c.hasMybatisX = has.Exists
+		c.hasMybatisX = true
 		c.mu.Unlock()
 	}
 
 	// Load persisted data sources, cached schemas, and recent history from disk.
 	c.loadPersistedState()
+
+	// Register host-brokered nativeidea.database.v1 read-only schema provider.
+	if _, err := c.client.RegisterDatabaseSchemaProvider(pluginapi.RegisterDatabaseSchemaProviderRequest{
+		ID:      schemaProviderID,
+		Engines: []string{string(model.EnginePostgres), string(model.EngineMySQL), string(model.EngineSQLite), string(model.EngineRedis)},
+	}, c.handleSchemaProviderRequest); err != nil {
+		return err
+	}
 
 	// Register workbench actions.
 	if err := c.registerActions(); err != nil {
@@ -402,6 +414,7 @@ func (c *databaseController) deactivate() {
 	}
 	clear(c.tableTabs)
 	clear(c.statuses)
+	clear(c.inflightTableDetails)
 	c.mu.Unlock()
 
 	for _, ac := range conns {
@@ -964,6 +977,7 @@ func (c *databaseController) ensureSession(ctx context.Context, dsID string) (dr
 	// Store connection (if another goroutine won the race or controller deactivated, close ours cleanly).
 	var discardSess driver.Session
 	var discardTun *tunnel.Tunnel
+	var storedNew bool
 	deact := c.isDeactivated()
 	c.mu.Lock()
 	if deact {
@@ -976,6 +990,7 @@ func (c *databaseController) ensureSession(ctx context.Context, dsID string) (dr
 	} else {
 		c.conns[dsID] = &activeConnection{session: sess, tun: tun}
 		c.statuses[dsID] = ui.DataSourceStatus{Connected: true}
+		storedNew = true
 		if c.activeDSID == "" {
 			c.activeDSID = dsID
 		}
@@ -995,6 +1010,9 @@ func (c *databaseController) ensureSession(ctx context.Context, dsID string) (dr
 	c.refreshExplorer()
 	c.refreshStatusBar()
 	c.refreshSQLToolbar("")
+	if storedNew {
+		c.emitSchemaChange(pluginapi.DatabaseEventDataSourceConnected, dsID, "", "")
+	}
 	return sess, ds, nil
 }
 
@@ -1039,6 +1057,7 @@ func (c *databaseController) disconnectDataSource(dsID string) {
 	c.refreshExplorer()
 	c.refreshStatusBar()
 	c.refreshSQLToolbar("")
+	c.emitSchemaChange(pluginapi.DatabaseEventDataSourceDisconnected, dsID, "", "")
 }
 
 func (c *databaseController) introspectDataSource(ctx context.Context, dsID string, forceRefresh bool) {
@@ -1138,6 +1157,7 @@ func (c *databaseController) introspectDataSource(ctx context.Context, dsID stri
 
 	c.refreshExplorer()
 	c.refreshSQLToolbar("")
+	c.emitSchemaChange(pluginapi.DatabaseEventSchemaUpdated, dsID, "", "")
 }
 
 func (c *databaseController) loadMoreRedisKeys(ctx context.Context, dsID, dbName string, reset bool) {
@@ -1212,37 +1232,7 @@ func (c *databaseController) introspectTableDetails(ctx context.Context, dsID, s
 	if err != nil || details == nil {
 		return
 	}
-
-	var updatedCat *model.SchemaCatalog
-	c.mu.Lock()
-	if oldCat := c.catalogs[dsID]; oldCat != nil {
-		// Copy-on-write so *model.SchemaCatalog snapshots remain strictly immutable across goroutines.
-		newCat := *oldCat
-		newSchemas := make([]model.SchemaInfo, len(oldCat.Schemas))
-		copy(newSchemas, oldCat.Schemas)
-		for si := range newSchemas {
-			if strings.EqualFold(newSchemas[si].Name, schema) || (schema == "" && newSchemas[si].IsDefault) {
-				newTables := make([]model.TableInfo, len(newSchemas[si].Tables))
-				copy(newTables, newSchemas[si].Tables)
-				for ti := range newTables {
-					if strings.EqualFold(newTables[ti].Name, table) {
-						newTables[ti] = *details
-						newSchemas[si].Tables = newTables
-						newCat.Schemas = newSchemas
-						c.catalogs[dsID] = &newCat
-						updatedCat = &newCat
-						break
-					}
-				}
-			}
-		}
-	}
-	c.mu.Unlock()
-
-	if updatedCat != nil && c.store != nil {
-		_ = c.store.SaveSchemaCache(*updatedCat)
-	}
-	c.refreshExplorer()
+	c.storeIntrospectedTableDetails(dsID, schema, table, details)
 }
 
 func (c *databaseController) handleExplorerEvent(ev pluginapi.ViewEvent) error {
@@ -1267,14 +1257,19 @@ func (c *databaseController) handleExplorerEvent(ev pluginapi.ViewEvent) error {
 	case pluginapi.ViewEventSelect:
 		if ev.ItemID != "" {
 			ref := ui.ParseExplorerNodeID(ev.ItemID)
+			var activeChanged string
 			c.mu.Lock()
 			c.explorerSelected = ev.ItemID
-			if ref.DataSourceID != "" {
+			if ref.DataSourceID != "" && ref.DataSourceID != c.activeDSID {
 				c.activeDSID = ref.DataSourceID
+				activeChanged = ref.DataSourceID
 			}
 			c.mu.Unlock()
 			c.refreshExplorer()
 			c.refreshStatusBar()
+			if activeChanged != "" {
+				c.emitSchemaChange(pluginapi.DatabaseEventActiveDataSourceChanged, activeChanged, "", "")
+			}
 		}
 		return nil
 
@@ -1516,10 +1511,47 @@ func (c *databaseController) openTableDDL(ctx context.Context, dsID, schema, tab
 	})
 }
 
+func (c *databaseController) detectMybatisX() bool {
+	if c.client == nil {
+		return false
+	}
+	if has, err := c.client.HasAction(actionMybatisXGenerateFromDatabase); err == nil && has.Exists {
+		return true
+	}
+	if has, err := c.client.HasAction(actionMybatisXGenerateFromDDL); err == nil && has.Exists {
+		return true
+	}
+	return false
+}
+
 func (c *databaseController) triggerMybatisXGenerateFromTable(ctx context.Context, dsID, schema, table string) {
+	if hasDB, err := c.client.HasAction(actionMybatisXGenerateFromDatabase); err == nil && hasDB.Exists {
+		c.mu.RLock()
+		hasCat := c.catalogs[dsID] != nil
+		c.mu.RUnlock()
+		if !hasCat {
+			c.introspectDataSource(ctx, dsID, false)
+		}
+		c.introspectTableDetails(ctx, dsID, schema, table)
+		argsBytes, _ := json.Marshal(map[string]string{
+			"data_source_id": dsID,
+			"schema":         schema,
+			"table":          table,
+		})
+		_, err = c.client.ExecuteActionWithArgs(pluginapi.ExecuteActionRequest{
+			ActionID: actionMybatisXGenerateFromDatabase,
+			Scope:    "workbench",
+			Args:     argsBytes,
+		})
+		if err != nil {
+			c.showErrorBalloon(fmt.Sprintf("Failed to launch MybatisX generator: %v", err))
+		}
+		return
+	}
+
 	hasResp, err := c.client.HasAction(actionMybatisXGenerateFromDDL)
 	if err != nil || !hasResp.Exists {
-		c.showErrorBalloon("MybatisX plugin is not installed or does not provide generateFromDdl")
+		c.showErrorBalloon("MybatisX plugin is not installed or does not provide generateFromDatabase/generateFromDdl")
 		return
 	}
 	sess, ds, err := c.ensureSession(ctx, dsID)
@@ -1654,12 +1686,11 @@ func (c *databaseController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) e
 		c.workspaceTrusted = ev.Trusted
 		c.untrustedConfirmed = false
 		c.mu.Unlock()
-		if has, err := c.client.HasAction(actionMybatisXGenerateFromDDL); err == nil {
-			c.mu.Lock()
-			c.hasMybatisX = has.Exists
-			c.mu.Unlock()
-			c.refreshExplorer()
-		}
+		has := c.detectMybatisX()
+		c.mu.Lock()
+		c.hasMybatisX = has
+		c.mu.Unlock()
+		c.refreshExplorer()
 	case pluginapi.WorkspaceEventProjectClosed:
 		c.mu.Lock()
 		c.projectRoot = ""

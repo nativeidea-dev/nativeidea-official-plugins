@@ -20,12 +20,13 @@ import (
 type mockHost struct {
 	mu sync.Mutex
 
-	projectRoot string
-	trusted     bool
-	files       map[string]string
-	settings    map[string]any
-	openDocs    []pluginapi.WorkspaceDocumentInfo
-	activeDoc   *pluginapi.EditorDocumentSnapshot
+	projectRoot      string
+	trusted          bool
+	workspaceInfoErr error
+	files            map[string]string
+	settings         map[string]any
+	openDocs         []pluginapi.WorkspaceDocumentInfo
+	activeDoc        *pluginapi.EditorDocumentSnapshot
 
 	nextHandle pluginapi.Handle
 	actions    map[string]pluginapi.CallbackHandler
@@ -37,6 +38,7 @@ type mockHost struct {
 	formatCB   pluginapi.CallbackHandler
 	wsEventCB  pluginapi.CallbackHandler
 	runOutCB   pluginapi.CallbackHandler
+	dbSubCB    pluginapi.CallbackHandler
 	toolWinCB  map[string]pluginapi.CallbackHandler
 	dialogCB   map[string]pluginapi.CallbackHandler
 
@@ -51,9 +53,18 @@ type mockHost struct {
 	toolWindowRoots    map[string]pluginapi.ViewNode
 	shownToolWindows   []string
 	modalDialogs       []pluginapi.ShowModalDialogRequest
+	modalUpdates       []pluginapi.UpdateModalDialogRequest
 	clipboard          string
 	externalActions    map[string]bool
 	executedActions    []pluginapi.ExecuteActionRequest
+
+	// Mock nativeidea.database.v1 broker state.
+	dbAvailable     bool
+	dbDataSources   []pluginapi.DatabaseDataSourceInfo
+	dbTablesByDS    map[string]pluginapi.ListDatabaseTablesResponse
+	dbDetailsByKey  map[string]*pluginapi.DatabaseTableSchema // key: dsID + ":" + lower(table)
+	dbDescribeCalls []pluginapi.DescribeDatabaseTableRequest
+	dbAutoLoad      bool // if true & FetchIfMissing, mark Loading=true
 }
 
 func newMockHost(projectRoot string, trusted bool, files map[string]string) *mockHost {
@@ -70,6 +81,8 @@ func newMockHost(projectRoot string, trusted bool, files map[string]string) *moc
 		registeredToolWins: make(map[string]pluginapi.RegisterToolWindowRequest),
 		toolWindowRoots:    make(map[string]pluginapi.ViewNode),
 		externalActions:    make(map[string]bool),
+		dbTablesByDS:       make(map[string]pluginapi.ListDatabaseTablesResponse),
+		dbDetailsByKey:     make(map[string]*pluginapi.DatabaseTableSchema),
 	}
 }
 
@@ -168,12 +181,98 @@ func (h *mockHost) InvokeHost(service, method string, payload []byte, cb plugina
 		}
 
 	case pluginapi.ServiceUI:
-		if method == pluginapi.MethodUIShowModalDialog {
+		switch method {
+		case pluginapi.MethodUIShowModalDialog:
 			var req pluginapi.ShowModalDialogRequest
 			_ = json.Unmarshal(payload, &req)
 			h.modalDialogs = append(h.modalDialogs, req)
 			h.dialogCB[req.ID] = cb
 			return handle, nil, nil
+		case pluginapi.MethodUIUpdateModalDialog:
+			var req pluginapi.UpdateModalDialogRequest
+			_ = json.Unmarshal(payload, &req)
+			h.modalUpdates = append(h.modalUpdates, req)
+			return handle, nil, nil
+		}
+
+	case pluginapi.ServiceDatabase:
+		switch method {
+		case pluginapi.MethodDatabaseSubscribeSchemaChanges:
+			h.dbSubCB = cb
+			return handle, nil, nil
+		case pluginapi.MethodDatabaseListDataSources:
+			if !h.trusted || !h.dbAvailable {
+				out, _ := json.Marshal(pluginapi.ListDatabaseDataSourcesResponse{Available: false})
+				return handle, out, nil
+			}
+			var req pluginapi.ListDatabaseDataSourcesRequest
+			_ = json.Unmarshal(payload, &req)
+			var list []pluginapi.DatabaseDataSourceInfo
+			for _, ds := range h.dbDataSources {
+				if req.ConnectedOnly && !ds.Connected {
+					continue
+				}
+				if req.SQLOnly && !ds.IsSQL {
+					continue
+				}
+				list = append(list, ds)
+			}
+			out, _ := json.Marshal(pluginapi.ListDatabaseDataSourcesResponse{Available: true, DataSources: list})
+			return handle, out, nil
+		case pluginapi.MethodDatabaseListTables:
+			if !h.trusted || !h.dbAvailable {
+				out, _ := json.Marshal(pluginapi.ListDatabaseTablesResponse{Available: false})
+				return handle, out, nil
+			}
+			var req pluginapi.ListDatabaseTablesRequest
+			_ = json.Unmarshal(payload, &req)
+			dsID := req.DataSourceID
+			if dsID == "" && len(h.dbDataSources) > 0 {
+				dsID = h.dbDataSources[0].ID
+			}
+			resp := h.dbTablesByDS[dsID]
+			resp.Available = true
+			if resp.DataSourceID == "" {
+				resp.DataSourceID = dsID
+			}
+			out, _ := json.Marshal(resp)
+			return handle, out, nil
+		case pluginapi.MethodDatabaseDescribeTable:
+			if !h.trusted || !h.dbAvailable {
+				out, _ := json.Marshal(pluginapi.DescribeDatabaseTableResponse{Available: false})
+				return handle, out, nil
+			}
+			var req pluginapi.DescribeDatabaseTableRequest
+			_ = json.Unmarshal(payload, &req)
+			h.dbDescribeCalls = append(h.dbDescribeCalls, req)
+			dsID := req.DataSourceID
+			if dsID == "" && len(h.dbDataSources) > 0 {
+				dsID = h.dbDataSources[0].ID
+			}
+			key := dsID + ":" + strings.ToLower(req.Table)
+			tbl, found := h.dbDetailsByKey[key]
+			if !found {
+				out, _ := json.Marshal(pluginapi.DescribeDatabaseTableResponse{Available: true, Found: false, DataSourceID: dsID})
+				return handle, out, nil
+			}
+			engine := "mysql"
+			for _, ds := range h.dbDataSources {
+				if ds.ID == dsID {
+					engine = ds.Engine
+					break
+				}
+			}
+			loading := !tbl.DetailsLoaded && req.FetchIfMissing && h.dbAutoLoad
+			out, _ := json.Marshal(pluginapi.DescribeDatabaseTableResponse{
+				Available:     true,
+				Found:         true,
+				DetailsLoaded: tbl.DetailsLoaded,
+				Loading:       loading,
+				DataSourceID:  dsID,
+				Engine:        engine,
+				Table:         tbl,
+			})
+			return handle, out, nil
 		}
 
 	case pluginapi.ServiceWorkspace:
@@ -182,6 +281,9 @@ func (h *mockHost) InvokeHost(service, method string, payload []byte, cb plugina
 			h.wsEventCB = cb
 			return handle, nil, nil
 		case pluginapi.MethodWorkspaceInfo:
+			if h.workspaceInfoErr != nil {
+				return handle, nil, h.workspaceInfoErr
+			}
 			out, _ := json.Marshal(pluginapi.WorkspaceInfoResponse{
 				HasProject:    h.projectRoot != "",
 				ProjectRoot:   h.projectRoot,
@@ -1093,8 +1195,19 @@ func TestManifestMetadataAndNoStandaloneToolWindow(t *testing.T) {
 	if manifest.Version != mybatisxPluginVersion {
 		t.Fatalf("nativeidea-plugin.yaml version = %q, want %q", manifest.Version, mybatisxPluginVersion)
 	}
-	if manifest.MinIDEVersion != "0.1.4" {
-		t.Fatalf("nativeidea-plugin.yaml min_ide_version = %q, want %q", manifest.MinIDEVersion, "0.1.4")
+	if manifest.MinIDEVersion != "0.1.7" {
+		t.Fatalf("nativeidea-plugin.yaml min_ide_version = %q, want %q", manifest.MinIDEVersion, "0.1.7")
+	}
+
+	hasGenFromDBAction := false
+	for _, act := range manifest.Contributes.Actions {
+		if act.ID == actionGenerateFromDatabase {
+			hasGenFromDBAction = true
+			break
+		}
+	}
+	if !hasGenFromDBAction {
+		t.Fatalf("expected action %q in nativeidea-plugin.yaml", actionGenerateFromDatabase)
 	}
 
 	extRaw, err := os.ReadFile("nativeext.yaml")

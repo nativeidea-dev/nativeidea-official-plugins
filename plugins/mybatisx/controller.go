@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -24,18 +25,20 @@ import (
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/index"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/model"
 	javaparser "github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/parser/java"
+	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/schema"
 )
 
 const (
 	mybatisxPluginID      = "nativeidea.mybatisx"
 	mybatisxPluginName    = "MybatisX"
-	mybatisxPluginVersion = "0.3.2"
+	mybatisxPluginVersion = "0.4.0"
 
 	actionJumpBetweenMapperAndXML = "nativeidea.mybatisx.jumpBetweenMapperAndXml"
 	actionGenerateStatement       = "nativeidea.mybatisx.generateStatement"
 	actionSmartJPAGenerate        = "nativeidea.mybatisx.smartJpaGenerate"
 	actionRestoreSQLFromClipboard = "nativeidea.mybatisx.restoreSqlFromClipboard"
 	actionRestoreSQLFromText      = "nativeidea.mybatisx.restoreSqlFromText"
+	actionGenerateFromDatabase    = "nativeidea.mybatisx.generateFromDatabase"
 	actionGenerateFromDDL         = "nativeidea.mybatisx.generateFromDdl"
 	actionGenerateFromEntity      = "nativeidea.mybatisx.generateFromEntity"
 	actionReindex                 = "nativeidea.mybatisx.reindex"
@@ -52,22 +55,25 @@ type iconOverrideState struct {
 }
 
 type mybatisxController struct {
-	client *pluginapi.Client
-	store  *index.Store
+	client      *pluginapi.Client
+	store       *index.Store
+	schemaCache *schema.Cache
 
 	mu            sync.RWMutex
 	settings      model.Settings
 	openFiles     map[string]bool
 	lastIconState iconOverrideState
+	dbDialog      *dbGenDialogState
 	active        bool
 }
 
 func newMybatisXController(client *pluginapi.Client) *mybatisxController {
 	return &mybatisxController{
-		client:    client,
-		store:     index.NewStore(),
-		settings:  model.DefaultSettings(),
-		openFiles: make(map[string]bool),
+		client:      client,
+		store:       index.NewStore(),
+		schemaCache: schema.NewCache(),
+		settings:    model.DefaultSettings(),
+		openFiles:   make(map[string]bool),
 	}
 }
 
@@ -133,6 +139,17 @@ func (c *mybatisxController) activate() error {
 		Keywords:    []string{"mybatis", "mybatisx", "sql", "log", "paste"},
 		Description: "Paste MyBatis Preparing/Parameters log lines to restore executable SQL",
 	}, c.handleRestoreSQLFromTextAction); err != nil {
+		return err
+	}
+
+	if _, err := c.client.RegisterAction(pluginapi.RegisterActionRequest{
+		ID:              actionGenerateFromDatabase,
+		Title:           "MybatisX: Generate Code from Database...",
+		Menu:            "Tools",
+		Keywords:        []string{"mybatis", "mybatisx", "generator", "database", "table", "sql"},
+		Description:     "Generate Entity, Mapper, Mapper XML, and optional Service/ServiceImpl directly from a live connected database table",
+		RequiresProject: true,
+	}, c.handleGenerateFromDatabaseAction); err != nil {
 		return err
 	}
 
@@ -234,6 +251,14 @@ func (c *mybatisxController) activate() error {
 		return err
 	}
 
+	// Subscribe to host-brokered live database schema change events (Phase 3).
+	if _, err := c.client.SubscribeDatabaseSchemaChanges(
+		pluginapi.SubscribeDatabaseSchemaChangesRequest{},
+		c.handleDatabaseSchemaEvent,
+	); err != nil {
+		return err
+	}
+
 	c.mu.Lock()
 	c.active = true
 	c.mu.Unlock()
@@ -242,6 +267,11 @@ func (c *mybatisxController) activate() error {
 	if info, err := c.client.WorkspaceInfo(); err == nil && info.HasProject {
 		c.store.Reset(info.ProjectRoot, info.Trusted)
 		_ = c.store.ColdStart(c.client)
+		if info.Trusted {
+			c.schemaCache.Sync(c.client)
+		} else {
+			c.schemaCache.Clear()
+		}
 		c.mu.Lock()
 		for _, d := range info.OpenDocuments {
 			if norm := index.NormalizePath(d.Path); norm != "" {
@@ -261,7 +291,9 @@ func (c *mybatisxController) deactivate() {
 	c.active = false
 	clear(c.openFiles)
 	c.lastIconState = iconOverrideState{}
+	c.dbDialog = nil
 	c.mu.Unlock()
+	c.schemaCache.Clear()
 	c.store.Reset("", false)
 }
 
@@ -333,6 +365,11 @@ func (c *mybatisxController) loadSettings() bool {
 			s.EnableDiagnostics = v
 		}
 	}
+	if resp, err := c.client.GetSetting("enable_live_db_sql_validation"); err == nil && resp.Found {
+		if v, ok := resp.Value.(bool); ok {
+			s.EnableLiveDBSQLValidation = v
+		}
+	}
 	if resp, err := c.client.GetSetting("locale"); err == nil && resp.Found {
 		if v, ok := resp.Value.(string); ok && strings.TrimSpace(v) != "" {
 			s.Locale = strings.TrimSpace(v)
@@ -354,6 +391,7 @@ func settingsEqual(a, b model.Settings) bool {
 		a.EnableSQLFormatter == b.EnableSQLFormatter &&
 		a.DefaultXMLDir == b.DefaultXMLDir &&
 		a.EnableDiagnostics == b.EnableDiagnostics &&
+		a.EnableLiveDBSQLValidation == b.EnableLiveDBSQLValidation &&
 		a.Locale == b.Locale &&
 		slices.Equal(a.SelectPrefixes, b.SelectPrefixes) &&
 		slices.Equal(a.InsertPrefixes, b.InsertPrefixes) &&
@@ -424,6 +462,11 @@ func (c *mybatisxController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) e
 		if err := c.store.ColdStart(c.client); err != nil {
 			return err
 		}
+		if ev.Trusted {
+			c.schemaCache.Sync(c.client)
+		} else {
+			c.schemaCache.Clear()
+		}
 		if info, err := c.client.WorkspaceInfo(); err == nil {
 			c.mu.Lock()
 			for _, d := range info.OpenDocuments {
@@ -438,8 +481,10 @@ func (c *mybatisxController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) e
 
 	case pluginapi.WorkspaceEventProjectClosed:
 		c.store.Reset("", false)
+		c.schemaCache.Clear()
 		c.mu.Lock()
 		clear(c.openFiles)
+		c.dbDialog = nil
 		c.mu.Unlock()
 		c.syncFileIconOverrides(true)
 
@@ -579,7 +624,11 @@ func (c *mybatisxController) refreshFile(relPath string) {
 		Markers:   markers,
 	}, nil)
 
-	diags := diagnostics.AnalyzeFile(c.store, relPath, settings)
+	diags := diagnostics.AnalyzeFileWithSchema(c.store, c.schemaCache, relPath, settings, func(schemaName, tableName string) {
+		if c.store.Trusted() {
+			c.schemaCache.RequestDetailsOnce(c.client, schemaName, tableName)
+		}
+	})
 	_, _ = c.client.SetDiagnostics(pluginapi.SetDiagnosticsRequest{
 		Path:        relPath,
 		Diagnostics: diags,
@@ -595,7 +644,10 @@ func (c *mybatisxController) handleDefinition(req pluginapi.DefinitionProviderRe
 func (c *mybatisxController) handleCompletion(req pluginapi.CompletionProviderRequest) (pluginapi.CompletionProviderResponse, error) {
 	norm := strings.ToLower(index.NormalizePath(req.Path))
 	if strings.HasSuffix(norm, ".xml") || req.LanguageID == "xml" {
-		return completion.Complete(c.store, req), nil
+		return completion.CompleteWithSchema(c.store, c.schemaCache, req), nil
+	}
+	if sqlResp, handled := completion.CompleteJavaAnnotationSQL(c.store, c.schemaCache, req); handled {
+		return sqlResp, nil
 	}
 	return smartjpa.Complete(c.store, req, c.currentSettings()), nil
 }
@@ -804,7 +856,7 @@ func (c *mybatisxController) handleRestoreSQLFromTextAction(_ pluginapi.ActionIn
 	return pluginapi.ActionInvokeResult{OK: true}, nil
 }
 
-func (c *mybatisxController) handleGenerateFromDDLAction(_ pluginapi.ActionInvokeEvent) (pluginapi.ActionInvokeResult, error) {
+func (c *mybatisxController) handleGenerateFromDDLAction(ev pluginapi.ActionInvokeEvent) (pluginapi.ActionInvokeResult, error) {
 	settings := c.currentSettings()
 	msg := i18n.New(settings.Locale)
 	if !c.store.Trusted() {
@@ -816,8 +868,22 @@ func (c *mybatisxController) handleGenerateFromDDLAction(_ pluginapi.ActionInvok
 		return pluginapi.ActionInvokeResult{OK: false, Message: msg.NotifyRestrictedMode()}, nil
 	}
 
+	var args generateFromDDLArgs
+	if len(ev.Args) > 0 {
+		_ = json.Unmarshal(ev.Args, &args)
+	}
+
 	defaultPkg := c.inferDefaultBasePackage()
-	_, err := c.client.ShowModalDialog(generator.BuildDDLDialogRequest(settings, defaultPkg), func(res pluginapi.ModalDialogResult) error {
+	dlgReq := generator.BuildDDLDialogRequest(settings, defaultPkg)
+	if strings.TrimSpace(args.DDL) != "" {
+		for i := range dlgReq.Fields {
+			if dlgReq.Fields[i].Key == "ddl_sql" {
+				dlgReq.Fields[i].Default = args.DDL
+				break
+			}
+		}
+	}
+	_, err := c.client.ShowModalDialog(dlgReq, func(res pluginapi.ModalDialogResult) error {
 		if res.Cancelled || res.ButtonID != "generate" {
 			return nil
 		}
@@ -978,6 +1044,11 @@ func (c *mybatisxController) handleReindexAction(_ pluginapi.ActionInvokeEvent) 
 		if err := c.store.ColdStart(c.client); err != nil {
 			return pluginapi.ActionInvokeResult{OK: false, Message: err.Error()}, err
 		}
+		if info.Trusted {
+			c.schemaCache.Sync(c.client)
+		} else {
+			c.schemaCache.Clear()
+		}
 		c.refreshAllOpenFiles()
 		c.syncFileIconOverrides(true)
 	}
@@ -1082,6 +1153,13 @@ func buildSettingsPage() pluginapi.RegisterSettingsPageRequest {
 				Type:        pluginapi.FieldBool,
 				Label:       "Enable Mapper/XML Diagnostics",
 				Description: "Report missing XML statements, broken XML references, and invalid OGNL test expressions.",
+				Default:     true,
+			},
+			{
+				Key:         "enable_live_db_sql_validation",
+				Type:        pluginapi.FieldBool,
+				Label:       "Enable Live Database SQL Validation",
+				Description: "Validate SQL table and column references in Mapper XML and @Select/@Update/@Delete/@Insert annotations against connected database schemas.",
 				Default:     true,
 			},
 			{

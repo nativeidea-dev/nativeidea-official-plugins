@@ -10,6 +10,7 @@ import (
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/index"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/model"
 	xmlparser "github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/parser/xml"
+	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/schema"
 )
 
 var jdbcTypes = []string{
@@ -77,9 +78,15 @@ var tagAttributes = map[string][]string{
 	"collection":  {"property", "ofType", "javaType", "resultMap", "select", "column"},
 }
 
-// Complete provides intelligent MyBatis XML DOM, TypeAlias, #{}/${}, and <if test>/<foreach> completion.
-// It uses only the in-memory index and req.Text with zero disk I/O.
+// Complete provides intelligent MyBatis XML DOM, TypeAlias, #{}/${}, <if test>/<foreach>,
+// and offline entity-backed SQL completion. It uses only the in-memory index and req.Text with zero disk I/O.
 func Complete(store *index.Store, req pluginapi.CompletionProviderRequest) pluginapi.CompletionProviderResponse {
+	return CompleteWithSchema(store, nil, req)
+}
+
+// CompleteWithSchema provides intelligent MyBatis XML DOM, TypeAlias, #{}/${}, <if test>/<foreach>,
+// and live database schema-aware SQL table/column completion (with offline Entity fallback).
+func CompleteWithSchema(store *index.Store, cache *schema.Cache, req pluginapi.CompletionProviderRequest) pluginapi.CompletionProviderResponse {
 	norm := index.NormalizePath(req.Path)
 	lower := strings.ToLower(norm)
 	if !strings.HasSuffix(lower, ".xml") && req.LanguageID != "xml" {
@@ -100,13 +107,15 @@ func Complete(store *index.Store, req pluginapi.CompletionProviderRequest) plugi
 	case xmlparser.CursorAttrName:
 		items = completeAttrNames(ctx.TagName, ctx.Prefix, replaceRange)
 	case xmlparser.CursorAttrValue:
-		items = completeAttrValues(store, xm, ctx, replaceRange)
+		items = completeAttrValues(store, cache, xm, ctx, replaceRange)
 	case xmlparser.CursorPlaceholderExpr:
 		items = completeExpressionVars(store, xm, ctx.StatementID, ctx.CursorOffset, ctx.Prefix, replaceRange, li)
 	case xmlparser.CursorPlaceholderAttr:
 		items = completePlaceholderAttrs(xm.Text, ctx, replaceRange, li)
 	case xmlparser.CursorOgnlTest:
 		items = completeOgnlTest(store, xm, ctx, li)
+	case xmlparser.CursorNone:
+		items = completeXMLSQLBody(store, cache, xm, ctx.CursorOffset, li)
 	}
 
 	return pluginapi.CompletionProviderResponse{Items: items}
@@ -151,7 +160,7 @@ func completeAttrNames(tagName, prefix string, rr pluginapi.EditorRange) []plugi
 	return out
 }
 
-func completeAttrValues(store *index.Store, xm *model.XMLMapper, ctx xmlparser.CursorContext, rr pluginapi.EditorRange) []pluginapi.CompletionItem {
+func completeAttrValues(store *index.Store, cache *schema.Cache, xm *model.XMLMapper, ctx xmlparser.CursorContext, rr pluginapi.EditorRange) []pluginapi.CompletionItem {
 	pl := strings.ToLower(ctx.Prefix)
 	var out []pluginapi.CompletionItem
 
@@ -288,6 +297,11 @@ func completeAttrValues(store *index.Store, xm *model.XMLMapper, ctx xmlparser.C
 					})
 				}
 			}
+		}
+
+	case "column":
+		if ctx.TagName == "id" || ctx.TagName == "result" {
+			out = completeResultMapColumn(store, cache, xm, ctx, rr)
 		}
 
 	case "collection":

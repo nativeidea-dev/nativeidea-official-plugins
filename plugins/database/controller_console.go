@@ -186,10 +186,14 @@ func (c *databaseController) openQueryConsole(dsID, initialSQL string) error {
 	if resolvedPath != "" {
 		c.consoles[resolvedPath] = binding
 	}
+	prevActive := c.activeDSID
 	c.activeDSID = ds.ID
 	c.mu.Unlock()
 
 	c.refreshSQLToolbar(resolvedDocID)
+	if prevActive != ds.ID {
+		c.emitSchemaChange(pluginapi.DatabaseEventActiveDataSourceChanged, ds.ID, "", "")
+	}
 	if initialSQL != "" {
 		c.refreshGutterMarkers(resolvedPath, resolvedDocID, initialSQL)
 	}
@@ -348,10 +352,14 @@ func (c *databaseController) handleConsoleToolbarEvent(ev pluginapi.ViewEvent) e
 	case ui.ConsoleActExplain:
 		c.triggerExecuteDocument(docID, false, true)
 	case ui.ConsoleActDataSource:
+		var activeChanged string
 		c.mu.Lock()
 		for _, ds := range c.dataSources {
 			if ds.Name == ev.Value || ds.ID == ev.Value {
-				c.activeDSID = ds.ID
+				if c.activeDSID != ds.ID {
+					c.activeDSID = ds.ID
+					activeChanged = ds.ID
+				}
 				defSchema := ""
 				if cat := c.catalogs[ds.ID]; cat != nil {
 					for _, sc := range cat.Schemas {
@@ -375,6 +383,9 @@ func (c *databaseController) handleConsoleToolbarEvent(ev pluginapi.ViewEvent) e
 		c.mu.Unlock()
 		c.refreshSQLToolbar(docID)
 		c.refreshStatusBar()
+		if activeChanged != "" {
+			c.emitSchemaChange(pluginapi.DatabaseEventActiveDataSourceChanged, activeChanged, "", "")
+		}
 	case ui.ConsoleActSchema:
 		c.mu.Lock()
 		if b, ok := c.consoles[docID]; ok {

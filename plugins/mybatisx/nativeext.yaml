@@ -1,7 +1,7 @@
 schema_version: 1
 id: nativeidea.mybatisx
 name: "MybatisX"
-version: "0.3.2"
+version: "0.4.0"
 abi:
   major: 1
   minor: 0

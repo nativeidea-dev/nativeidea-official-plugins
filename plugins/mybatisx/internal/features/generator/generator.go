@@ -126,6 +126,16 @@ func escapeXMLAttr(s string) string {
 	return xmlAttrEscaper.Replace(s)
 }
 
+var xmlTextEscaper = strings.NewReplacer(
+	"&", "&amp;",
+	"<", "&lt;",
+	">", "&gt;",
+)
+
+func escapeXMLText(s string) string {
+	return xmlTextEscaper.Replace(s)
+}
+
 const (
 	TemplateMyBatisPlus3       = "mybatis-plus3"
 	TemplateMyBatisPlus2       = "mybatis-plus2"
@@ -136,11 +146,12 @@ const (
 	Swagger2        = "swagger2"
 	SwaggerOpenAPI3 = "openapi3"
 
-	DialogIDFromDDL    = "nativeidea.mybatisx.gen.ddl"
-	DialogIDFromEntity = "nativeidea.mybatisx.gen.entity"
+	DialogIDFromDDL      = "nativeidea.mybatisx.gen.ddl"
+	DialogIDFromEntity   = "nativeidea.mybatisx.gen.entity"
+	DialogIDFromDatabase = "nativeidea.mybatisx.gen.database"
 )
 
-// GenerateOptions configures offline code generation output.
+// GenerateOptions configures code generation output.
 type GenerateOptions struct {
 	Template      string
 	BasePackage   string
@@ -151,6 +162,7 @@ type GenerateOptions struct {
 	XMLOutputDir  string
 	TablePrefix   string
 	SkipEntity    bool
+	SkipService   bool
 }
 
 // GeneratedFile represents one generated project-relative source or XML file.
@@ -231,11 +243,26 @@ func Generate(table TableMeta, opts GenerateOptions) ([]GeneratedFile, error) {
 		return nil, fmt.Errorf("invalid generated class name %q derived from table %q", className, table.Name)
 	}
 
-	// Sanitize column property names so generated Java/Kotlin compiles cleanly.
+	// Sanitize and deduplicate column property names so generated Java/Kotlin compiles cleanly.
 	safeTable := table
 	safeTable.Columns = make([]ColumnMeta, len(table.Columns))
+	usedProps := make(map[string]int, len(table.Columns))
 	for i, c := range table.Columns {
-		c.PropertyName = safePropertyIdent(c.PropertyName)
+		base := safePropertyIdent(c.PropertyName)
+		if count := usedProps[base]; count > 0 {
+			suffix := count + 1
+			cand := fmt.Sprintf("%s%d", base, suffix)
+			for usedProps[cand] > 0 || reservedIdentifiers[cand] {
+				suffix++
+				cand = fmt.Sprintf("%s%d", base, suffix)
+			}
+			usedProps[base] = suffix
+			usedProps[cand] = 1
+			c.PropertyName = cand
+		} else {
+			usedProps[base] = 1
+			c.PropertyName = base
+		}
 		safeTable.Columns[i] = c
 	}
 
@@ -304,17 +331,21 @@ func Generate(table TableMeta, opts GenerateOptions) ([]GeneratedFile, error) {
 			Content: xmlContent,
 			Kind:    "xml",
 		},
-		GeneratedFile{
-			Path:    path.Join(normOpts.JavaOutputDir, pkgPath, "service", className+"Service"+ext),
-			Content: svcContent,
-			Kind:    "service",
-		},
-		GeneratedFile{
-			Path:    path.Join(normOpts.JavaOutputDir, pkgPath, "service", "impl", className+"ServiceImpl"+ext),
-			Content: svcImplContent,
-			Kind:    "service_impl",
-		},
 	)
+	if !normOpts.SkipService {
+		files = append(files,
+			GeneratedFile{
+				Path:    path.Join(normOpts.JavaOutputDir, pkgPath, "service", className+"Service"+ext),
+				Content: svcContent,
+				Kind:    "service",
+			},
+			GeneratedFile{
+				Path:    path.Join(normOpts.JavaOutputDir, pkgPath, "service", "impl", className+"ServiceImpl"+ext),
+				Content: svcImplContent,
+				Kind:    "service_impl",
+			},
+		)
+	}
 
 	// Re-validate every generated relative path AND enforce output directory prefix containment.
 	for _, f := range files {
@@ -463,6 +494,7 @@ func OptionsFromDialogValues(values map[string]any, skipEntity bool) GenerateOpt
 		XMLOutputDir:  getStr("xml_output_dir", "src/main/resources/mapper"),
 		TablePrefix:   getStr("table_prefix", ""),
 		SkipEntity:    skipEntity,
+		SkipService:   !getBool("generate_service", true),
 	}
 }
 
@@ -539,7 +571,8 @@ func ValidateSafeRelPath(p string) error {
 	return nil
 }
 
-// ValidatePackageName validates a dot-separated Java/Kotlin package identifier.
+// ValidatePackageName validates a dot-separated Java/Kotlin package identifier,
+// rejecting empty segments, invalid identifier characters, and reserved keywords.
 func ValidatePackageName(pkg string) error {
 	parts := strings.Split(pkg, ".")
 	if len(parts) == 0 {
@@ -548,6 +581,9 @@ func ValidatePackageName(pkg string) error {
 	for _, seg := range parts {
 		if seg == "" {
 			return fmt.Errorf("invalid package name %q", pkg)
+		}
+		if reservedIdentifiers[seg] {
+			return fmt.Errorf("reserved keyword segment %q in package %q", seg, pkg)
 		}
 		for i, r := range seg {
 			if i == 0 {
@@ -675,9 +711,9 @@ func renderJavaEntity(table TableMeta, className string, opts GenerateOptions) s
 
 func renderKotlinEntity(table TableMeta, className string, opts GenerateOptions) string {
 	imports := map[string]bool{
-		"java.io.Serializable":                                   true,
-		"com.baomidou.mybatisplus.annotation.TableName":          true,
-		"com.baomidou.mybatisplus.annotation.TableField":         true,
+		"java.io.Serializable":                           true,
+		"com.baomidou.mybatisplus.annotation.TableName":  true,
+		"com.baomidou.mybatisplus.annotation.TableField": true,
 	}
 	if hasPrimaryKey(table) {
 		imports["com.baomidou.mybatisplus.annotation.TableId"] = true
@@ -835,7 +871,7 @@ func renderMPMapperXML(table TableMeta, className, entityFQN string, opts Genera
 func renderClassicJavaMapper(table TableMeta, className, entityFQN string, opts GenerateOptions) string {
 	pk := primaryKeyColumn(table)
 	imports := map[string]bool{
-		entityFQN:                            true,
+		entityFQN:                              true,
 		"org.apache.ibatis.annotations.Mapper": true,
 		"org.apache.ibatis.annotations.Param":  true,
 	}
@@ -865,44 +901,46 @@ func renderClassicMapperXML(table TableMeta, className, entityFQN string, opts G
 	writeBaseResultMapAndCols(&b, table, entityFQN)
 
 	escapedEntity := escapeXMLAttr(entityFQN)
+	escapedTable := escapeXMLText(table.Name)
+	escapedPK := escapeXMLText(pk.Name)
 	// selectByPrimaryKey
 	b.WriteString(fmt.Sprintf("\n    <select id=\"selectByPrimaryKey\" resultMap=\"BaseResultMap\">\n        SELECT <include refid=\"Base_Column_List\"/>\n        FROM %s\n        WHERE %s = #{%s, jdbcType=%s}\n    </select>\n",
-		table.Name, pk.Name, pk.PropertyName, pk.JdbcType))
+		escapedTable, escapedPK, pk.PropertyName, escapeXMLText(pk.JdbcType)))
 
 	// insert
 	cols := make([]string, 0, len(table.Columns))
 	vals := make([]string, 0, len(table.Columns))
 	for _, c := range table.Columns {
-		cols = append(cols, c.Name)
-		vals = append(vals, fmt.Sprintf("#{%s, jdbcType=%s}", c.PropertyName, c.JdbcType))
+		cols = append(cols, escapeXMLText(c.Name))
+		vals = append(vals, fmt.Sprintf("#{%s, jdbcType=%s}", c.PropertyName, escapeXMLText(c.JdbcType)))
 	}
 	b.WriteString(fmt.Sprintf("\n    <insert id=\"insert\" parameterType=\"%s\">\n        INSERT INTO %s (%s)\n        VALUES (%s)\n    </insert>\n",
-		escapedEntity, table.Name, strings.Join(cols, ", "), strings.Join(vals, ", ")))
+		escapedEntity, escapedTable, strings.Join(cols, ", "), strings.Join(vals, ", ")))
 
 	// insertSelective
-	b.WriteString(fmt.Sprintf("\n    <insert id=\"insertSelective\" parameterType=\"%s\">\n        INSERT INTO %s\n        <trim prefix=\"(\" suffix=\")\" suffixOverrides=\",\">\n", escapedEntity, table.Name))
+	b.WriteString(fmt.Sprintf("\n    <insert id=\"insertSelective\" parameterType=\"%s\">\n        INSERT INTO %s\n        <trim prefix=\"(\" suffix=\")\" suffixOverrides=\",\">\n", escapedEntity, escapedTable))
 	for _, c := range table.Columns {
-		b.WriteString(fmt.Sprintf("            <if test=\"%s != null\">%s,</if>\n", escapeXMLAttr(c.PropertyName), c.Name))
+		b.WriteString(fmt.Sprintf("            <if test=\"%s != null\">%s,</if>\n", escapeXMLAttr(c.PropertyName), escapeXMLText(c.Name)))
 	}
 	b.WriteString("        </trim>\n        <trim prefix=\"VALUES (\" suffix=\")\" suffixOverrides=\",\">\n")
 	for _, c := range table.Columns {
-		b.WriteString(fmt.Sprintf("            <if test=\"%s != null\">#{%s, jdbcType=%s},</if>\n", escapeXMLAttr(c.PropertyName), c.PropertyName, c.JdbcType))
+		b.WriteString(fmt.Sprintf("            <if test=\"%s != null\">#{%s, jdbcType=%s},</if>\n", escapeXMLAttr(c.PropertyName), c.PropertyName, escapeXMLText(c.JdbcType)))
 	}
 	b.WriteString("        </trim>\n    </insert>\n")
 
 	// updateByPrimaryKeySelective
-	b.WriteString(fmt.Sprintf("\n    <update id=\"updateByPrimaryKeySelective\" parameterType=\"%s\">\n        UPDATE %s\n        <set>\n", escapedEntity, table.Name))
+	b.WriteString(fmt.Sprintf("\n    <update id=\"updateByPrimaryKeySelective\" parameterType=\"%s\">\n        UPDATE %s\n        <set>\n", escapedEntity, escapedTable))
 	for _, c := range table.Columns {
 		if c.Name == pk.Name {
 			continue
 		}
-		b.WriteString(fmt.Sprintf("            <if test=\"%s != null\">%s = #{%s, jdbcType=%s},</if>\n", escapeXMLAttr(c.PropertyName), c.Name, c.PropertyName, c.JdbcType))
+		b.WriteString(fmt.Sprintf("            <if test=\"%s != null\">%s = #{%s, jdbcType=%s},</if>\n", escapeXMLAttr(c.PropertyName), escapeXMLText(c.Name), c.PropertyName, escapeXMLText(c.JdbcType)))
 	}
-	b.WriteString(fmt.Sprintf("        </set>\n        WHERE %s = #{%s, jdbcType=%s}\n    </update>\n", pk.Name, pk.PropertyName, pk.JdbcType))
+	b.WriteString(fmt.Sprintf("        </set>\n        WHERE %s = #{%s, jdbcType=%s}\n    </update>\n", escapedPK, pk.PropertyName, escapeXMLText(pk.JdbcType)))
 
 	// deleteByPrimaryKey
 	b.WriteString(fmt.Sprintf("\n    <delete id=\"deleteByPrimaryKey\">\n        DELETE FROM %s\n        WHERE %s = #{%s, jdbcType=%s}\n    </delete>\n",
-		table.Name, pk.Name, pk.PropertyName, pk.JdbcType))
+		escapedTable, escapedPK, pk.PropertyName, escapeXMLText(pk.JdbcType)))
 
 	b.WriteString("</mapper>\n")
 	return b.String()
@@ -931,10 +969,10 @@ func renderClassicJavaService(table TableMeta, className, entityFQN string, opts
 func renderClassicJavaServiceImpl(table TableMeta, className, entityFQN string, opts GenerateOptions) string {
 	pk := primaryKeyColumn(table)
 	imports := map[string]bool{
-		entityFQN:                                             true,
+		entityFQN: true,
 		fmt.Sprintf("%s.mapper.%sMapper", opts.BasePackage, className):   true,
 		fmt.Sprintf("%s.service.%sService", opts.BasePackage, className): true,
-		"org.springframework.stereotype.Service":              true,
+		"org.springframework.stereotype.Service":                         true,
 	}
 	if pk.JavaImport != "" {
 		imports[pk.JavaImport] = true
@@ -966,7 +1004,7 @@ func writeBaseResultMapAndCols(b *strings.Builder, table TableMeta, entityFQN st
 	b.WriteString(fmt.Sprintf("    <resultMap id=\"BaseResultMap\" type=\"%s\">\n", escapeXMLAttr(entityFQN)))
 	colNames := make([]string, 0, len(table.Columns))
 	for _, c := range table.Columns {
-		colNames = append(colNames, c.Name)
+		colNames = append(colNames, escapeXMLText(c.Name))
 		tag := "result"
 		if c.PrimaryKey {
 			tag = "id"
@@ -1013,9 +1051,14 @@ func writeJavadoc(b *strings.Builder, desc, author string) {
 }
 
 func sanitizeJavadoc(s string) string {
-	s = strings.ReplaceAll(s, "*/", "* /")
+	// Normalize line breaks FIRST so split sequences like "*\r/" cannot reconstitute "*/" after stripping.
 	s = strings.ReplaceAll(s, "\r", "")
 	s = strings.ReplaceAll(s, "\n", " ")
+	// Iteratively neutralize both "*/" and "/*" (nested KDoc in Kotlin) until neither remains.
+	for strings.Contains(s, "*/") || strings.Contains(s, "/*") {
+		s = strings.ReplaceAll(s, "*/", "* /")
+		s = strings.ReplaceAll(s, "/*", "/ *")
+	}
 	return strings.TrimSpace(s)
 }
 

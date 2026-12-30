@@ -549,6 +549,20 @@ func (s *Store) ResolveEntityForMapper(mapper *model.JavaType) *model.JavaType {
 	return nil
 }
 
+// AllJavaTypes returns all indexed Java/Kotlin classes, records, and interfaces sorted by FQN.
+func (s *Store) AllJavaTypes() []*model.JavaType {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*model.JavaType, 0, len(s.typesByFQN))
+	for _, jt := range s.typesByFQN {
+		out = append(out, jt)
+	}
+	slices.SortFunc(out, func(a, b *model.JavaType) int {
+		return strings.Compare(a.FQN, b.FQN)
+	})
+	return out
+}
+
 // FindSQLFragment locates a <sql id="..."> fragment referenced by refID from cur.
 func (s *Store) FindSQLFragment(cur *model.XMLMapper, refID string) (*model.XMLMapper, *model.XMLSqlFragment) {
 	if cur == nil || refID == "" {

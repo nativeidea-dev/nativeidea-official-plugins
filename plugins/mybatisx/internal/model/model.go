@@ -167,37 +167,39 @@ func UTF16Len(s string) int {
 
 // Settings holds user-configurable MybatisX preferences.
 type Settings struct {
-	IconStyle          string
-	SelectPrefixes     []string
-	InsertPrefixes     []string
-	UpdatePrefixes     []string
-	DeletePrefixes     []string
-	DefaultXMLDir      string
-	EnableDiagnostics  bool
-	Locale             string
-	SQLDialect         string
-	SmartJPAMode       string
-	JDK17TextBlock     bool
-	EnableSQLFormatter bool
-	EnableFileIcons    bool
+	IconStyle                 string
+	SelectPrefixes            []string
+	InsertPrefixes            []string
+	UpdatePrefixes            []string
+	DeletePrefixes            []string
+	DefaultXMLDir             string
+	EnableDiagnostics         bool
+	EnableLiveDBSQLValidation bool
+	Locale                    string
+	SQLDialect                string
+	SmartJPAMode              string
+	JDK17TextBlock            bool
+	EnableSQLFormatter        bool
+	EnableFileIcons           bool
 }
 
 // DefaultSettings returns default MybatisX settings matching nativeidea-plugin.yaml.
 func DefaultSettings() Settings {
 	return Settings{
-		IconStyle:          "bird",
-		SelectPrefixes:     []string{"select", "get", "find", "list", "query", "count", "exists"},
-		InsertPrefixes:     []string{"insert", "add", "save", "create", "batchInsert"},
-		UpdatePrefixes:     []string{"update", "modify", "edit", "set"},
-		DeletePrefixes:     []string{"delete", "remove", "del", "drop"},
-		DefaultXMLDir:      "src/main/resources/mapper",
-		EnableDiagnostics:  true,
-		Locale:             "en",
-		SQLDialect:         "mysql",
-		SmartJPAMode:       "xml",
-		JDK17TextBlock:     false,
-		EnableSQLFormatter: true,
-		EnableFileIcons:    true,
+		IconStyle:                 "bird",
+		SelectPrefixes:            []string{"select", "get", "find", "list", "query", "count", "exists"},
+		InsertPrefixes:            []string{"insert", "add", "save", "create", "batchInsert"},
+		UpdatePrefixes:            []string{"update", "modify", "edit", "set"},
+		DeletePrefixes:            []string{"delete", "remove", "del", "drop"},
+		DefaultXMLDir:             "src/main/resources/mapper",
+		EnableDiagnostics:         true,
+		EnableLiveDBSQLValidation: true,
+		Locale:                    "en",
+		SQLDialect:                "mysql",
+		SmartJPAMode:              "xml",
+		JDK17TextBlock:            false,
+		EnableSQLFormatter:        true,
+		EnableFileIcons:           true,
 	}
 }
 
