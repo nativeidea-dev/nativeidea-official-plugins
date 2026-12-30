@@ -57,7 +57,7 @@ func tokenize(src string) []token {
 			}
 			continue
 		}
-		// Text block """..."""
+		// Text block """...""" (JLS 3.10.6: handle 4-quote """" and 5-quote """"" endings)
 		if c == '"' && i+2 < n && src[i+1] == '"' && src[i+2] == '"' {
 			start := i
 			i += 3
@@ -67,7 +67,13 @@ func tokenize(src string) []token {
 					continue
 				}
 				if src[i] == '"' && i+2 < n && src[i+1] == '"' && src[i+2] == '"' {
-					i += 3
+					// If followed by 1 or 2 more quotes (4-quote or 5-quote ending),
+					// the leading 1 or 2 quotes are content and the final 3 close the block.
+					extra := 0
+					for extra < 2 && i+3+extra < n && src[i+3+extra] == '"' {
+						extra++
+					}
+					i += 3 + extra
 					break
 				}
 				i++
@@ -310,17 +316,20 @@ func (p *parser) parseAnnotationsAndModifiers() ([]model.Annotation, []string, i
 			annos = append(annos, a)
 			continue
 		}
-		if t.kind == tokIdent && javaModifiers[t.text] {
+		// Handle Java 17+ "non-sealed" modifier (tokenized as "non", "-", "sealed").
+		if t.kind == tokIdent && t.text == "non" && p.peekAt(1).text == "-" && p.peekAt(2).kind == tokIdent && p.peekAt(2).text == "sealed" {
 			if firstStart < 0 {
 				firstStart = t.start
 			}
-			// Handle "non-sealed" (non - sealed)
-			if t.text == "non" && p.peekAt(1).text == "-" && p.peekAt(2).text == "sealed" {
-				p.next()
-				p.next()
-				p.next()
-				mods = append(mods, "non-sealed")
-				continue
+			p.next()
+			p.next()
+			p.next()
+			mods = append(mods, "non-sealed")
+			continue
+		}
+		if t.kind == tokIdent && javaModifiers[t.text] {
+			if firstStart < 0 {
+				firstStart = t.start
 			}
 			mods = append(mods, p.next().text)
 			continue
@@ -417,6 +426,9 @@ func (p *parser) resolveAnnotationName(rawName string) (simple string, fqn strin
 		}
 		if w == "lombok.extern.java" && rawName == "Log" {
 			return rawName, "lombok.extern.java.Log"
+		}
+		if w == "lombok.extern.jackson" && rawName == "Jacksonized" {
+			return rawName, "lombok.extern.jackson.Jacksonized"
 		}
 		if (w == "jakarta.persistence" || w == "javax.persistence") && isJPASimpleName(rawName) {
 			return rawName, w + "." + rawName
@@ -730,10 +742,11 @@ func (p *parser) parseFieldRest(
 	firstName token,
 ) {
 	type declarator struct {
-		nameTok token
-		typeStr string
-		initStr string
-		hasInit bool
+		nameTok  token
+		typeStr  string
+		initStr  string
+		hasInit  bool
+		initSpan model.Span
 	}
 
 	var decls []declarator
@@ -747,16 +760,27 @@ func (p *parser) parseFieldRest(
 		}
 		hasInit := false
 		initStr := ""
+		var initSpan model.Span
 		if p.peek().text == "=" {
 			hasInit = true
 			eqTok := p.next()
+			initSpanStart := eqTok.start
+			for initSpanStart > 0 && (p.src[initSpanStart-1] == ' ' || p.src[initSpanStart-1] == '\t') {
+				initSpanStart--
+			}
 			initStart := eqTok.end
 			initEnd := initStart
 			depth := 0
+			angleDepth := 0
 			for !p.eof() {
 				t := p.peek()
-				if depth == 0 && (t.text == "," || t.text == ";") {
-					break
+				if depth == 0 && angleDepth == 0 {
+					if t.text == ";" {
+						break
+					}
+					if t.text == "," && p.isMultiVarComma() {
+						break
+					}
 				}
 				switch t.text {
 				case "(", "{", "[":
@@ -765,17 +789,27 @@ func (p *parser) parseFieldRest(
 					if depth > 0 {
 						depth--
 					}
+				case "<":
+					if depth == 0 && p.looksLikeGenericTypeArgs() {
+						angleDepth++
+					}
+				case ">":
+					if depth == 0 && angleDepth > 0 {
+						angleDepth--
+					}
 				}
 				initEnd = t.end
 				p.next()
 			}
 			initStr = strings.TrimSpace(p.src[initStart:initEnd])
+			initSpan = model.Span{Start: initSpanStart, End: initEnd}
 		}
 		decls = append(decls, declarator{
-			nameTok: curName,
-			typeStr: curType,
-			initStr: initStr,
-			hasInit: hasInit,
+			nameTok:  curName,
+			typeStr:  curType,
+			initStr:  initStr,
+			hasInit:  hasInit,
+			initSpan: initSpan,
 		})
 		if p.peek().text == "," {
 			p.next()
@@ -807,12 +841,62 @@ func (p *parser) parseFieldRest(
 			Name:         d.nameTok.text,
 			Initializer:  d.initStr,
 			HasInit:      d.hasInit,
+			InitSpan:     d.initSpan,
 			MultiDeclar:  multi,
 			Span:         fullSpan,
 			DeclLineSpan: lineSpan,
 			NameSpan:     model.Span{Start: d.nameTok.start, End: d.nameTok.end},
 		})
 	}
+}
+
+// isMultiVarComma reports whether the current ',' token begins another field declarator
+// (`<ident> ('[' ']')* ('=' | ',' | ';')`) rather than a comma inside a generic argument list.
+func (p *parser) isMultiVarComma() bool {
+	if p.peek().text != "," {
+		return false
+	}
+	idx := 1
+	if p.peekAt(idx).kind != tokIdent {
+		return false
+	}
+	idx++
+	for p.peekAt(idx).text == "[" && p.peekAt(idx+1).text == "]" {
+		idx += 2
+	}
+	next := p.peekAt(idx).text
+	return next == "=" || next == "," || next == ";"
+}
+
+// looksLikeGenericTypeArgs performs a bounded lookahead from '<' to distinguish generic
+// type arguments (e.g. `new HashMap<String, Integer>()`) from a less-than comparison (`a < b`).
+func (p *parser) looksLikeGenericTypeArgs() bool {
+	if p.peek().text != "<" {
+		return false
+	}
+	depth := 1
+	for delta := 1; p.pos+delta < len(p.toks); delta++ {
+		t := p.peekAt(delta)
+		switch t.text {
+		case "<":
+			depth++
+		case ">":
+			depth--
+			if depth == 0 {
+				return true
+			}
+		case ",", ".", "?", "[", "]", "@", "&":
+			continue
+		default:
+			if t.kind == tokIdent {
+				continue
+			}
+			// Any other operator/literal/delimiter (e.g. ';', '(', ')', '+', '-', '=', '==')
+			// means this '<' is not a generic type argument list.
+			return false
+		}
+	}
+	return false
 }
 
 func (p *parser) parseTypeExpr() (string, bool) {

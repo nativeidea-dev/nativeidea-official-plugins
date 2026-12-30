@@ -16,7 +16,7 @@ type Status struct {
 var (
 	mavenGroupRe    = regexp.MustCompile(`<groupId>\s*org\.projectlombok\s*</groupId>`)
 	mavenArtifactRe = regexp.MustCompile(`<artifactId>\s*lombok(?:-mapstruct-binding)?\s*</artifactId>`)
-	gradleLombokRe  = regexp.MustCompile(`(?i)(org\.projectlombok\s*[:'"]\s*lombok|io\.freefair\.lombok|projectlombok\.lombok|libs\.[a-z0-9_.-]*lombok)`)
+	gradleLombokRe  = regexp.MustCompile(`(?i)(org\.projectlombok\s*[:'"]\s*lombok|io\.freefair\.lombok|projectlombok\.lombok|libs\.[a-z0-9_.-]*lombok|group\s*[:=]\s*['"]org\.projectlombok['"][^)\n]*name\s*[:=]\s*['"]lombok['"]|name\s*[:=]\s*['"]lombok['"][^)\n]*group\s*[:=]\s*['"]org\.projectlombok['"])`)
 	tomlLombokRe    = regexp.MustCompile(`(?i)(org\.projectlombok\s*:\s*lombok|group\s*=\s*["']org\.projectlombok["']|io\.freefair\.lombok)`)
 )
 

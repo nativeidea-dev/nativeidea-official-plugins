@@ -28,6 +28,7 @@ type mockHost struct {
 
 	settings         map[string]any
 	workspaceInfo    pluginapi.WorkspaceInfoResponse
+	workspaceInfoErr error
 	workspaceFiles   map[string]string
 	activeDoc        pluginapi.ActiveDocumentResponse
 	applyEditApplied bool
@@ -155,6 +156,9 @@ func (m *mockHost) InvokeHost(service, method string, payload []byte, cb plugina
 	case pluginapi.ServiceWorkspace:
 		switch method {
 		case pluginapi.MethodWorkspaceInfo:
+			if m.workspaceInfoErr != nil {
+				return 0, nil, m.workspaceInfoErr
+			}
 			out, _ := json.Marshal(m.workspaceInfo)
 			return h, out, nil
 		case pluginapi.MethodWorkspaceFindFiles:
@@ -458,12 +462,50 @@ func TestControllerRestrictedModeAndReadOnlyAndRace(t *testing.T) {
 		t.Fatalf("expected 0 edits in Restricted Mode")
 	}
 
-	// Now trust project, mark doc read-only, ensure refusal.
+	// Fail closed when WorkspaceInfo() returns an IPC error (both actions and code actions!).
+	host.workspaceInfo.Trusted = true
+	host.workspaceInfoErr = os.ErrPermission
+	resErr := host.invokeAction(t, actionDelombokFile)
+	if resErr.OK || !strings.Contains(resErr.Message, "Restricted Mode") {
+		t.Fatalf("expected fail-closed Restricted Mode on WorkspaceInfo error, got %+v", resErr)
+	}
+	caResp, err := ctrl.handleCodeAction(pluginapi.CodeActionProviderRequest{
+		Path:       "A.java",
+		LanguageID: "java",
+		Range:      pluginapi.EditorRange{Start: pluginapi.EditorPosition{Line: 1, Column: 1}, End: pluginapi.EditorPosition{Line: 1, Column: 3}},
+		Text:       javaSrc,
+	})
+	if err != nil {
+		t.Fatalf("handleCodeAction error: %v", err)
+	}
+	for _, a := range caResp.Actions {
+		if a.Edit != nil {
+			t.Fatalf("code action %s must fail-closed (no Edit) when WorkspaceInfo fails", a.ID)
+		}
+	}
+	host.workspaceInfoErr = nil
+
+	// Out-of-workspace absolute path and '..' traversal must NOT inherit workspace lombok.config.
+	host.workspaceFiles["lombok.config"] = "lombok.accessors.chain = true\nlombok.log.fieldName = rootSecretLog\n"
 	host.sendWorkspaceEvent(t, pluginapi.WorkspaceEvent{
 		Event:       pluginapi.WorkspaceEventProjectOpened,
 		ProjectRoot: "/workspace/demo",
 		Trusted:     true,
 	})
+	outsideCfg := ctrl.effectiveConfigForPath("/other/project/Foo.java")
+	if outsideCfg.AccessorsChain || outsideCfg.LogFieldName != "log" {
+		t.Fatalf("out-of-workspace path inherited workspace lombok.config: %+v", outsideCfg)
+	}
+	travCfg := ctrl.effectiveConfigForPath("../other/Foo.java")
+	if travCfg.AccessorsChain || travCfg.LogFieldName != "log" {
+		t.Fatalf("parent traversal path inherited workspace lombok.config: %+v", travCfg)
+	}
+	insideCfg := ctrl.effectiveConfigForPath("/workspace/demo/src/Foo.java")
+	if !insideCfg.AccessorsChain || insideCfg.LogFieldName != "rootSecretLog" {
+		t.Fatalf("in-workspace path failed to inherit workspace lombok.config: %+v", insideCfg)
+	}
+
+	// Mark doc read-only, ensure refusal.
 	host.activeDoc.Document.ReadOnly = true
 	resRO := host.invokeAction(t, actionLombokifyFile)
 	if resRO.OK || !strings.Contains(resRO.Message, "read-only") {

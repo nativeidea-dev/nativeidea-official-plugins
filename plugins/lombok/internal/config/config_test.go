@@ -146,3 +146,52 @@ func TestCompletionAndHover(t *testing.T) {
 		t.Fatalf("unexpected hover response: %+v", hov)
 	}
 }
+
+func TestConfigUTF16ColumnsListHoverAndPathTraversalRejection(t *testing.T) {
+	// 1. UTF-16 columns with non-ASCII / emoji characters in key/value
+	text := "lombok.log.fieldName = 😀bad\n"
+	pf := Parse("lombok.config", text)
+	diags := Validate(pf)
+	if len(diags) != 1 {
+		t.Fatalf("expected 1 diagnostic, got %+v", diags)
+	}
+	// `lombok.log.fieldName = ` is 23 ASCII chars; `😀bad` is 2 + 3 = 5 UTF-16 code units (7 UTF-8 bytes).
+	if diags[0].Range.Start.Column != 23 || diags[0].Range.End.Column != 28 {
+		t.Fatalf("expected UTF-16 range [23, 28], got [%d, %d]", diags[0].Range.Start.Column, diags[0].Range.End.Column)
+	}
+
+	// 2. Resolved list-key Hover after += and -=
+	files := map[string]string{
+		"lombok.config":     "lombok.accessors.prefix += m_\nlombok.accessors.prefix += f_\n",
+		"sub/lombok.config": "lombok.accessors.prefix -= m_\nlombok.accessors.prefix += s_\n",
+	}
+	eff := ResolveHierarchy("sub/lombok.config", func(p string) (string, bool) {
+		v, ok := files[p]
+		return v, ok
+	})
+	hovList := Hover(pluginapi.HoverProviderRequest{
+		Path:   "sub/lombok.config",
+		Line:   0,
+		Column: 10,
+		Text:   files["sub/lombok.config"],
+	}, &eff)
+	if !hovList.Handled || !strings.Contains(hovList.Markdown, "**Effective value**: `f_`, `s_`") {
+		t.Fatalf("expected resolved list [f_, s_] in hover effective value, got: %s", hovList.Markdown)
+	}
+
+	// 3. Reject out-of-workspace absolute paths and '..' traversal
+	called := false
+	loader := func(p string) (string, bool) {
+		called = true
+		return "lombok.accessors.chain = true\n", true
+	}
+	for _, bad := range []string{"/outside/Foo.java", "../escape/Foo.java", "C:\\outside\\Foo.java", ""} {
+		got := ResolveHierarchy(bad, loader)
+		if got.AccessorsChain {
+			t.Fatalf("path %q must not inherit workspace config", bad)
+		}
+	}
+	if called {
+		t.Fatal("loader must not be invoked for rejected out-of-workspace paths")
+	}
+}

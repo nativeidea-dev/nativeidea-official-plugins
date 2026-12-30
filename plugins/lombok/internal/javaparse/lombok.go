@@ -44,6 +44,7 @@ var knownLombokSimpleNames = map[string]string{
 	"JBossLog":                  "lombok.extern.jbosslog.JBossLog",
 	"Flogger":                   "lombok.extern.flogger.Flogger",
 	"CustomLog":                 "lombok.CustomLog",
+	"Jacksonized":               "lombok.extern.jackson.Jacksonized",
 }
 
 // IsKnownLombokSimpleName reports whether name is a recognized Lombok annotation simple name.

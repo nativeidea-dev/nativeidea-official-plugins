@@ -221,13 +221,28 @@ func (c *lombokController) currentSettings() model.Settings {
 	return c.settings
 }
 
-func (c *lombokController) isTrusted() bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if !c.hasProject {
-		return true
+// checkTrusted queries current host workspace trust state live.
+// It fails closed whenever WorkspaceInfo() IPC fails or when an open workspace
+// is untrusted (Restricted Mode).
+func (c *lombokController) checkTrusted() bool {
+	info, err := c.client.WorkspaceInfo()
+	if err != nil {
+		// Fail closed on IPC error: never assume trust when host state is unknown.
+		return false
 	}
-	return c.trusted
+	c.mu.Lock()
+	c.hasProject = info.HasProject
+	if info.HasProject {
+		c.projectRoot = info.ProjectRoot
+	} else {
+		c.projectRoot = ""
+	}
+	c.trusted = info.Trusted
+	c.mu.Unlock()
+	if info.HasProject && !info.Trusted {
+		return false
+	}
+	return true
 }
 
 func (c *lombokController) loadSettings() bool {
@@ -283,7 +298,7 @@ func (c *lombokController) resetWorkspace(projectRoot string, trusted bool, docs
 	clear(c.buildFiles)
 	c.buildStatus = buildcheck.Status{}
 	for _, d := range docs {
-		if norm := normalizeRelPath(projectRoot, d.Path); norm != "" {
+		if norm, inside := normalizeRelPath(projectRoot, d.Path); inside && norm != "" {
 			c.openFiles[norm] = true
 		}
 	}
@@ -359,7 +374,10 @@ func (c *lombokController) effectiveConfigForPath(targetPath string) config.Effe
 	}
 	c.mu.RUnlock()
 
-	rel := normalizeRelPath(root, targetPath)
+	rel, inside := normalizeRelPath(root, targetPath)
+	if !inside {
+		return config.DefaultEffectiveConfig()
+	}
 	return config.ResolveHierarchy(rel, func(cfgPath string) (string, bool) {
 		txt, ok := cfgs[cfgPath]
 		return txt, ok
@@ -398,7 +416,14 @@ func (c *lombokController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) err
 		c.mu.RLock()
 		root := c.projectRoot
 		c.mu.RUnlock()
-		norm := normalizeRelPath(root, ev.Document.Path)
+		norm, inside := normalizeRelPath(root, ev.Document.Path)
+		if !inside {
+			// Out-of-workspace file: do not pollute workspace caches or inherit project lombok.config.
+			if isJavaPath(ev.Document.Path, ev.Document.LanguageID) && ev.Document.Text != "" {
+				c.refreshJavaFile(ev.Document.Path, ev.Document.Text)
+			}
+			return nil
+		}
 		c.mu.Lock()
 		c.openFiles[norm] = true
 		c.mu.Unlock()
@@ -440,7 +465,13 @@ func (c *lombokController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) err
 			c.mu.RLock()
 			root := c.projectRoot
 			c.mu.RUnlock()
-			norm := normalizeRelPath(root, ev.Document.Path)
+			norm, inside := normalizeRelPath(root, ev.Document.Path)
+			if !inside {
+				if settingsChanged {
+					c.refreshAllOpenFiles()
+				}
+				return nil
+			}
 			c.mu.Lock()
 			c.openFiles[norm] = true
 			c.mu.Unlock()
@@ -460,7 +491,10 @@ func (c *lombokController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) err
 		c.mu.RLock()
 		root := c.projectRoot
 		c.mu.RUnlock()
-		norm := normalizeRelPath(root, ev.Document.Path)
+		norm, inside := normalizeRelPath(root, ev.Document.Path)
+		if !inside {
+			return nil
+		}
 		c.mu.Lock()
 		delete(c.openFiles, norm)
 		c.mu.Unlock()
@@ -582,7 +616,7 @@ func (c *lombokController) refreshJavaFile(relPath, text string) {
 
 func (c *lombokController) handleCodeAction(req pluginapi.CodeActionProviderRequest) (pluginapi.CodeActionProviderResponse, error) {
 	return codeaction.Handle(req, codeaction.Context{
-		Trusted:     c.isTrusted(),
+		Trusted:     c.checkTrusted(),
 		Settings:    c.currentSettings(),
 		Config:      c.effectiveConfigForPath(req.Path),
 		BuildStatus: c.currentBuildStatus(),
@@ -648,7 +682,7 @@ func (c *lombokController) runEditorTransform(
 	actionLabel string,
 	transform func(doc *pluginapi.EditorDocumentSnapshot, eff config.EffectiveConfig, settings model.Settings) (newText, summary string, changed bool),
 ) (pluginapi.ActionInvokeResult, error) {
-	if !c.isTrusted() {
+	if !c.checkTrusted() {
 		msg := "Lombok refactoring is disabled in Restricted Mode."
 		_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
 			Title:    "Lombok",
@@ -812,15 +846,44 @@ func normalizePath(p string) string {
 	return strings.TrimPrefix(cleaned, "./")
 }
 
-func normalizeRelPath(projectRoot, p string) string {
+func normalizeRelPath(projectRoot, p string) (string, bool) {
 	trimmed := strings.TrimSpace(p)
 	if trimmed == "" {
-		return ""
+		return "", false
 	}
+	slashed := strings.ReplaceAll(trimmed, "\\", "/")
+	isAbs := filepath.IsAbs(trimmed) || strings.HasPrefix(slashed, "/") || hasWindowsDrive(slashed)
 	if projectRoot != "" {
-		if rel, err := filepath.Rel(projectRoot, trimmed); err == nil && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
-			return normalizePath(rel)
+		if isAbs {
+			cleanRoot := filepath.Clean(projectRoot)
+			cleanPath := filepath.Clean(trimmed)
+			rel, err := filepath.Rel(cleanRoot, cleanPath)
+			if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+				return "", false
+			}
+			norm := normalizePath(rel)
+			if norm == "" || norm == ".." || strings.HasPrefix(norm, "../") {
+				return "", false
+			}
+			return norm, true
 		}
+		norm := normalizePath(slashed)
+		if norm == "" || norm == ".." || strings.HasPrefix(norm, "../") {
+			return "", false
+		}
+		return norm, true
 	}
-	return normalizePath(trimmed)
+	// No active project root: reject absolute paths and parent traversals for config inheritance.
+	if isAbs {
+		return "", false
+	}
+	norm := normalizePath(slashed)
+	if norm == "" || norm == ".." || strings.HasPrefix(norm, "../") {
+		return "", false
+	}
+	return norm, true
+}
+
+func hasWindowsDrive(p string) bool {
+	return len(p) >= 2 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':'
 }

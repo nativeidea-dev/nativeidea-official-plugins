@@ -1,6 +1,9 @@
 package delombok
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -263,5 +266,187 @@ public class Pair {
 	}
 	if !strings.Contains(res.NewText, "@Setter") || strings.Contains(res.NewText, "setKey") {
 		t.Fatalf("expected @Setter untouched:\n%s", res.NewText)
+	}
+}
+
+func compileJavaIfJavacAvailable(t *testing.T, className, javaSrc string) {
+	t.Helper()
+	javac, err := exec.LookPath("javac")
+	if err != nil {
+		return
+	}
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, className+".java")
+	if err := os.WriteFile(srcPath, []byte(javaSrc), 0o600); err != nil {
+		t.Fatalf("write java file: %v", err)
+	}
+	cmd := exec.Command(javac, "-d", dir, srcPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("javac failed for %s:\n%s\n--- source ---\n%s", className, string(out), javaSrc)
+	}
+}
+
+func TestDelombokBoundedGenericsPrimitiveArraysAndValueBuilderDefaultCompiles(t *testing.T) {
+	// 1. Bounded multi-param generics + chained setters + staticName + builder(toBuilder=true)
+	genSrc := `import lombok.Builder;
+import lombok.Data;
+import lombok.RequiredArgsConstructor;
+
+@Data
+@Builder(toBuilder = true)
+@RequiredArgsConstructor(staticName = "of")
+public class Pair<K extends Comparable<K>, V> {
+    private final K key;
+    private V value;
+}
+`
+	cfg := config.DefaultEffectiveConfig()
+	cfg.AccessorsChain = true
+	resGen := DelombokFile(genSrc, Options{Config: cfg, Settings: model.DefaultSettings()})
+	if !resGen.Changed {
+		t.Fatal("expected Changed=true")
+	}
+	for _, want := range []string{
+		"public Pair<K, V> setValue(V value)",
+		"final Pair<?, ?> other = (Pair<?, ?>) o;",
+		"public static <K extends Comparable<K>, V> Pair<K, V> of(K key)",
+		"public static <K extends Comparable<K>, V> PairBuilder<K, V> builder()",
+		"public PairBuilder<K, V> toBuilder()",
+		"public static class PairBuilder<K extends Comparable<K>, V>",
+		"public PairBuilder<K, V> key(K key)",
+		"public Pair<K, V> build()",
+	} {
+		if !strings.Contains(resGen.NewText, want) {
+			t.Errorf("missing %q:\n%s", want, resGen.NewText)
+		}
+	}
+	compileJavaIfJavacAvailable(t, "Pair", resGen.NewText)
+
+	// 2. 1D primitive arrays vs reference & multi-D arrays + generic field initializer
+	arrSrc := `import java.util.HashMap;
+import java.util.Map;
+import lombok.Data;
+
+@Data
+public class Payload {
+    private byte[] raw;
+    private int[] counts;
+    private String[] tags;
+    private int[][] matrix;
+    private Map<String, Integer> scores = new HashMap<String, Integer>();
+}
+`
+	resArr := DelombokFile(arrSrc, defaultOpts())
+	if !resArr.Changed {
+		t.Fatal("expected Changed=true")
+	}
+	for _, want := range []string{
+		"java.util.Arrays.equals(this.getRaw(), other.getRaw())",
+		"java.util.Arrays.equals(this.getCounts(), other.getCounts())",
+		"java.util.Arrays.deepEquals(this.getTags(), other.getTags())",
+		"java.util.Arrays.deepEquals(this.getMatrix(), other.getMatrix())",
+		"java.util.Arrays.toString(this.getRaw())",
+		"java.util.Arrays.deepToString(this.getTags())",
+		"java.util.Arrays.hashCode(this.getRaw())",
+		"java.util.Arrays.deepHashCode(this.getMatrix())",
+		"public Map<String, Integer> getScores()",
+	} {
+		if !strings.Contains(resArr.NewText, want) {
+			t.Errorf("missing %q:\n%s", want, resArr.NewText)
+		}
+	}
+	if strings.Contains(resArr.NewText, "getInteger()") {
+		t.Fatalf("generic comma bug leaked getInteger():\n%s", resArr.NewText)
+	}
+	compileJavaIfJavacAvailable(t, "Payload", resArr.NewText)
+
+	// 3. @Value @Builder + @Builder.Default (must strip inline initializer on final field and compile!)
+	valBuilderSrc := `import java.util.HashMap;
+import java.util.Map;
+import lombok.Builder;
+import lombok.Value;
+
+@Value
+@Builder
+public class Config {
+    String host;
+    @Builder.Default
+    int port = 8080;
+    @Builder.Default
+    final Map<String, Integer> limits = new HashMap<String, Integer>();
+}
+`
+	resVB := DelombokFile(valBuilderSrc, defaultOpts())
+	if !resVB.Changed {
+		t.Fatal("expected Changed=true")
+	}
+	if strings.Contains(resVB.NewText, "final int port = 8080;") {
+		t.Fatalf("inline initializer on final @Builder.Default field was not stripped:\n%s", resVB.NewText)
+	}
+	if !strings.Contains(resVB.NewText, "public Config(String host, int port, Map<String, Integer> limits)") {
+		t.Fatalf("final @Builder.Default field dropped from allArgsFields:\n%s", resVB.NewText)
+	}
+	compileJavaIfJavacAvailable(t, "Config", resVB.NewText)
+}
+
+func TestDelombokSingleAnnotationRespectsSiblingConstructorsAndFieldIndent(t *testing.T) {
+	// Single-annotation Delombok of @Builder on @AllArgsConstructor @Builder must NOT emit duplicate constructor.
+	src1 := `package com.acme;
+
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+
+@AllArgsConstructor
+@Builder
+public class Event {
+    private String name;
+}
+`
+	builderOff := strings.Index(src1, "@Builder") + 2
+	res1 := DelombokAnnotationAtOffset(src1, builderOff, defaultOpts())
+	if !res1.Changed {
+		t.Fatal("expected Changed=true")
+	}
+	if strings.Contains(res1.NewText, "public Event(String name)") {
+		t.Fatalf("single-annotation @Builder emitted duplicate constructor alongside @AllArgsConstructor:\n%s", res1.NewText)
+	}
+
+	// Single-annotation Delombok of @Data on @Data @NoArgsConstructor must NOT emit duplicate constructor.
+	src2 := `package com.acme;
+
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+@Data
+@NoArgsConstructor
+public class Item {
+    private String name;
+}
+`
+	dataOff := strings.Index(src2, "@Data") + 2
+	res2 := DelombokAnnotationAtOffset(src2, dataOff, defaultOpts())
+	if !res2.Changed {
+		t.Fatal("expected Changed=true")
+	}
+	if strings.Contains(res2.NewText, "public Item()") {
+		t.Fatalf("single-annotation @Data emitted duplicate 0-arg constructor alongside @NoArgsConstructor:\n%s", res2.NewText)
+	}
+
+	// Field-level Delombok inside indented nested class keeps closing brace aligned with cls.Indent.
+	src3 := `package com.acme;
+
+import lombok.Getter;
+
+public class Outer {
+    public static class Inner {
+        @Getter
+        private String id;
+    }
+}
+`
+	gOff := strings.Index(src3, "@Getter") + 2
+	res3 := DelombokAnnotationAtOffset(src3, gOff, defaultOpts())
+	if !res3.Changed || !strings.Contains(res3.NewText, "        public String getId()") || !strings.Contains(res3.NewText, "    }\n}") {
+		t.Fatalf("field-level Delombok closing brace indentation misaligned:\n%s", res3.NewText)
 	}
 }

@@ -141,3 +141,61 @@ public class CleanEntity {
 		t.Fatalf("expected 0 diagnostics on clean entity, got %v", codes)
 	}
 }
+
+func TestAnalyzeNoFalsePositivesForAnnotationsVisibilityChainJacksonizedValue(t *testing.T) {
+	// 1. @JsonProperty on getter, widened visibility getter, void setter under chain=true,
+	//    @Jacksonized @Builder, @Value @Builder @NoArgsConstructor(force=true), @Value @Setter(AccessLevel.NONE)
+	src := `package com.acme;
+
+import com.fasterxml.jackson.annotation.JsonProperty;
+import lombok.AccessLevel;
+import lombok.Builder;
+import lombok.Getter;
+import lombok.NoArgsConstructor;
+import lombok.Setter;
+import lombok.Value;
+import lombok.experimental.Accessors;
+import lombok.extern.jackson.Jacksonized;
+
+@Getter(AccessLevel.PROTECTED)
+@Setter
+@Accessors(chain = true)
+public class CustomAccessors {
+    private String name;
+    private String alias;
+
+    @JsonProperty("full_name")
+    public String getName() {
+        return name;
+    }
+
+    public String getAlias() {
+        return alias;
+    }
+
+    public void setName(String name) {
+        this.name = name;
+    }
+}
+
+@Jacksonized
+@Builder
+@JsonProperty("dto")
+public class JacksonDto {
+    private String id;
+}
+
+@Value
+@Builder
+@NoArgsConstructor(force = true)
+@Setter(AccessLevel.NONE)
+@JsonProperty("val")
+public class ValueJacksonDto {
+    String id;
+}
+`
+	codes := diagCodes(src, buildcheck.Status{HasBuildFile: true, HasLombok: true})
+	if len(codes) != 0 {
+		t.Fatalf("expected 0 false-positive diagnostics, got %v", codes)
+	}
+}

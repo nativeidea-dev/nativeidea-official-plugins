@@ -134,3 +134,119 @@ public class Foo {
 		t.Fatalf("used lombok.Getter was wrongly pruned:\n%s", res)
 	}
 }
+
+func TestParseFieldGenericCommasAndMultiVar(t *testing.T) {
+	src := `package com.acme;
+
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+public class GenericInit {
+    private Map<String, Integer> scores = new HashMap<String, Integer>();
+    private Map<String, List<Map<Integer, String>>> nested = new HashMap<String, List<Map<Integer, String>>>();
+    private int a = 1, b = 2;
+    private boolean lt = x < y, gt = z > w;
+}
+`
+	jf := Parse("GenericInit.java", src)
+	if len(jf.Classes) != 1 {
+		t.Fatalf("classes = %d, want 1", len(jf.Classes))
+	}
+	fields := jf.Classes[0].Fields
+	if len(fields) != 6 {
+		t.Fatalf("fields = %d (%+v), want 6 (scores, nested, a, b, lt, gt)", len(fields), fields)
+	}
+	if fields[0].Name != "scores" || fields[0].Initializer != "new HashMap<String, Integer>()" || fields[0].MultiDeclar {
+		t.Fatalf("scores field wrong: %+v", fields[0])
+	}
+	if fields[1].Name != "nested" || fields[1].Initializer != "new HashMap<String, List<Map<Integer, String>>>()" {
+		t.Fatalf("nested field wrong: %+v", fields[1])
+	}
+	if fields[2].Name != "a" || !fields[2].MultiDeclar || fields[3].Name != "b" || !fields[3].MultiDeclar {
+		t.Fatalf("multi-var a/b wrong: %+v, %+v", fields[2], fields[3])
+	}
+	if fields[4].Name != "lt" || fields[4].Initializer != "x < y" || fields[5].Name != "gt" || fields[5].Initializer != "z > w" {
+		t.Fatalf("comparison multi-var lt/gt wrong: %+v, %+v", fields[4], fields[5])
+	}
+}
+
+func TestParseNonSealedAndFourQuoteTextBlockAndJacksonized(t *testing.T) {
+	src := `package com.acme;
+
+import lombok.Data;
+import lombok.extern.jackson.*;
+
+@Data
+@Jacksonized
+public non-sealed class Sub extends Base {
+    private String quoted = """
+        hello "world"
+        """";
+    private String afterTextBlock;
+}
+`
+	jf := Parse("Sub.java", src)
+	if len(jf.Classes) != 1 {
+		t.Fatalf("classes = %d, want 1", len(jf.Classes))
+	}
+	cls := jf.Classes[0]
+	if cls.Name != "Sub" || !cls.HasModifier("non-sealed") {
+		t.Fatalf("expected non-sealed class Sub, got name=%q mods=%v", cls.Name, cls.Modifiers)
+	}
+	if FindLombokAnnotation(cls.Annotations, "Data") == nil {
+		t.Fatalf("lost @Data annotation on non-sealed class: %+v", cls.Annotations)
+	}
+	jk := FindLombokAnnotation(cls.Annotations, "Jacksonized")
+	if jk == nil || jk.FQN != "lombok.extern.jackson.Jacksonized" {
+		t.Fatalf("expected Jacksonized FQN resolved, got %+v", jk)
+	}
+	if len(cls.Fields) != 2 || cls.Fields[0].Name != "quoted" || cls.Fields[1].Name != "afterTextBlock" {
+		t.Fatalf("4-quote text block swallowed subsequent fields: %+v", cls.Fields)
+	}
+}
+
+func TestPruneUnusedLombokImportsPreservesMethodAndBodyUsages(t *testing.T) {
+	src := `package com.acme;
+
+import lombok.*;
+import lombok.SneakyThrows;
+import lombok.NonNull;
+import lombok.Cleanup;
+
+public class UsesLombokInBodies {
+    @SneakyThrows
+    public void run(@NonNull String input) {
+        val x = input.trim();
+        @Cleanup var s = open();
+    }
+}
+`
+	out := PruneUnusedLombokImports(src, []string{"lombok.Data"})
+	for _, want := range []string{
+		"import lombok.*;",
+		"import lombok.SneakyThrows;",
+		"import lombok.NonNull;",
+		"import lombok.Cleanup;",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("still-used import %q was wrongly pruned:\n%s", want, out)
+		}
+	}
+
+	// Now verify unused wildcard IS pruned when no Lombok symbols remain anywhere in body.
+	cleanSrc := `package com.acme;
+
+import lombok.*;
+
+public class Plain {
+    // @Data in comment must not keep import lombok.*
+    private String note = "@Builder val var";
+    private int x;
+}
+`
+	pruned := PruneUnusedLombokImports(cleanSrc, []string{"lombok.Data"})
+	if strings.Contains(pruned, "import lombok.*;") {
+		t.Fatalf("expected unused import lombok.*; pruned:\n%s", pruned)
+	}
+}

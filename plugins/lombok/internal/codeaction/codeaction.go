@@ -86,52 +86,74 @@ func Handle(req pluginapi.CodeActionProviderRequest, ctx Context) pluginapi.Code
 		}
 		eol := model.DetectLineEnding(req.Text)
 
-		// Quick fix: @Data on JPA @Entity
+		// Quick fix: @Data on JPA @Entity (deduplicating annotations already present on cls)
 		if da := javaparse.FindLombokAnnotation(cls.Annotations, "Data"); da != nil &&
 			javaparse.IsJPAEntity(cls) && spansIntersect(da.Span, model.Span{Start: startOff, End: endOff}) {
-			rep1 := cls.Indent + "@Getter" + eol + cls.Indent + "@Setter" + eol + cls.Indent + "@ToString(onlyExplicitlyIncluded = true)" + eol
+			buildReplacement := func(includeEq bool) (string, []string) {
+				var lines []string
+				var imps []string
+				if javaparse.FindLombokAnnotation(cls.Annotations, "Getter") == nil {
+					lines = append(lines, cls.Indent+"@Getter"+eol)
+					imps = append(imps, "lombok.Getter")
+				}
+				if javaparse.FindLombokAnnotation(cls.Annotations, "Setter") == nil {
+					lines = append(lines, cls.Indent+"@Setter"+eol)
+					imps = append(imps, "lombok.Setter")
+				}
+				if javaparse.FindLombokAnnotation(cls.Annotations, "ToString") == nil {
+					lines = append(lines, cls.Indent+"@ToString(onlyExplicitlyIncluded = true)"+eol)
+					imps = append(imps, "lombok.ToString")
+				}
+				if includeEq && javaparse.FindLombokAnnotation(cls.Annotations, "EqualsAndHashCode") == nil {
+					lines = append(lines, cls.Indent+"@EqualsAndHashCode(onlyExplicitlyIncluded = true)"+eol)
+					imps = append(imps, "lombok.EqualsAndHashCode")
+				}
+				return strings.Join(lines, ""), imps
+			}
+
+			rep1, imps1 := buildReplacement(false)
 			text1 := javaparse.ApplyPatches(req.Text, []javaparse.TextPatch{{Start: da.LineSpan.Start, End: da.LineSpan.End, NewText: rep1}})
-			text1 = javaparse.UpdateImports(text1, []string{"lombok.Getter", "lombok.Setter", "lombok.ToString"}, nil)
+			text1 = javaparse.UpdateImports(text1, imps1, nil)
 			text1 = javaparse.PruneUnusedLombokImports(text1, []string{"lombok.Data"})
 			addAction("lombok.fix.jpa-data-getter-setter",
 				"Replace @Data with @Getter, @Setter, and @ToString(onlyExplicitlyIncluded = true)",
 				pluginapi.CodeActionKindQuickFix, true, text1)
 
-			rep2 := cls.Indent + "@Getter" + eol + cls.Indent + "@Setter" + eol + cls.Indent + "@ToString(onlyExplicitlyIncluded = true)" + eol + cls.Indent + "@EqualsAndHashCode(onlyExplicitlyIncluded = true)" + eol
+			rep2, imps2 := buildReplacement(true)
 			text2 := javaparse.ApplyPatches(req.Text, []javaparse.TextPatch{{Start: da.LineSpan.Start, End: da.LineSpan.End, NewText: rep2}})
-			text2 = javaparse.UpdateImports(text2, []string{"lombok.Getter", "lombok.Setter", "lombok.ToString", "lombok.EqualsAndHashCode"}, nil)
+			text2 = javaparse.UpdateImports(text2, imps2, nil)
 			text2 = javaparse.PruneUnusedLombokImports(text2, []string{"lombok.Data"})
 			addAction("lombok.fix.jpa-data-explicit-eq",
 				"Replace @Data with @Getter, @Setter, @ToString(onlyExplicitlyIncluded = true), and @EqualsAndHashCode(onlyExplicitlyIncluded = true)",
 				pluginapi.CodeActionKindQuickFix, false, text2)
 		}
 
-		// Quick fix: @EqualsAndHashCode on JPA @Entity
+		// Quick fix: @EqualsAndHashCode on JPA @Entity (preserving existing arguments such as callSuper = true)
 		if eq := javaparse.FindLombokAnnotation(cls.Annotations, "EqualsAndHashCode"); eq != nil &&
 			javaparse.IsJPAEntity(cls) && spansIntersect(eq.Span, model.Span{Start: startOff, End: endOff}) {
 			if diagAtRange(diags, diagnostics.CodeJPAEqualsAndHashCode, req.Range) {
 				updated := javaparse.ApplyPatches(req.Text, []javaparse.TextPatch{{
 					Start:   eq.Span.Start,
 					End:     eq.Span.End,
-					NewText: "@EqualsAndHashCode(onlyExplicitlyIncluded = true)",
+					NewText: withAnnotationParam(*eq, "onlyExplicitlyIncluded", "true"),
 				}})
 				addAction("lombok.fix.jpa-equals-explicit",
-					"Use @EqualsAndHashCode(onlyExplicitlyIncluded = true)",
+					"Add onlyExplicitlyIncluded = true to @EqualsAndHashCode",
 					pluginapi.CodeActionKindQuickFix, true, updated)
 			}
 		}
 
-		// Quick fix: @ToString on JPA @Entity
+		// Quick fix: @ToString on JPA @Entity (preserving existing arguments such as callSuper = true)
 		if ts := javaparse.FindLombokAnnotation(cls.Annotations, "ToString"); ts != nil &&
 			javaparse.IsJPAEntity(cls) && spansIntersect(ts.Span, model.Span{Start: startOff, End: endOff}) {
 			if diagAtRange(diags, diagnostics.CodeJPAToString, req.Range) {
 				updated := javaparse.ApplyPatches(req.Text, []javaparse.TextPatch{{
 					Start:   ts.Span.Start,
 					End:     ts.Span.End,
-					NewText: "@ToString(onlyExplicitlyIncluded = true)",
+					NewText: withAnnotationParam(*ts, "onlyExplicitlyIncluded", "true"),
 				}})
 				addAction("lombok.fix.jpa-tostring-explicit",
-					"Use @ToString(onlyExplicitlyIncluded = true)",
+					"Add onlyExplicitlyIncluded = true to @ToString",
 					pluginapi.CodeActionKindQuickFix, true, updated)
 			}
 		}
@@ -153,25 +175,32 @@ func Handle(req pluginapi.CodeActionProviderRequest, ctx Context) pluginapi.Code
 					pluginapi.CodeActionKindQuickFix, false, t2)
 			}
 
-			// Quick fix: @Value + @Setter (class-level)
+			// Quick fix: @Value + @Setter (class-level; skip AccessLevel.NONE)
 			if sa := javaparse.FindLombokAnnotation(cls.Annotations, "Setter"); sa != nil &&
 				spansIntersect(sa.Span, model.Span{Start: startOff, End: endOff}) {
-				updated := javaparse.ApplyPatches(req.Text, []javaparse.TextPatch{{Start: sa.LineSpan.Start, End: sa.LineSpan.End, NewText: ""}})
-				updated = javaparse.PruneUnusedLombokImports(updated, []string{"lombok.Setter"})
-				addAction("lombok.fix.remove-setter-on-value",
-					"Remove incompatible @Setter",
-					pluginapi.CodeActionKindQuickFix, true, updated)
+				if _, isNone := javaparse.ParseAccessLevel(*sa, "value"); !isNone {
+					updated := javaparse.ApplyPatches(req.Text, []javaparse.TextPatch{{Start: sa.LineSpan.Start, End: sa.LineSpan.End, NewText: ""}})
+					updated = javaparse.PruneUnusedLombokImports(updated, []string{"lombok.Setter"})
+					addAction("lombok.fix.remove-setter-on-value",
+						"Remove incompatible @Setter",
+						pluginapi.CodeActionKindQuickFix, true, updated)
+				}
 			}
 
-			// Quick fix: @Value + field-level @Setter
+			// Quick fix: @Value + field-level @Setter (skip @NonFinal fields and AccessLevel.NONE)
 			for _, f := range cls.Fields {
+				if f.IsStatic() || javaparse.FindLombokAnnotation(f.Annotations, "NonFinal") != nil {
+					continue
+				}
 				if fs := javaparse.FindLombokAnnotation(f.Annotations, "Setter"); fs != nil &&
 					spansIntersect(fs.Span, model.Span{Start: startOff, End: endOff}) {
-					updated := javaparse.ApplyPatches(req.Text, []javaparse.TextPatch{{Start: fs.LineSpan.Start, End: fs.LineSpan.End, NewText: ""}})
-					updated = javaparse.PruneUnusedLombokImports(updated, []string{"lombok.Setter"})
-					addAction("lombok.fix.remove-field-setter-on-value",
-						fmt.Sprintf("Remove incompatible @Setter on `%s`", f.Name),
-						pluginapi.CodeActionKindQuickFix, true, updated)
+					if _, isNone := javaparse.ParseAccessLevel(*fs, "value"); !isNone {
+						updated := javaparse.ApplyPatches(req.Text, []javaparse.TextPatch{{Start: fs.LineSpan.Start, End: fs.LineSpan.End, NewText: ""}})
+						updated = javaparse.PruneUnusedLombokImports(updated, []string{"lombok.Setter"})
+						addAction("lombok.fix.remove-field-setter-on-value",
+							fmt.Sprintf("Remove incompatible @Setter on `%s`", f.Name),
+							pluginapi.CodeActionKindQuickFix, true, updated)
+					}
 				}
 			}
 		}
@@ -211,7 +240,11 @@ func Handle(req pluginapi.CodeActionProviderRequest, ctx Context) pluginapi.Code
 				toInsert = append(toInsert, "@NoArgsConstructor")
 				addImps = append(addImps, "lombok.NoArgsConstructor")
 			}
-			if javaparse.FindLombokAnnotation(cls.Annotations, "AllArgsConstructor") == nil {
+			allCount := countAllArgsFields(cls)
+			hasAllArgs := javaparse.FindLombokAnnotation(cls.Annotations, "AllArgsConstructor") != nil ||
+				javaparse.FindLombokAnnotation(cls.Annotations, "Value") != nil ||
+				(allCount > 0 && hasCtorArity(cls, allCount))
+			if !hasAllArgs && allCount > 0 {
 				toInsert = append(toInsert, "@AllArgsConstructor")
 				addImps = append(addImps, "lombok.AllArgsConstructor")
 			}
@@ -352,6 +385,76 @@ func hasCtorArity(cls *model.ClassDecl, arity int) bool {
 		}
 	}
 	return false
+}
+
+func countAllArgsFields(cls *model.ClassDecl) int {
+	n := 0
+	for _, f := range cls.Fields {
+		if f.IsStatic() {
+			continue
+		}
+		if f.IsFinal() && f.HasInit && javaparse.FindLombokAnnotation(f.Annotations, "Builder.Default") == nil {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// withAnnotationParam returns ann updated to include key = value while preserving existing attributes.
+func withAnnotationParam(ann model.Annotation, key, value string) string {
+	raw := strings.TrimSpace(ann.RawArgs)
+	if raw == "" {
+		return fmt.Sprintf("@%s(%s = %s)", ann.Name, key, value)
+	}
+	if _, exists := ann.Args[key]; exists {
+		// Replace existing key = ... entry while preserving other args.
+		parts := splitAnnotationArgList(raw)
+		for i, p := range parts {
+			if eq := strings.IndexByte(p, '='); eq > 0 && strings.TrimSpace(p[:eq]) == key {
+				parts[i] = fmt.Sprintf("%s = %s", key, value)
+			}
+		}
+		return fmt.Sprintf("@%s(%s)", ann.Name, strings.Join(parts, ", "))
+	}
+	return fmt.Sprintf("@%s(%s, %s = %s)", ann.Name, raw, key, value)
+}
+
+func splitAnnotationArgList(raw string) []string {
+	var parts []string
+	start := 0
+	depth := 0
+	inStr := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if inStr {
+			if c == '\\' && i+1 < len(raw) {
+				i++
+				continue
+			}
+			if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '(', '{', '[':
+			depth++
+		case ')', '}', ']':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				parts = append(parts, strings.TrimSpace(raw[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, strings.TrimSpace(raw[start:]))
+	return parts
 }
 
 func spansIntersect(a, b model.Span) bool {

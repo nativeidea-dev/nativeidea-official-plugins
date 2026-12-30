@@ -80,11 +80,13 @@ func InspectClass(jf *model.JavaFile, cls *model.ClassDecl, cfg config.Effective
 	if len(findTrivialSetters(cls)) > 0 {
 		s.HasSetters = true
 	}
-	if findTrivialToString(cls) != nil {
-		s.HasToString = true
-	}
-	if eq, hc := findTrivialEqualsHashCode(cls); eq != nil && hc != nil {
-		s.HasEqualsHash = true
+	if !javaparse.IsJPAEntity(cls) {
+		if findTrivialToString(cls) != nil {
+			s.HasToString = true
+		}
+		if eq, hc := findTrivialEqualsHashCode(cls); eq != nil && hc != nil {
+			s.HasEqualsHash = true
+		}
 	}
 	if _, logAnno, _ := findLoggerField(jf, cls, cfg); logAnno != "" {
 		s.LoggerAnnotation = logAnno
@@ -113,9 +115,20 @@ func lombokifyClasses(jf *model.JavaFile, classes []*model.ClassDecl, opts Optio
 			continue
 		}
 		var classAnnosToAdd []string
+		var classAddImports []string
+		var classAddedNames []string
 		hasClassAnno := func(name string) bool {
-			return javaparse.FindLombokAnnotation(cls.Annotations, name) != nil || slices.Contains(classAnnosToAdd, name)
+			if javaparse.FindLombokAnnotation(cls.Annotations, name) != nil {
+				return true
+			}
+			for _, a := range classAnnosToAdd {
+				if a == name || a == "@"+name || strings.HasPrefix(a, "@"+name+"(") {
+					return true
+				}
+			}
+			return false
 		}
+		isEntity := javaparse.IsJPAEntity(cls)
 
 		// 1. Logger field -> @Slf4j / @Log4j2 / @Log
 		if want(AspectLogger) {
@@ -131,8 +144,8 @@ func lombokifyClasses(jf *model.JavaFile, classes []*model.ClassDecl, opts Optio
 				}
 				if !hasClassAnno(logAnno) {
 					classAnnosToAdd = append(classAnnosToAdd, annoDecl)
-					addImports = append(addImports, javaparse.LombokFQNForSimpleName(logAnno))
-					addedAnnotations = append(addedAnnotations, "@"+logAnno)
+					classAddImports = append(classAddImports, javaparse.LombokFQNForSimpleName(logAnno))
+					classAddedNames = append(classAddedNames, "@"+logAnno)
 				}
 				switch logAnno {
 				case "Slf4j":
@@ -162,19 +175,27 @@ func lombokifyClasses(jf *model.JavaFile, classes []*model.ClassDecl, opts Optio
 					}
 					if !hasClassAnno("Getter") && !hasClassAnno("Data") && !hasClassAnno("Value") {
 						classAnnosToAdd = append(classAnnosToAdd, "@Getter")
-						addImports = append(addImports, "lombok.Getter")
-						addedAnnotations = append(addedAnnotations, "@Getter")
+						classAddImports = append(classAddImports, "lombok.Getter")
+						classAddedNames = append(classAddedNames, "@Getter")
 						addedGetter = true
 					}
 				} else {
-					// Partial match: put @Getter directly on matched fields!
+					// Partial match: put @Getter directly on matched single-declarator fields.
+					// Skip MultiDeclar fields (`int a, b;`) to avoid annotating sibling fields or emitting duplicates.
+					annotatedOffsets := make(map[int]bool)
+					anyApplied := false
 					for _, g := range getters {
+						if g.field.MultiDeclar {
+							continue
+						}
+						anyApplied = true
 						patches = append(patches, javaparse.TextPatch{
 							Start:   g.method.LineSpan.Start,
 							End:     g.method.LineSpan.End,
 							NewText: "",
 						})
-						if javaparse.FindLombokAnnotation(g.field.Annotations, "Getter") == nil {
+						if javaparse.FindLombokAnnotation(g.field.Annotations, "Getter") == nil && !annotatedOffsets[g.field.DeclLineSpan.Start] {
+							annotatedOffsets[g.field.DeclLineSpan.Start] = true
 							indent := cls.MemberIndent
 							patches = append(patches, javaparse.TextPatch{
 								Start:   g.field.DeclLineSpan.Start,
@@ -183,8 +204,10 @@ func lombokifyClasses(jf *model.JavaFile, classes []*model.ClassDecl, opts Optio
 							})
 						}
 					}
-					addImports = append(addImports, "lombok.Getter")
-					addedAnnotations = append(addedAnnotations, "@Getter")
+					if anyApplied {
+						classAddImports = append(classAddImports, "lombok.Getter")
+						classAddedNames = append(classAddedNames, "@Getter")
+					}
 				}
 			}
 		}
@@ -206,18 +229,25 @@ func lombokifyClasses(jf *model.JavaFile, classes []*model.ClassDecl, opts Optio
 					}
 					if !hasClassAnno("Setter") && !hasClassAnno("Data") {
 						classAnnosToAdd = append(classAnnosToAdd, "@Setter")
-						addImports = append(addImports, "lombok.Setter")
-						addedAnnotations = append(addedAnnotations, "@Setter")
+						classAddImports = append(classAddImports, "lombok.Setter")
+						classAddedNames = append(classAddedNames, "@Setter")
 						addedSetter = true
 					}
 				} else {
+					annotatedOffsets := make(map[int]bool)
+					anyApplied := false
 					for _, st := range setters {
+						if st.field.MultiDeclar {
+							continue
+						}
+						anyApplied = true
 						patches = append(patches, javaparse.TextPatch{
 							Start:   st.method.LineSpan.Start,
 							End:     st.method.LineSpan.End,
 							NewText: "",
 						})
-						if javaparse.FindLombokAnnotation(st.field.Annotations, "Setter") == nil {
+						if javaparse.FindLombokAnnotation(st.field.Annotations, "Setter") == nil && !annotatedOffsets[st.field.DeclLineSpan.Start] {
+							annotatedOffsets[st.field.DeclLineSpan.Start] = true
 							indent := cls.MemberIndent
 							patches = append(patches, javaparse.TextPatch{
 								Start:   st.field.DeclLineSpan.Start,
@@ -226,8 +256,10 @@ func lombokifyClasses(jf *model.JavaFile, classes []*model.ClassDecl, opts Optio
 							})
 						}
 					}
-					addImports = append(addImports, "lombok.Setter")
-					addedAnnotations = append(addedAnnotations, "@Setter")
+					if anyApplied {
+						classAddImports = append(classAddImports, "lombok.Setter")
+						classAddedNames = append(classAddedNames, "@Setter")
+					}
 				}
 			}
 		}
@@ -243,8 +275,8 @@ func lombokifyClasses(jf *model.JavaFile, classes []*model.ClassDecl, opts Optio
 				})
 				if !hasClassAnno(cMatch.annoName) {
 					classAnnosToAdd = append(classAnnosToAdd, "@"+cMatch.annoName)
-					addImports = append(addImports, javaparse.LombokFQNForSimpleName(cMatch.annoName))
-					addedAnnotations = append(addedAnnotations, "@"+cMatch.annoName)
+					classAddImports = append(classAddImports, javaparse.LombokFQNForSimpleName(cMatch.annoName))
+					classAddedNames = append(classAddedNames, "@"+cMatch.annoName)
 					if cMatch.annoName == "RequiredArgsConstructor" {
 						addedReqArgs = true
 					}
@@ -252,9 +284,9 @@ func lombokifyClasses(jf *model.JavaFile, classes []*model.ClassDecl, opts Optio
 			}
 		}
 
-		// 5. toString() -> @ToString
+		// 5. toString() -> @ToString (skipped on JPA @Entity to avoid introducing lazy-loading pitfalls)
 		addedToString := false
-		if want(AspectToString) {
+		if want(AspectToString) && !isEntity {
 			if ts := findTrivialToString(cls); ts != nil {
 				patches = append(patches, javaparse.TextPatch{
 					Start:   ts.LineSpan.Start,
@@ -263,16 +295,16 @@ func lombokifyClasses(jf *model.JavaFile, classes []*model.ClassDecl, opts Optio
 				})
 				if !hasClassAnno("ToString") && !hasClassAnno("Data") && !hasClassAnno("Value") {
 					classAnnosToAdd = append(classAnnosToAdd, "@ToString")
-					addImports = append(addImports, "lombok.ToString")
-					addedAnnotations = append(addedAnnotations, "@ToString")
+					classAddImports = append(classAddImports, "lombok.ToString")
+					classAddedNames = append(classAddedNames, "@ToString")
 					addedToString = true
 				}
 			}
 		}
 
-		// 6. equals() & hashCode() -> @EqualsAndHashCode
+		// 6. equals() & hashCode() -> @EqualsAndHashCode (skipped on JPA @Entity to avoid proxy/identity bugs)
 		addedEq := false
-		if want(AspectEqualsHash) {
+		if want(AspectEqualsHash) && !isEntity {
 			if eq, hc := findTrivialEqualsHashCode(cls); eq != nil && hc != nil {
 				patches = append(patches,
 					javaparse.TextPatch{Start: eq.LineSpan.Start, End: eq.LineSpan.End, NewText: ""},
@@ -286,8 +318,8 @@ func lombokifyClasses(jf *model.JavaFile, classes []*model.ClassDecl, opts Optio
 				}
 				if !hasClassAnno("EqualsAndHashCode") && !hasClassAnno("Data") && !hasClassAnno("Value") {
 					classAnnosToAdd = append(classAnnosToAdd, "@EqualsAndHashCode")
-					addImports = append(addImports, "lombok.EqualsAndHashCode")
-					addedAnnotations = append(addedAnnotations, "@EqualsAndHashCode")
+					classAddImports = append(classAddImports, "lombok.EqualsAndHashCode")
+					classAddedNames = append(classAddedNames, "@EqualsAndHashCode")
 					addedEq = true
 				}
 				removeImports = append(removeImports, "java.util.Objects")
@@ -295,20 +327,24 @@ func lombokifyClasses(jf *model.JavaFile, classes []*model.ClassDecl, opts Optio
 		}
 
 		// 7. Smart collapse to @Data when all 4 standard aspects are present (and NOT a JPA @Entity!).
-		if opts.Aspect == AspectAll && !javaparse.IsJPAEntity(cls) && addedGetter && addedSetter && addedToString && addedEq {
+		// Operate only on this class's own import/annotation slices so sibling classes' imports are never stripped.
+		if opts.Aspect == AspectAll && !isEntity && addedGetter && addedSetter && addedToString && addedEq {
 			classAnnosToAdd = slices.DeleteFunc(classAnnosToAdd, func(a string) bool {
 				return a == "@Getter" || a == "@Setter" || a == "@ToString" || a == "@EqualsAndHashCode" || (addedReqArgs && a == "@RequiredArgsConstructor")
 			})
 			classAnnosToAdd = append([]string{"@Data"}, classAnnosToAdd...)
-			addImports = slices.DeleteFunc(addImports, func(imp string) bool {
+			classAddImports = slices.DeleteFunc(classAddImports, func(imp string) bool {
 				return imp == "lombok.Getter" || imp == "lombok.Setter" || imp == "lombok.ToString" || imp == "lombok.EqualsAndHashCode" || (addedReqArgs && imp == "lombok.RequiredArgsConstructor")
 			})
-			addImports = append(addImports, "lombok.Data")
-			addedAnnotations = slices.DeleteFunc(addedAnnotations, func(a string) bool {
+			classAddImports = append(classAddImports, "lombok.Data")
+			classAddedNames = slices.DeleteFunc(classAddedNames, func(a string) bool {
 				return a == "@Getter" || a == "@Setter" || a == "@ToString" || a == "@EqualsAndHashCode" || (addedReqArgs && a == "@RequiredArgsConstructor")
 			})
-			addedAnnotations = append([]string{"@Data"}, addedAnnotations...)
+			classAddedNames = append([]string{"@Data"}, classAddedNames...)
 		}
+
+		addImports = append(addImports, classAddImports...)
+		addedAnnotations = append(addedAnnotations, classAddedNames...)
 
 		// Emit class-level annotations before the class header.
 		if len(classAnnosToAdd) > 0 {
@@ -573,45 +609,369 @@ func ctorMatchesFields(ct model.ConstructorDecl, fields []model.FieldDecl) bool 
 	return len(assigned) == len(fields)
 }
 
+func eligibleToStringFields(cls *model.ClassDecl) []model.FieldDecl {
+	var out []model.FieldDecl
+	for _, f := range cls.Fields {
+		if f.IsStatic() || strings.HasPrefix(f.Name, "$") {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+func eligibleEqualsFields(cls *model.ClassDecl) []model.FieldDecl {
+	var out []model.FieldDecl
+	for _, f := range cls.Fields {
+		if f.IsStatic() || f.IsTransient() || strings.HasPrefix(f.Name, "$") {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
 func findTrivialToString(cls *model.ClassDecl) *model.MethodDecl {
+	expectedFields := eligibleToStringFields(cls)
+	expectedMap := make(map[string]model.FieldDecl, len(expectedFields))
+	for _, f := range expectedFields {
+		expectedMap[f.Name] = f
+	}
+
 	for i := range cls.Methods {
 		m := &cls.Methods[i]
-		if m.Name != "toString" || len(m.Params) != 0 || m.ReturnType != "String" || !m.HasBody {
+		if m.Name != "toString" || len(m.Params) != 0 || m.ReturnType != "String" || !m.HasBody || m.Visibility() != "public" {
+			continue
+		}
+		if hasNonOverrideAnnotation(m.Annotations) {
 			continue
 		}
 		norm := normalizeBody(m.Body)
-		if strings.HasPrefix(norm, "return \""+cls.Name+"(") || strings.HasPrefix(norm, "return \""+cls.Name+"{") {
-			if len(splitStatements(norm)) == 1 {
-				return m
-			}
+		if len(splitStatements(norm)) != 1 || !strings.HasPrefix(norm, "return ") || !strings.HasSuffix(norm, ";") {
+			continue
 		}
+		expr := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(norm, "return "), ";"))
+		if !isStrictFullFieldToStringExpr(expr, cls.Name, expectedMap) {
+			continue
+		}
+		return m
 	}
 	return nil
 }
 
+func isStrictFullFieldToStringExpr(expr, className string, expectedFields map[string]model.FieldDecl) bool {
+	parts := splitConcatOperands(expr)
+	if len(parts) == 0 {
+		return false
+	}
+	// First operand must be a string literal starting with "<ClassName>(" or "<ClassName>{".
+	firstLit, ok := unquoteJavaString(parts[0])
+	if !ok {
+		return false
+	}
+	if !strings.HasPrefix(firstLit, className+"(") && !strings.HasPrefix(firstLit, className+"{") {
+		return false
+	}
+	// Last operand must be a string literal ending with ")" or "}".
+	lastLit, ok := unquoteJavaString(parts[len(parts)-1])
+	if !ok || (!strings.HasSuffix(lastLit, ")") && !strings.HasSuffix(lastLit, "}")) {
+		return false
+	}
+
+	// Empty-fields class: strictly `"ClassName()"` or `"ClassName{}"`.
+	if len(expectedFields) == 0 {
+		return len(parts) == 1 && (firstLit == className+"()" || firstLit == className+"{}")
+	}
+
+	seen := make(map[string]bool, len(expectedFields))
+	for idx, p := range parts {
+		if lit, isStr := unquoteJavaString(p); isStr {
+			if !isAllowedToStringLiteral(lit, className, expectedFields, idx == 0, idx == len(parts)-1) {
+				return false
+			}
+			continue
+		}
+		fname, valid := matchSimpleFieldAccess(p, expectedFields)
+		if !valid {
+			return false
+		}
+		seen[fname] = true
+	}
+	return len(seen) == len(expectedFields)
+}
+
+func isAllowedToStringLiteral(lit, className string, fields map[string]model.FieldDecl, isFirst, isLast bool) bool {
+	s := lit
+	if isFirst {
+		if strings.HasPrefix(s, className+"(") {
+			s = strings.TrimPrefix(s, className+"(")
+		} else if strings.HasPrefix(s, className+"{") {
+			s = strings.TrimPrefix(s, className+"{")
+		} else {
+			return false
+		}
+	}
+	if isLast {
+		s = strings.TrimSuffix(s, ")")
+		s = strings.TrimSuffix(s, "}")
+		s = strings.TrimSuffix(s, "'")
+		return strings.TrimSpace(s) == ""
+	}
+	// Strip standard separator tokens: `, `, optional closing `'` from previous string field, optional opening `'` before next value.
+	s = strings.TrimPrefix(s, "'")
+	s = strings.TrimPrefix(s, ",")
+	s = strings.TrimSpace(s)
+	s = strings.TrimSuffix(s, "'")
+	if s == "" {
+		return true
+	}
+	if strings.HasSuffix(s, "=") {
+		label := strings.TrimSpace(strings.TrimSuffix(s, "="))
+		_, ok := fields[label]
+		return ok
+	}
+	return false
+}
+
+func matchSimpleFieldAccess(expr string, fields map[string]model.FieldDecl) (string, bool) {
+	e := strings.TrimSpace(expr)
+	// Allow Arrays.toString(...) / Arrays.deepToString(...) wrapping a field access.
+	for _, prefix := range []string{"java.util.Arrays.toString(", "java.util.Arrays.deepToString(", "Arrays.toString(", "Arrays.deepToString("} {
+		if strings.HasPrefix(e, prefix) && strings.HasSuffix(e, ")") {
+			e = strings.TrimSpace(e[len(prefix) : len(e)-1])
+			break
+		}
+	}
+	e = strings.TrimPrefix(e, "this.")
+	if _, ok := fields[e]; ok {
+		return e, true
+	}
+	// Allow standard getter calls: getField() / isField()
+	if strings.HasSuffix(e, "()") {
+		mName := strings.TrimSuffix(e, "()")
+		if strings.HasPrefix(mName, "get") && len(mName) > 3 {
+			cand := lowerFirst(mName[3:])
+			if _, ok := fields[cand]; ok {
+				return cand, true
+			}
+		}
+		if strings.HasPrefix(mName, "is") && len(mName) > 2 {
+			if _, ok := fields[mName]; ok {
+				return mName, true
+			}
+			cand := lowerFirst(mName[2:])
+			if _, ok := fields[cand]; ok {
+				return cand, true
+			}
+		}
+	}
+	return "", false
+}
+
+func splitConcatOperands(expr string) []string {
+	var out []string
+	start := 0
+	paren := 0
+	inStr := false
+	inChar := false
+	for i := 0; i < len(expr); i++ {
+		c := expr[i]
+		if inStr {
+			if c == '\\' && i+1 < len(expr) {
+				i++
+				continue
+			}
+			if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if inChar {
+			if c == '\\' && i+1 < len(expr) {
+				i++
+				continue
+			}
+			if c == '\'' {
+				inChar = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '\'':
+			inChar = true
+		case '(':
+			paren++
+		case ')':
+			if paren > 0 {
+				paren--
+			}
+		case '+':
+			if paren == 0 {
+				out = append(out, strings.TrimSpace(expr[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	out = append(out, strings.TrimSpace(expr[start:]))
+	return out
+}
+
+func unquoteJavaString(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
+		return "", false
+	}
+	// Make sure there is no unescaped closing quote earlier in the token.
+	for i := 1; i < len(s)-1; i++ {
+		if s[i] == '\\' && i+1 < len(s)-1 {
+			i++
+			continue
+		}
+		if s[i] == '"' {
+			return "", false
+		}
+	}
+	return s[1 : len(s)-1], true
+}
+
+var customLogicTokensRe = regexp.MustCompile(`\b(equalsIgnoreCase|compareTo|compareToIgnoreCase|toLowerCase|toUpperCase|trim|matches|contains|startsWith|endsWith|isEmpty|isBlank|getClass\(\)\.hashCode)\b`)
+
 func findTrivialEqualsHashCode(cls *model.ClassDecl) (*model.MethodDecl, *model.MethodDecl) {
+	expectedFields := eligibleEqualsFields(cls)
+	expectedMap := make(map[string]model.FieldDecl, len(expectedFields))
+	for _, f := range expectedFields {
+		expectedMap[f.Name] = f
+	}
+
 	var eq, hc *model.MethodDecl
 	for i := range cls.Methods {
 		m := &cls.Methods[i]
-		if !m.HasBody {
+		if !m.HasBody || m.Visibility() != "public" || hasNonOverrideAnnotation(m.Annotations) {
 			continue
 		}
 		if m.Name == "equals" && len(m.Params) == 1 && m.ReturnType == "boolean" && m.Params[0].Type == "Object" {
-			norm := normalizeBody(m.Body)
-			if strings.Contains(norm, "if (this == ") || strings.Contains(norm, "if ("+m.Params[0].Name+" == this)") {
-				if strings.Contains(norm, "instanceof "+cls.Name) || strings.Contains(norm, "getClass()") {
-					eq = m
-				}
+			if isStrictFullFieldEquals(m, cls.Name, expectedMap) {
+				eq = m
 			}
 		}
 		if m.Name == "hashCode" && len(m.Params) == 0 && m.ReturnType == "int" {
-			norm := normalizeBody(m.Body)
-			if strings.Contains(norm, "Objects.hash(") || strings.Contains(norm, "PRIME") || strings.Contains(norm, "31 *") {
+			if isStrictFullFieldHashCode(m, expectedMap) {
 				hc = m
 			}
 		}
 	}
 	return eq, hc
+}
+
+func isStrictFullFieldEquals(m *model.MethodDecl, className string, expectedFields map[string]model.FieldDecl) bool {
+	norm := normalizeBody(m.Body)
+	pName := m.Params[0].Name
+	if !strings.Contains(norm, "if (this == "+pName+")") && !strings.Contains(norm, "if ("+pName+" == this)") {
+		return false
+	}
+	if !strings.Contains(norm, "instanceof "+className) && !strings.Contains(norm, "getClass()") {
+		return false
+	}
+	// Reject any custom string/value comparison or conditional business-key logic (e.g. `id != null && ...`, ternary `?:`).
+	if customLogicTokensRe.MatchString(norm) || strings.Contains(norm, "?") {
+		return false
+	}
+	// Reject field-level null guards (like `id != null` / `this.id != null`); allow only parameter null check `o == null`.
+	for fName := range expectedFields {
+		if strings.Contains(norm, fName+" != null") || strings.Contains(norm, fName+" == null") ||
+			strings.Contains(norm, fName+"!=null") || strings.Contains(norm, fName+"==null") {
+			return false
+		}
+	}
+	// Verify every eligible field is referenced in equals().
+	for fName := range expectedFields {
+		getter1 := "get" + upperFirst(fName) + "()"
+		getter2 := "is" + upperFirst(fName) + "()"
+		if !containsIdentifier(norm, fName) && !strings.Contains(norm, getter1) && !strings.Contains(norm, getter2) {
+			return false
+		}
+	}
+	return true
+}
+
+func isStrictFullFieldHashCode(m *model.MethodDecl, expectedFields map[string]model.FieldDecl) bool {
+	norm := normalizeBody(m.Body)
+	if customLogicTokensRe.MatchString(norm) {
+		return false
+	}
+	if len(expectedFields) == 0 {
+		return norm == "return 1;" || norm == "return Objects.hash();" || norm == "return 0;"
+	}
+	// Case 1: Single-line `return Objects.hash(f1, f2, ...);`
+	if strings.HasPrefix(norm, "return Objects.hash(") && strings.HasSuffix(norm, ");") && len(splitStatements(norm)) == 1 {
+		inner := strings.TrimSuffix(strings.TrimPrefix(norm, "return Objects.hash("), ");")
+		args := splitTopLevelComma(inner)
+		if len(args) != len(expectedFields) {
+			return false
+		}
+		seen := make(map[string]bool, len(expectedFields))
+		for _, a := range args {
+			a = strings.TrimSpace(a)
+			for _, prefix := range []string{"java.util.Arrays.hashCode(", "java.util.Arrays.deepHashCode(", "Arrays.hashCode(", "Arrays.deepHashCode("} {
+				if strings.HasPrefix(a, prefix) && strings.HasSuffix(a, ")") {
+					a = strings.TrimSpace(a[len(prefix) : len(a)-1])
+					break
+				}
+			}
+			fname, ok := matchSimpleFieldAccess(a, expectedFields)
+			if !ok {
+				return false
+			}
+			seen[fname] = true
+		}
+		return len(seen) == len(expectedFields)
+	}
+	// Case 2: Classic prime accumulation (`PRIME` or `31 *`) covering all eligible fields.
+	if strings.Contains(norm, "PRIME") || strings.Contains(norm, "31 *") {
+		for fName := range expectedFields {
+			getter1 := "get" + upperFirst(fName) + "()"
+			getter2 := "is" + upperFirst(fName) + "()"
+			if !containsIdentifier(norm, fName) && !strings.Contains(norm, getter1) && !strings.Contains(norm, getter2) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func splitTopLevelComma(s string) []string {
+	var out []string
+	start := 0
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				out = append(out, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	out = append(out, s[start:])
+	return out
+}
+
+func upperFirst(s string) string {
+	if s == "" {
+		return ""
+	}
+	r := []rune(s)
+	r[0] = unicode.ToUpper(r[0])
+	return string(r)
 }
 
 var (
@@ -638,30 +998,34 @@ func findLoggerField(jf *model.JavaFile, cls *model.ClassDecl, cfg config.Effect
 		}
 		initExpr := strings.TrimSpace(f.Initializer)
 		if m := slf4jInitRe.FindStringSubmatch(initExpr); len(m) == 2 {
-			topic := extractLoggerTopic(m[1], cls.Name)
-			return f, "Slf4j", topic
+			if topic, ok := extractLoggerTopic(m[1], cls.Name); ok {
+				return f, "Slf4j", topic
+			}
 		}
 		if m := log4j2InitRe.FindStringSubmatch(initExpr); len(m) == 2 {
-			topic := extractLoggerTopic(m[1], cls.Name)
-			return f, "Log4j2", topic
+			if topic, ok := extractLoggerTopic(m[1], cls.Name); ok {
+				return f, "Log4j2", topic
+			}
 		}
 		if m := julInitRe.FindStringSubmatch(initExpr); len(m) == 2 {
-			topic := extractLoggerTopic(m[1], cls.Name)
-			return f, "Log", topic
+			if topic, ok := extractLoggerTopic(m[1], cls.Name); ok {
+				return f, "Log", topic
+			}
 		}
 	}
 	return nil, "", ""
 }
 
-func extractLoggerTopic(arg, className string) string {
+func extractLoggerTopic(arg, className string) (string, bool) {
 	arg = strings.TrimSpace(arg)
 	if arg == className+".class" || arg == className+".class.getName()" {
-		return ""
+		return "", true
 	}
 	if len(arg) >= 2 && arg[0] == '"' && arg[len(arg)-1] == '"' {
-		return arg[1 : len(arg)-1]
+		return arg[1 : len(arg)-1], true
 	}
-	return ""
+	// Non-self class literal (e.g. OtherClass.class) or dynamic expression would change logger name semantics.
+	return "", false
 }
 
 func hasNonOverrideAnnotation(annos []model.Annotation) bool {

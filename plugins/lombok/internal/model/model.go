@@ -278,6 +278,7 @@ type FieldDecl struct {
 	Name         string
 	Initializer  string // trimmed initializer expression after '=', empty if none
 	HasInit      bool
+	InitSpan     Span // span covering optional leading spaces + '=' + initializer expression
 	MultiDeclar  bool // true if part of a multi-variable declaration like "int a, b;"
 	Span         Span // full field declaration span (from first annotation/modifier through ';')
 	DeclLineSpan Span // full lines including leading indent and trailing newline

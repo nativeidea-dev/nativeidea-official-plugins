@@ -42,6 +42,24 @@ lombok = { module = "org.projectlombok:lombok", version = "1.18.34" }`,
 		t.Fatalf("expected version catalog lombok detected, got %+v", stToml)
 	}
 
+	// Gradle Groovy & Kotlin map notation
+	stGradleMap := Inspect(map[string]string{
+		"build.gradle": `dependencies {
+			compileOnly group: 'org.projectlombok', name: 'lombok', version: '1.18.34'
+		}`,
+	})
+	if !stGradleMap.HasBuildFile || !stGradleMap.HasLombok {
+		t.Fatalf("expected gradle Groovy map notation detected, got %+v", stGradleMap)
+	}
+	stGradleKtsMap := Inspect(map[string]string{
+		"build.gradle.kts": `dependencies {
+			annotationProcessor(group = "org.projectlombok", name = "lombok")
+		}`,
+	})
+	if !stGradleKtsMap.HasBuildFile || !stGradleKtsMap.HasLombok {
+		t.Fatalf("expected gradle Kotlin map notation detected, got %+v", stGradleKtsMap)
+	}
+
 	// No build files at all
 	stNone := Inspect(map[string]string{})
 	if stNone.HasBuildFile || stNone.HasLombok {

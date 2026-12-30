@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/nativeidea-dev/nativeidea-plugin-sdk/pkg/pluginapi"
 
@@ -76,7 +78,8 @@ type EffectiveConfig struct {
 	FieldDefaultsPrivate         bool
 	FieldDefaultsFinal           bool
 	RawValues                    map[string]string
-	Sources                      []string // resolved config file paths from parent to child
+	RawLists                     map[string][]string // resolved list entries after =, +=, -=, clear
+	Sources                      []string            // resolved config file paths from parent to child
 }
 
 // DefaultEffectiveConfig returns Project Lombok's built-in defaults.
@@ -91,6 +94,7 @@ func DefaultEffectiveConfig() EffectiveConfig {
 		BuilderClassName:           "*Builder",
 		NonNullExceptionType:       "NullPointerException",
 		RawValues:                  make(map[string]string),
+		RawLists:                   make(map[string][]string),
 	}
 }
 
@@ -115,26 +119,28 @@ func Parse(filePath, text string) *ParsedFile {
 		}
 
 		// Handle "clear <key>" directive.
+		lineUTF16Len := utf16Len(line)
 		if strings.HasPrefix(trimmed, "clear ") || strings.HasPrefix(trimmed, "clear\t") {
 			rest := strings.TrimSpace(trimmed[len("clear"):])
-			keyStart := strings.Index(line, rest)
+			keyByteStart := strings.Index(line, rest)
 			if rest == "" || strings.ContainsAny(rest, " \t=") {
 				pf.Entries = append(pf.Entries, Entry{
 					Line:      lineIdx,
-					LineLen:   len(line),
+					LineLen:   lineUTF16Len,
 					Raw:       line,
 					Malformed: true,
 					ErrorMsg:  "malformed clear directive; expected `clear <key>`",
 				})
 				continue
 			}
+			keyStart := utf16Len(line[:max(0, keyByteStart)])
 			pf.Entries = append(pf.Entries, Entry{
 				Line:     lineIdx,
 				Key:      rest,
 				Operator: OpClear,
-				KeyStart: max(0, keyStart),
-				KeyEnd:   max(0, keyStart) + len(rest),
-				LineLen:  len(line),
+				KeyStart: keyStart,
+				KeyEnd:   keyStart + utf16Len(rest),
+				LineLen:  lineUTF16Len,
 				Raw:      line,
 			})
 			continue
@@ -145,7 +151,7 @@ func Parse(filePath, text string) *ParsedFile {
 		if opIdx < 0 {
 			pf.Entries = append(pf.Entries, Entry{
 				Line:      lineIdx,
-				LineLen:   len(line),
+				LineLen:   lineUTF16Len,
 				Raw:       line,
 				Malformed: true,
 				ErrorMsg:  "expected `key = value`, `key += value`, `key -= value`, or `clear key`",
@@ -161,7 +167,7 @@ func Parse(filePath, text string) *ParsedFile {
 		if keyTrim == "" || strings.ContainsAny(keyTrim, " \t") {
 			pf.Entries = append(pf.Entries, Entry{
 				Line:      lineIdx,
-				LineLen:   len(line),
+				LineLen:   lineUTF16Len,
 				Raw:       line,
 				Malformed: true,
 				ErrorMsg:  "invalid or missing configuration key before operator",
@@ -169,14 +175,15 @@ func Parse(filePath, text string) *ParsedFile {
 			continue
 		}
 		if valTrim == "" {
-			keyStart := strings.Index(line, keyTrim)
+			keyByteStart := strings.Index(line, keyTrim)
+			keyStart := utf16Len(line[:max(0, keyByteStart)])
 			pf.Entries = append(pf.Entries, Entry{
 				Line:      lineIdx,
 				Key:       keyTrim,
 				Operator:  op,
-				KeyStart:  max(0, keyStart),
-				KeyEnd:    max(0, keyStart) + len(keyTrim),
-				LineLen:   len(line),
+				KeyStart:  keyStart,
+				KeyEnd:    keyStart + utf16Len(keyTrim),
+				LineLen:   lineUTF16Len,
 				Raw:       line,
 				Malformed: true,
 				ErrorMsg:  fmt.Sprintf("missing value for `%s`", keyTrim),
@@ -184,20 +191,22 @@ func Parse(filePath, text string) *ParsedFile {
 			continue
 		}
 
-		keyStart := strings.Index(line, keyTrim)
+		keyByteStart := strings.Index(line, keyTrim)
 		valRel := strings.Index(valPart, valTrim)
-		valStart := opIdx + len(op) + max(0, valRel)
+		valByteStart := opIdx + len(op) + max(0, valRel)
+		keyStart := utf16Len(line[:max(0, keyByteStart)])
+		valStart := utf16Len(line[:valByteStart])
 
 		entry := Entry{
 			Line:       lineIdx,
 			Key:        keyTrim,
 			Operator:   op,
 			Value:      valTrim,
-			KeyStart:   max(0, keyStart),
-			KeyEnd:     max(0, keyStart) + len(keyTrim),
+			KeyStart:   keyStart,
+			KeyEnd:     keyStart + utf16Len(keyTrim),
 			ValueStart: valStart,
-			ValueEnd:   valStart + len(valTrim),
-			LineLen:    len(line),
+			ValueEnd:   valStart + utf16Len(valTrim),
+			LineLen:    lineUTF16Len,
 			Raw:        line,
 		}
 		pf.Entries = append(pf.Entries, entry)
@@ -344,6 +353,8 @@ func isValidJavaIdentifier(s string) bool {
 
 // ResolveHierarchy resolves the effective Lombok configuration for targetFilePath
 // by walking ancestor directories inside the project root and stopping at config.stopBubbling = true.
+// targetFilePath must be a clean project-relative path; absolute paths or parent traversals ("..")
+// are rejected and return DefaultEffectiveConfig without inheriting workspace root config.
 // loader receives normalized project-relative paths like "src/main/java/lombok.config" or "lombok.config".
 func ResolveHierarchy(targetFilePath string, loader func(configPath string) (string, bool)) EffectiveConfig {
 	eff := DefaultEffectiveConfig()
@@ -351,7 +362,14 @@ func ResolveHierarchy(targetFilePath string, loader func(configPath string) (str
 		return eff
 	}
 
-	norm := strings.TrimPrefix(path.Clean(strings.ReplaceAll(strings.TrimSpace(targetFilePath), "\\", "/")), "/")
+	raw := strings.ReplaceAll(strings.TrimSpace(targetFilePath), "\\", "/")
+	if raw == "" || strings.HasPrefix(raw, "/") || hasWindowsDrivePrefix(raw) {
+		return eff
+	}
+	norm := path.Clean(raw)
+	if norm == "." || norm == ".." || strings.HasPrefix(norm, "../") {
+		return eff
+	}
 	dir := path.Dir(norm)
 	if dir == "." {
 		dir = ""
@@ -410,10 +428,28 @@ func applyFile(eff *EffectiveConfig, pf *ParsedFile) {
 		lk := toLowerASCII(e.Key)
 		if e.Operator == OpClear {
 			delete(eff.RawValues, lk)
+			delete(eff.RawLists, lk)
 			resetKey(eff, lk)
 			continue
 		}
-		eff.RawValues[lk] = e.Value
+		if spec, known := LookupKey(e.Key); known && spec.IsList {
+			if eff.RawLists == nil {
+				eff.RawLists = make(map[string][]string)
+			}
+			switch e.Operator {
+			case OpSet:
+				eff.RawLists[lk] = []string{e.Value}
+			case OpAppend:
+				if !slices.Contains(eff.RawLists[lk], e.Value) {
+					eff.RawLists[lk] = append(eff.RawLists[lk], e.Value)
+				}
+			case OpRemove:
+				eff.RawLists[lk] = slices.DeleteFunc(eff.RawLists[lk], func(s string) bool { return s == e.Value })
+			}
+			eff.RawValues[lk] = strings.Join(eff.RawLists[lk], ", ")
+		} else {
+			eff.RawValues[lk] = e.Value
+		}
 		switch lk {
 		case "lombok.accessors.chain":
 			if b, ok := parseBool(e.Value); ok {
@@ -563,14 +599,9 @@ func Complete(req pluginapi.CompletionProviderRequest) pluginapi.CompletionProvi
 		return pluginapi.CompletionProviderResponse{}
 	}
 	line := strings.TrimSuffix(lines[req.Line], "\r")
-	col := req.Column
-	if col > len(line) {
-		col = len(line)
-	}
-	if col < 0 {
-		col = 0
-	}
-	prefix := line[:col]
+	byteCol := utf16ColToByteOffset(line, req.Column)
+	prefix := line[:byteCol]
+	colUTF16 := utf16Len(prefix)
 	trimmedPrefix := strings.TrimLeft(prefix, " \t")
 	if strings.HasPrefix(trimmedPrefix, "#") {
 		return pluginapi.CompletionProviderResponse{}
@@ -585,7 +616,7 @@ func Complete(req pluginapi.CompletionProviderRequest) pluginapi.CompletionProvi
 		}
 		afterOp := prefix[opIdx+len(op):]
 		valPrefix := strings.TrimLeft(afterOp, " \t")
-		valStart := col - len(valPrefix)
+		valStart := colUTF16 - utf16Len(valPrefix)
 		var items []pluginapi.CompletionItem
 		for _, allowed := range spec.AllowedValues {
 			if valPrefix != "" && !strings.HasPrefix(toLowerASCII(allowed), toLowerASCII(valPrefix)) {
@@ -599,7 +630,7 @@ func Complete(req pluginapi.CompletionProviderRequest) pluginapi.CompletionProvi
 				InsertText:    allowed,
 				ReplaceRange: &pluginapi.EditorRange{
 					Start: pluginapi.EditorPosition{Line: req.Line, Column: valStart},
-					End:   pluginapi.EditorPosition{Line: req.Line, Column: col},
+					End:   pluginapi.EditorPosition{Line: req.Line, Column: colUTF16},
 				},
 			})
 		}
@@ -609,12 +640,12 @@ func Complete(req pluginapi.CompletionProviderRequest) pluginapi.CompletionProvi
 	// Key completion (also works after "clear ").
 	isClear := false
 	keyPrefix := trimmedPrefix
-	keyStart := len(prefix) - len(trimmedPrefix)
+	keyStart := utf16Len(prefix[:len(prefix)-len(trimmedPrefix)])
 	if strings.HasPrefix(trimmedPrefix, "clear ") {
 		isClear = true
 		afterClear := strings.TrimLeft(trimmedPrefix[len("clear"):], " \t")
 		keyPrefix = afterClear
-		keyStart = col - len(afterClear)
+		keyStart = colUTF16 - utf16Len(afterClear)
 	}
 
 	lowerPrefix := toLowerASCII(keyPrefix)
@@ -644,7 +675,7 @@ func Complete(req pluginapi.CompletionProviderRequest) pluginapi.CompletionProvi
 			FilterText:    spec.Key,
 			ReplaceRange: &pluginapi.EditorRange{
 				Start: pluginapi.EditorPosition{Line: req.Line, Column: keyStart},
-				End:   pluginapi.EditorPosition{Line: req.Line, Column: col},
+				End:   pluginapi.EditorPosition{Line: req.Line, Column: colUTF16},
 			},
 		})
 	}
@@ -692,7 +723,16 @@ func Hover(req pluginapi.HoverProviderRequest, eff *EffectiveConfig) pluginapi.H
 			sb.WriteString(fmt.Sprintf("- **Allowed values**: `%s`\n", strings.Join(spec.AllowedValues, "`, `")))
 		}
 		if eff != nil {
-			if cur, exists := eff.RawValues[toLowerASCII(spec.Key)]; exists {
+			lk := toLowerASCII(spec.Key)
+			if spec.IsList {
+				if list, exists := eff.RawLists[lk]; exists {
+					if len(list) == 0 {
+						sb.WriteString("- **Effective value**: `(empty)`\n")
+					} else {
+						sb.WriteString(fmt.Sprintf("- **Effective value**: `%s`\n", strings.Join(list, "`, `")))
+					}
+				}
+			} else if cur, exists := eff.RawValues[lk]; exists {
 				sb.WriteString(fmt.Sprintf("- **Effective value**: `%s`\n", cur))
 			}
 		}
@@ -758,4 +798,44 @@ func levenshtein(a, b string) int {
 		prev, curr = curr, prev
 	}
 	return prev[lb]
+}
+
+func hasWindowsDrivePrefix(p string) bool {
+	return len(p) >= 2 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':'
+}
+
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		l := utf16.RuneLen(r)
+		if l < 0 {
+			l = 1
+		}
+		n += l
+	}
+	return n
+}
+
+func utf16ColToByteOffset(line string, col int) int {
+	if col <= 0 {
+		return 0
+	}
+	curUTF16 := 0
+	off := 0
+	for off < len(line) {
+		r, sz := utf8.DecodeRuneInString(line[off:])
+		rLen := utf16.RuneLen(r)
+		if rLen < 0 {
+			rLen = 1
+		}
+		if curUTF16+rLen > col {
+			return off
+		}
+		curUTF16 += rLen
+		off += sz
+		if curUTF16 == col {
+			return off
+		}
+	}
+	return len(line)
 }

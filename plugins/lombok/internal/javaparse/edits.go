@@ -184,36 +184,75 @@ func UpdateImports(src string, addFQNs []string, removeFQNs []string) string {
 }
 
 // PruneUnusedLombokImports removes lombok.* imports that are no longer referenced anywhere in src.
+// It scans all non-comment, non-string tokens after the import block (including method/constructor/
+// parameter annotations and method bodies such as val, var, @Cleanup, @SneakyThrows, @NonNull, etc.).
 func PruneUnusedLombokImports(src string, candidates []string) string {
 	jf := Parse("", src)
-	usedAnnotations := make(map[string]bool)
-	hasAnyLombok := false
-	for _, cls := range jf.AllClasses {
-		for _, a := range cls.Annotations {
-			if IsLombokAnnotation(a) {
-				hasAnyLombok = true
-				usedAnnotations[a.SimpleName] = true
-				if a.FQN != "" {
-					usedAnnotations[a.FQN] = true
-				}
-				if dot := strings.IndexByte(a.SimpleName, '.'); dot > 0 {
-					usedAnnotations[a.SimpleName[:dot]] = true
-				}
-			}
+	if len(jf.Imports) == 0 {
+		return src
+	}
+
+	bodyStart := jf.Imports[len(jf.Imports)-1].Span.End
+	if bodyStart > len(src) {
+		bodyStart = len(src)
+	}
+	bodyToks := tokenize(src[bodyStart:])
+	usedIdents := make(map[string]bool, len(bodyToks))
+	usedAnnoNames := make(map[string]bool)
+	for i := 0; i < len(bodyToks); i++ {
+		t := bodyToks[i]
+		if t.kind == tokIdent {
+			usedIdents[t.text] = true
 		}
-		for _, f := range cls.Fields {
-			for _, a := range f.Annotations {
-				if IsLombokAnnotation(a) {
-					hasAnyLombok = true
-					usedAnnotations[a.SimpleName] = true
-					if a.FQN != "" {
-						usedAnnotations[a.FQN] = true
-					}
-					if dot := strings.IndexByte(a.SimpleName, '.'); dot > 0 {
-						usedAnnotations[a.SimpleName[:dot]] = true
-					}
+		if t.text == "@" && i+1 < len(bodyToks) && bodyToks[i+1].kind == tokIdent {
+			usedAnnoNames[bodyToks[i+1].text] = true
+		}
+	}
+
+	// Symbols belonging to each lombok wildcard package.
+	wildcardUsed := func(pkg string) bool {
+		switch pkg {
+		case "lombok":
+			for _, sym := range []string{
+				"val", "var", "AccessLevel", "Generated",
+				"Getter", "Setter", "Data", "Value", "ToString", "EqualsAndHashCode",
+				"NoArgsConstructor", "AllArgsConstructor", "RequiredArgsConstructor",
+				"Builder", "Singular", "NonNull", "With", "SneakyThrows", "Cleanup",
+				"Synchronized", "CustomLog",
+			} {
+				if usedIdents[sym] || usedAnnoNames[sym] {
+					return true
 				}
 			}
+			return false
+		case "lombok.experimental":
+			for _, sym := range []string{
+				"Accessors", "FieldDefaults", "NonFinal", "PackagePrivate",
+				"UtilityClass", "Delegate", "SuperBuilder", "StandardException",
+				"Helper", "ExtensionMethod", "Tolerate", "Wither", "Locked",
+			} {
+				if usedIdents[sym] || usedAnnoNames[sym] {
+					return true
+				}
+			}
+			return false
+		case "lombok.extern.slf4j":
+			return usedAnnoNames["Slf4j"] || usedAnnoNames["XSlf4j"]
+		case "lombok.extern.log4j":
+			return usedAnnoNames["Log4j2"] || usedAnnoNames["Log4j"]
+		case "lombok.extern.java":
+			return usedAnnoNames["Log"]
+		case "lombok.extern.apachecommons":
+			return usedAnnoNames["CommonsLog"]
+		case "lombok.extern.jbosslog":
+			return usedAnnoNames["JBossLog"]
+		case "lombok.extern.flogger":
+			return usedAnnoNames["Flogger"]
+		case "lombok.extern.jackson":
+			return usedAnnoNames["Jacksonized"]
+		default:
+			// Unknown lombok subpackage wildcard: be conservative and keep it if any identifier exists.
+			return len(usedIdents) > 0
 		}
 	}
 
@@ -223,25 +262,19 @@ func PruneUnusedLombokImports(src string, candidates []string) string {
 			continue
 		}
 		if imp.Wildcard {
-			if !hasAnyLombok && !strings.Contains(src[imp.Span.End:], "AccessLevel") {
+			pkg := strings.TrimSuffix(imp.Path, ".*")
+			if !wildcardUsed(pkg) {
 				toRemove = append(toRemove, imp.Path)
 			}
 			continue
 		}
 		if len(candidates) > 0 && !slices.Contains(candidates, imp.Path) {
-			// Also allow removing AccessLevel if no longer referenced in body.
 			if imp.Path != "lombok.AccessLevel" {
 				continue
 			}
 		}
 		simple := imp.Path[strings.LastIndex(imp.Path, ".")+1:]
-		if simple == "AccessLevel" {
-			if !strings.Contains(src[imp.Span.End:], "AccessLevel") {
-				toRemove = append(toRemove, imp.Path)
-			}
-			continue
-		}
-		if !usedAnnotations[simple] && !usedAnnotations[imp.Path] {
+		if !usedIdents[simple] && !usedAnnoNames[simple] {
 			toRemove = append(toRemove, imp.Path)
 		}
 	}

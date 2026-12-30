@@ -159,14 +159,26 @@ func delombokFieldAnnotation(jf *model.JavaFile, cls *model.ClassDecl, field *mo
 	var patches []javaparse.TextPatch
 	patches = append(patches, removeAnnotationPatch(jf.Text, *ann))
 	if gen != "" {
-		insertBlock := eol + gen
-		if cls.CloseBrace > 0 && jf.Text[cls.CloseBrace-1] != '\n' {
-			insertBlock = eol + insertBlock
+		var sb strings.Builder
+		before := jf.Text[:cls.CloseBrace]
+		if !strings.HasSuffix(before, "\n\n") && !strings.HasSuffix(before, "\r\n\r\n") {
+			if strings.HasSuffix(before, "\n") {
+				sb.WriteString(eol)
+			} else {
+				sb.WriteString(eol)
+				sb.WriteString(eol)
+			}
+		}
+		sb.WriteString(gen)
+		sb.WriteString(cls.Indent)
+		lineStart := cls.CloseBrace
+		for lineStart > 0 && (jf.Text[lineStart-1] == ' ' || jf.Text[lineStart-1] == '\t') {
+			lineStart--
 		}
 		patches = append(patches, javaparse.TextPatch{
-			Start:   cls.CloseBrace,
+			Start:   lineStart,
 			End:     cls.CloseBrace,
-			NewText: insertBlock,
+			NewText: sb.String(),
 		})
 	}
 	updated := javaparse.ApplyPatches(jf.Text, patches)
@@ -231,6 +243,13 @@ func delombokClasses(jf *model.JavaFile, classes []*model.ClassDecl, only map[st
 		log4j2Anno := hasAnno("Log4j2")
 		logAnno := hasAnno("Log")
 
+		// Track original unfiltered constructor-generating annotations so single-annotation
+		// Delombok (when only != nil) never emits a duplicate constructor alongside sibling annotations.
+		origValue := javaparse.FindLombokAnnotation(cls.Annotations, "Value")
+		origNoArgs := javaparse.FindLombokAnnotation(cls.Annotations, "NoArgsConstructor")
+		origAllArgs := javaparse.FindLombokAnnotation(cls.Annotations, "AllArgsConstructor")
+		origReqArgs := javaparse.FindLombokAnnotation(cls.Annotations, "RequiredArgsConstructor")
+
 		// Check field-level @Getter / @Setter when expanding full class (only == nil).
 		hasFieldGetterSetter := false
 		if only == nil {
@@ -265,6 +284,18 @@ func delombokClasses(jf *model.JavaFile, classes []*model.ClassDecl, only map[st
 		}
 		for _, ct := range cls.Constructors {
 			generatedCtors[len(ct.Params)] = true
+		}
+		if origNoArgs != nil && noArgsAnno == nil {
+			generatedCtors[0] = true
+		}
+		if origAllArgs != nil && allArgsAnno == nil {
+			generatedCtors[len(allArgsFields(cls))] = true
+		}
+		if origReqArgs != nil && reqArgsAnno == nil {
+			generatedCtors[len(requiredFields(cls, origValue != nil))] = true
+		}
+		if origValue != nil && valueAnno == nil {
+			generatedCtors[len(allArgsFields(cls))] = true
 		}
 
 		recordExpanded := func(ann *model.Annotation) {
@@ -332,7 +363,7 @@ func delombokClasses(jf *model.JavaFile, classes []*model.ClassDecl, only map[st
 			}
 		}
 
-		wantReqArgs := reqArgsAnno != nil || (dataAnno != nil && allArgsAnno == nil && noArgsAnno == nil && valueAnno == nil)
+		wantReqArgs := reqArgsAnno != nil || (dataAnno != nil && origAllArgs == nil && origNoArgs == nil && origReqArgs == nil && origValue == nil)
 		if reqArgsAnno != nil {
 			recordExpanded(reqArgsAnno)
 		}
@@ -497,6 +528,16 @@ func delombokClasses(jf *model.JavaFile, classes []*model.ClassDecl, only map[st
 			for _, f := range cls.Fields {
 				if bd := javaparse.FindLombokAnnotation(f.Annotations, "Builder.Default"); bd != nil {
 					patches = append(patches, removeAnnotationPatch(src, *bd))
+					// Strip inline initializer on final fields (explicit final or made final by @Value)
+					// because the generated constructor assigns the field and the builder holds the default expression.
+					isFieldFinal := f.IsFinal() || (isValueExpansion && javaparse.FindLombokAnnotation(f.Annotations, "NonFinal") == nil)
+					if isFieldFinal && f.HasInit && !f.MultiDeclar && f.InitSpan.Valid() && f.InitSpan.End > f.InitSpan.Start {
+						patches = append(patches, javaparse.TextPatch{
+							Start:   f.InitSpan.Start,
+							End:     f.InitSpan.End,
+							NewText: "",
+						})
+					}
 				}
 			}
 		}
@@ -757,7 +798,7 @@ func generateSetter(cls *model.ClassDecl, f model.FieldDecl, vis string, acc acc
 	mods := formatModifiers(vis, f.IsStatic(), acc.makeFinal)
 	retType := "void"
 	if acc.chain && !f.IsStatic() {
-		retType = cls.Name + cls.TypeParams
+		retType = cls.Name + stripTypeParamBounds(cls.TypeParams)
 	}
 	sb.WriteString(fmt.Sprintf("%s%s%s %s(%s %s) {%s", indent, mods, retType, setterName(f, acc), f.Type, f.Name, eol))
 	if javaparse.HasNonNullAnnotation(f) {
@@ -809,12 +850,90 @@ func allArgsFields(cls *model.ClassDecl) []model.FieldDecl {
 		if f.IsStatic() {
 			continue
 		}
-		if f.IsFinal() && f.HasInit {
+		if f.IsFinal() && f.HasInit && javaparse.FindLombokAnnotation(f.Annotations, "Builder.Default") == nil {
 			continue
 		}
 		out = append(out, f)
 	}
 	return out
+}
+
+// stripTypeParamBounds converts a generic type parameter declaration such as
+// "<K extends Comparable<K>, V extends List<K>>" into bare type arguments "<K, V>".
+func stripTypeParamBounds(typeParams string) string {
+	names := extractTypeParamNames(typeParams)
+	if len(names) == 0 {
+		return ""
+	}
+	return "<" + strings.Join(names, ", ") + ">"
+}
+
+// wildcardTypeArgs converts "<K extends Comparable<K>, V>" into "<?, ?>".
+func wildcardTypeArgs(typeParams string) string {
+	names := extractTypeParamNames(typeParams)
+	if len(names) == 0 {
+		return ""
+	}
+	qs := make([]string, len(names))
+	for i := range qs {
+		qs[i] = "?"
+	}
+	return "<" + strings.Join(qs, ", ") + ">"
+}
+
+func extractTypeParamNames(typeParams string) []string {
+	s := strings.TrimSpace(typeParams)
+	if len(s) < 2 || s[0] != '<' || s[len(s)-1] != '>' {
+		return nil
+	}
+	inner := s[1 : len(s)-1]
+	var parts []string
+	start := 0
+	depth := 0
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '<':
+			depth++
+		case '>':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				parts = append(parts, inner[start:i])
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, inner[start:])
+	var names []string
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		// Strip any leading type-use annotations on type param.
+		for strings.HasPrefix(p, "@") {
+			if sp := strings.IndexAny(p, " \t"); sp > 0 {
+				p = strings.TrimSpace(p[sp+1:])
+			} else {
+				break
+			}
+		}
+		fields := strings.Fields(p)
+		if len(fields) > 0 && fields[0] != "" {
+			names = append(names, fields[0])
+		}
+	}
+	return names
+}
+
+func arrayKind(javaType string) string {
+	if !strings.HasSuffix(javaType, "[]") {
+		return "none"
+	}
+	base := strings.TrimSuffix(javaType, "[]")
+	if isPrimitiveType(base) {
+		return "primitive1d"
+	}
+	return "object_or_multid"
 }
 
 func zeroValueForType(javaType string) string {
@@ -870,7 +989,8 @@ func generateNoArgsConstructor(cls *model.ClassDecl, ann *model.Annotation, inde
 		if cls.TypeParams != "" {
 			tp = cls.TypeParams + " "
 		}
-		sb.WriteString(fmt.Sprintf("%s%sstatic %s%s%s %s() {%s", indent, formatModifiers(vis, false, false), tp, cls.Name, cls.TypeParams, staticName, eol))
+		typeArgs := stripTypeParamBounds(cls.TypeParams)
+		sb.WriteString(fmt.Sprintf("%s%sstatic %s%s%s %s() {%s", indent, formatModifiers(vis, false, false), tp, cls.Name, typeArgs, staticName, eol))
 		diamond := ""
 		if cls.TypeParams != "" {
 			diamond = "<>"
@@ -931,7 +1051,8 @@ func generateFieldsConstructor(cls *model.ClassDecl, fields []model.FieldDecl, a
 		if cls.TypeParams != "" {
 			diamond = "<>"
 		}
-		sb.WriteString(fmt.Sprintf("%s%sstatic %s%s%s %s(%s) {%s", indent, formatModifiers(vis, false, false), tp, cls.Name, cls.TypeParams, staticName, strings.Join(params, ", "), eol))
+		typeArgs := stripTypeParamBounds(cls.TypeParams)
+		sb.WriteString(fmt.Sprintf("%s%sstatic %s%s%s %s(%s) {%s", indent, formatModifiers(vis, false, false), tp, cls.Name, typeArgs, staticName, strings.Join(params, ", "), eol))
 		sb.WriteString(fmt.Sprintf("%s%sreturn new %s%s(%s);%s", indent, unit, cls.Name, diamond, strings.Join(argNames, ", "), eol))
 		sb.WriteString(indent + "}" + eol)
 	}
@@ -1038,7 +1159,10 @@ func generateToString(cls *model.ClassDecl, ann *model.Annotation, cfg config.Ef
 		if !doNotUseGetters && !f.IsStatic() && fieldHasGetter(cls, f, acc) {
 			access = "this." + getterName(f, acc) + "()"
 		}
-		if strings.HasSuffix(f.Type, "[]") {
+		switch arrayKind(f.Type) {
+		case "primitive1d":
+			access = "java.util.Arrays.toString(" + access + ")"
+		case "object_or_multid":
 			access = "java.util.Arrays.deepToString(" + access + ")"
 		}
 		if includeNames {
@@ -1099,10 +1223,7 @@ func generateEqualsAndHashCode(cls *model.ClassDecl, ann *model.Annotation, isFi
 	sb.WriteString(indent + "public boolean equals(final Object o) {" + eol)
 	sb.WriteString(indent + unit + "if (o == this) return true;" + eol)
 	sb.WriteString(fmt.Sprintf("%s%sif (!(o instanceof %s)) return false;%s", indent, unit, cls.Name, eol))
-	wildcardType := cls.Name
-	if cls.TypeParams != "" {
-		wildcardType += "<?>"
-	}
+	wildcardType := cls.Name + wildcardTypeArgs(cls.TypeParams)
 	sb.WriteString(fmt.Sprintf("%s%sfinal %s other = (%s) o;%s", indent, unit, wildcardType, wildcardType, eol))
 	if !finalCls {
 		sb.WriteString(indent + unit + "if (!other.canEqual((Object) this)) return false;" + eol)
@@ -1125,7 +1246,9 @@ func generateEqualsAndHashCode(cls *model.ClassDecl, ann *model.Annotation, isFi
 			sb.WriteString(fmt.Sprintf("%s%sif (Double.compare(%s, %s) != 0) return false;%s", indent, unit, lhs, rhs, eol))
 		case isPrimitiveType(f.Type):
 			sb.WriteString(fmt.Sprintf("%s%sif (%s != %s) return false;%s", indent, unit, lhs, rhs, eol))
-		case strings.HasSuffix(f.Type, "[]"):
+		case arrayKind(f.Type) == "primitive1d":
+			sb.WriteString(fmt.Sprintf("%s%sif (!java.util.Arrays.equals(%s, %s)) return false;%s", indent, unit, lhs, rhs, eol))
+		case arrayKind(f.Type) == "object_or_multid":
 			sb.WriteString(fmt.Sprintf("%s%sif (!java.util.Arrays.deepEquals(%s, %s)) return false;%s", indent, unit, lhs, rhs, eol))
 		default:
 			sb.WriteString(fmt.Sprintf("%s%sif (!Objects.equals(%s, %s)) return false;%s", indent, unit, lhs, rhs, eol))
@@ -1160,6 +1283,12 @@ func generateEqualsAndHashCode(cls *model.ClassDecl, ann *model.Annotation, isFi
 		accExpr := "this." + f.Name
 		if !doNotUseGetters && !f.IsStatic() && fieldHasGetter(cls, f, acc) {
 			accExpr = "this." + getterName(f, acc) + "()"
+		}
+		switch arrayKind(f.Type) {
+		case "primitive1d":
+			accExpr = "java.util.Arrays.hashCode(" + accExpr + ")"
+		case "object_or_multid":
+			accExpr = "java.util.Arrays.deepHashCode(" + accExpr + ")"
 		}
 		hashArgs = append(hashArgs, accExpr)
 	}
@@ -1204,8 +1333,10 @@ func generateBuilder(cls *model.ClassDecl, ann *model.Annotation, cfg config.Eff
 	if cls.TypeParams != "" {
 		tpDecl = cls.TypeParams + " "
 	}
-	builderType := builderClassName + cls.TypeParams
-	targetType := cls.Name + cls.TypeParams
+	typeArgs := stripTypeParamBounds(cls.TypeParams)
+	builderDeclType := builderClassName + cls.TypeParams
+	builderType := builderClassName + typeArgs
+	targetType := cls.Name + typeArgs
 	diamond := ""
 	if cls.TypeParams != "" {
 		diamond = "<>"
@@ -1228,7 +1359,7 @@ func generateBuilder(cls *model.ClassDecl, ann *model.Annotation, cfg config.Eff
 			sb.WriteString(indent + "@Generated" + eol)
 		}
 		sb.WriteString(fmt.Sprintf("%s%s%s toBuilder() {%s", indent, formatModifiers(vis, false, false), builderType, eol))
-		sb.WriteString(fmt.Sprintf("%s%sreturn new %s%s()", indent, unit, builderClassName, diamond))
+		sb.WriteString(fmt.Sprintf("%s%sreturn new %s()", indent, unit, builderType))
 		for _, f := range fields {
 			sb.WriteString(fmt.Sprintf(".%s(this.%s)", f.Name, f.Name))
 		}
@@ -1241,7 +1372,7 @@ func generateBuilder(cls *model.ClassDecl, ann *model.Annotation, cfg config.Eff
 	if addGen {
 		sb.WriteString(indent + "@Generated" + eol)
 	}
-	sb.WriteString(fmt.Sprintf("%s%sstatic class %s {%s", indent, formatModifiers(vis, false, false), builderType, eol))
+	sb.WriteString(fmt.Sprintf("%s%sstatic class %s {%s", indent, formatModifiers(vis, false, false), builderDeclType, eol))
 	innerIndent := indent + unit
 
 	// Builder fields
