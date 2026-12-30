@@ -109,13 +109,11 @@ func validateSQLSpan(
 
 	var diags []pluginapi.EditorDiagnostic
 	var resolvedTables []schema.TableEntry
-	allTablesLoaded := !analysis.HasSubquery && len(analysis.SubqueryAliases) == 0
 
 	// 1. Validate referenced tables against live catalog.
 	for _, ref := range analysis.Tables {
 		tbl, found := cache.FindTable(ref.Schema, ref.Table)
 		if !found {
-			allTablesLoaded = false
 			rng := li.RangeFromOffsets(sp.OrigOffset(ref.Start), sp.OrigOffset(ref.End))
 			displayName := ref.Table
 			if ref.Schema != "" {
@@ -131,7 +129,6 @@ func validateSQLSpan(
 			continue
 		}
 		if !tbl.DetailsLoaded {
-			allTablesLoaded = false
 			if onNeedDetails != nil {
 				onNeedDetails(tbl.Schema, tbl.Name)
 			}
@@ -145,18 +142,40 @@ func validateSQLSpan(
 		return diags
 	}
 
+	// Build per-scope resolved tables so UNION branches & subqueries validate strictly within their own scope.
+	type scopeMeta struct {
+		tables    []schema.TableEntry
+		allLoaded bool
+	}
+	scopeMetas := make([]scopeMeta, len(analysis.Scopes))
+	for i := range analysis.Scopes {
+		sc := &analysis.Scopes[i]
+		sm := scopeMeta{
+			allLoaded: !sc.HasSubquery && len(sc.SubqueryAliases) == 0,
+		}
+		for _, ref := range sc.Tables {
+			tbl, found := cache.FindTable(ref.Schema, ref.Table)
+			if !found || !tbl.DetailsLoaded {
+				sm.allLoaded = false
+				continue
+			}
+			sm.tables = append(sm.tables, tbl)
+		}
+		scopeMetas[i] = sm
+	}
+
 	for _, col := range analysis.Columns {
 		if col.Column == "" || col.Column == "*" {
 			continue
 		}
 
-		// Qualified column reference (alias.col or table.col)
+		// Qualified column reference (alias.col or table.col) resolved strictly within col.ScopeID (+ parent scopes for correlated subqueries).
 		if col.Qualifier != "" {
 			q := strings.ToLower(col.Qualifier)
-			if analysis.SubqueryAliases[q] || analysis.CTEs[q] {
+			if analysis.IsSubqueryOrCTEAliasInScope(col.ScopeID, q) {
 				continue
 			}
-			ref, ok := analysis.AliasToTable[q]
+			ref, ok := analysis.ResolveAliasInScope(col.ScopeID, q)
 			if !ok {
 				continue
 			}
@@ -177,26 +196,40 @@ func validateSQLSpan(
 			continue
 		}
 
-		// Unqualified column reference: only validate when every table in scope has loaded details.
-		if !allTablesLoaded {
+		// Unqualified column reference: resolve against visible tables in col.ScopeID (+ parent scopes for correlated subqueries).
+		if col.ScopeID < 0 || col.ScopeID >= len(scopeMetas) {
+			continue
+		}
+		var visibleTables []schema.TableEntry
+		visibleAllLoaded := true
+		for sid := col.ScopeID; sid >= 0 && sid < len(analysis.Scopes); {
+			sm := scopeMetas[sid]
+			if !sm.allLoaded {
+				visibleAllLoaded = false
+				break
+			}
+			visibleTables = append(visibleTables, sm.tables...)
+			sid = analysis.Scopes[sid].ParentID
+		}
+		if !visibleAllLoaded || len(visibleTables) == 0 {
 			continue
 		}
 		if (col.Clause == "ORDER BY" || col.Clause == "GROUP BY" || col.Clause == "HAVING") &&
-			analysis.SelectAliases[strings.ToLower(col.Column)] {
+			analysis.Scopes[col.ScopeID].SelectAliases[strings.ToLower(col.Column)] {
 			continue
 		}
 
 		foundCol := false
-		for i := range resolvedTables {
-			if _, ok := resolvedTables[i].FindColumn(col.Column); ok {
+		for i := range visibleTables {
+			if _, ok := visibleTables[i].FindColumn(col.Column); ok {
 				foundCol = true
 				break
 			}
 		}
 		if !foundCol {
 			tblName := ""
-			if len(resolvedTables) == 1 {
-				tblName = resolvedTables[0].Name
+			if len(visibleTables) == 1 {
+				tblName = visibleTables[0].Name
 			}
 			rng := li.RangeFromOffsets(sp.OrigOffset(col.Start), sp.OrigOffset(col.End))
 			diags = append(diags, pluginapi.EditorDiagnostic{

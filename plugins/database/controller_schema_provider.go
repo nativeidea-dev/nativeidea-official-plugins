@@ -13,14 +13,28 @@ import (
 )
 
 const (
-	schemaProviderID  = "nativeidea.database.schema"
-	maxProviderTables = 2000
+	schemaProviderID        = "nativeidea.database.schema"
+	maxProviderTables       = 2000
+	maxProviderTotalColumns = 20000
 )
 
 // emitSchemaChange notifies the host broker of a schema or connectivity change.
-// MUST be called strictly outside c.mu.
+// MUST be called strictly outside c.mu. Fails closed if WorkspaceInfo() errors or is untrusted.
 func (c *databaseController) emitSchemaChange(kind, dsID, schema, table string) {
 	if c.client == nil || c.isDeactivated() {
+		return
+	}
+	info, err := c.client.WorkspaceInfo()
+	if err != nil || !info.Trusted {
+		c.mu.Lock()
+		c.workspaceTrusted = false
+		c.mu.Unlock()
+		return
+	}
+	c.mu.RLock()
+	trusted := c.workspaceTrusted
+	c.mu.RUnlock()
+	if !trusted {
 		return
 	}
 	rev := c.schemaRev.Add(1)
@@ -52,6 +66,9 @@ func (c *databaseController) handleSchemaProviderRequest(req pluginapi.DatabaseS
 func (c *databaseController) handleProviderListDataSources(req pluginapi.DatabaseSchemaProviderRequest) pluginapi.DatabaseSchemaProviderResponse {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if !c.workspaceTrusted {
+		return pluginapi.DatabaseSchemaProviderResponse{}
+	}
 
 	var out []pluginapi.DatabaseDataSourceInfo
 	for _, ds := range c.dataSources {
@@ -93,6 +110,9 @@ func (c *databaseController) handleProviderListDataSources(req pluginapi.Databas
 func (c *databaseController) handleProviderListTables(req pluginapi.DatabaseSchemaProviderRequest) pluginapi.DatabaseSchemaProviderResponse {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if !c.workspaceTrusted {
+		return pluginapi.DatabaseSchemaProviderResponse{}
+	}
 
 	ds, ok := c.resolveProviderDataSourceLocked(req.DataSourceID)
 	if !ok {
@@ -112,6 +132,8 @@ func (c *databaseController) handleProviderListTables(req pluginapi.DatabaseSche
 	filterSchema := strings.TrimSpace(req.Schema)
 	schemas := make([]pluginapi.DatabaseSchemaSummary, 0, len(cat.Schemas))
 	var tables []pluginapi.DatabaseTableSummary
+	totalColumns := 0
+	columnsBudgetExhausted := false
 
 	for _, sc := range cat.Schemas {
 		schemas = append(schemas, pluginapi.DatabaseSchemaSummary{
@@ -143,12 +165,18 @@ func (c *databaseController) handleProviderListTables(req pluginapi.DatabaseSche
 				RowEstimate:   tbl.RowEstimate,
 				DetailsLoaded: tbl.DetailsLoaded,
 			}
-			if req.IncludeColumns && tbl.DetailsLoaded {
-				summary.Columns = toProviderColumns(tbl.Columns)
+			if req.IncludeColumns && tbl.DetailsLoaded && !columnsBudgetExhausted {
+				if totalColumns+len(tbl.Columns) <= maxProviderTotalColumns {
+					summary.Columns = toProviderColumns(tbl.Columns)
+					totalColumns += len(tbl.Columns)
+				} else {
+					columnsBudgetExhausted = true
+					resp.Truncated = true
+				}
 			}
 			tables = append(tables, summary)
 		}
-		if resp.Truncated {
+		if resp.Truncated && len(tables) >= maxProviderTables {
 			break
 		}
 	}
@@ -160,6 +188,10 @@ func (c *databaseController) handleProviderListTables(req pluginapi.DatabaseSche
 
 func (c *databaseController) handleProviderDescribeTable(req pluginapi.DatabaseSchemaProviderRequest) pluginapi.DatabaseSchemaProviderResponse {
 	c.mu.RLock()
+	if !c.workspaceTrusted {
+		c.mu.RUnlock()
+		return pluginapi.DatabaseSchemaProviderResponse{}
+	}
 	ds, ok := c.resolveProviderDataSourceLocked(req.DataSourceID)
 	if !ok {
 		c.mu.RUnlock()
@@ -357,6 +389,11 @@ func sqliteBaseName(rawPath string) string {
 	if p == "" {
 		return ""
 	}
+	// Strip URI query parameters and fragments (e.g. "file:/path/app.db?mode=ro").
+	if idx := strings.IndexAny(p, "?#"); idx >= 0 {
+		p = p[:idx]
+	}
+	p = strings.TrimPrefix(p, "file:")
 	// Normalize Windows separators too so full OS paths are never leaked cross-platform.
 	p = strings.ReplaceAll(p, "\\", "/")
 	base := filepath.Base(p)

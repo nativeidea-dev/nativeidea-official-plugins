@@ -20,12 +20,13 @@ import (
 type mockHost struct {
 	mu sync.Mutex
 
-	projectRoot string
-	trusted     bool
-	files       map[string]string
-	settings    map[string]any
-	openDocs    []pluginapi.WorkspaceDocumentInfo
-	activeDoc   *pluginapi.EditorDocumentSnapshot
+	projectRoot      string
+	trusted          bool
+	workspaceInfoErr error
+	files            map[string]string
+	settings         map[string]any
+	openDocs         []pluginapi.WorkspaceDocumentInfo
+	activeDoc        *pluginapi.EditorDocumentSnapshot
 
 	nextHandle pluginapi.Handle
 	actions    map[string]pluginapi.CallbackHandler
@@ -280,6 +281,9 @@ func (h *mockHost) InvokeHost(service, method string, payload []byte, cb plugina
 			h.wsEventCB = cb
 			return handle, nil, nil
 		case pluginapi.MethodWorkspaceInfo:
+			if h.workspaceInfoErr != nil {
+				return handle, nil, h.workspaceInfoErr
+			}
 			out, _ := json.Marshal(pluginapi.WorkspaceInfoResponse{
 				HasProject:    h.projectRoot != "",
 				ProjectRoot:   h.projectRoot,

@@ -26,6 +26,7 @@ type mockHost struct {
 	mu sync.Mutex
 
 	workspaceInfo      pluginapi.WorkspaceInfoResponse
+	workspaceInfoErr   error
 	settings           map[string]any
 	secrets            map[string]string
 	secretsAvail       bool
@@ -124,6 +125,9 @@ func (h *mockHost) InvokeHost(service, method string, payload []byte, cb plugina
 	case pluginapi.ServiceWorkspace:
 		switch method {
 		case pluginapi.MethodWorkspaceInfo:
+			if h.workspaceInfoErr != nil {
+				return 0, nil, h.workspaceInfoErr
+			}
 			raw, _ := json.Marshal(h.workspaceInfo)
 			return 0, raw, nil
 		case pluginapi.MethodWorkspaceSubscribeEvents:

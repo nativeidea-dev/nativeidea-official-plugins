@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -178,7 +180,7 @@ func TestSchemaProviderFetchIfMissingCoalescingAndRestrictedMode(t *testing.T) {
 		t.Fatalf("expected tables in catalog")
 	}
 
-	// Verify Restricted Mode blocks FetchIfMissing (never triggers background introspection).
+	// Verify Restricted Mode fails closed on describe_table (never exposes table or queues FetchIfMissing).
 	c.mu.Lock()
 	c.workspaceTrusted = false
 	c.mu.Unlock()
@@ -188,8 +190,8 @@ func TestSchemaProviderFetchIfMissingCoalescingAndRestrictedMode(t *testing.T) {
 		Table:          "users",
 		FetchIfMissing: true,
 	})
-	if !untrustedResp.Found || untrustedResp.DetailsLoaded || untrustedResp.Loading {
-		t.Fatalf("untrusted workspace must not queue FetchIfMissing: %+v", untrustedResp)
+	if untrustedResp.Found || untrustedResp.DetailsLoaded || untrustedResp.Loading || untrustedResp.Table != nil {
+		t.Fatalf("untrusted workspace must fail closed on describe_table: %+v", untrustedResp)
 	}
 
 	// Re-enable trust and fire multiple concurrent DescribeTable(FetchIfMissing: true) calls to verify coalescing.
@@ -403,6 +405,158 @@ func TestSchemaProviderActiveChangeAndDeleteEvents(t *testing.T) {
 	}
 	if !foundRemoved {
 		t.Fatalf("expected datasource_removed for ds2, got %+v", events)
+	}
+}
+
+func TestSchemaProviderFailClosedRestrictedModeAndWorkspaceInfoError(t *testing.T) {
+	dir := t.TempDir()
+	dbFile := createTestSQLiteDB(t)
+	h := newMockHost(true, dir)
+	c := newDatabaseController(pluginapi.NewClient(h), pluginapi.InitConfig{
+		DataDir:  filepath.Join(dir, "data"),
+		CacheDir: filepath.Join(dir, "cache"),
+	})
+	if err := c.activate(); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	defer c.deactivate()
+
+	c.mu.Lock()
+	c.dataSources = []model.DataSourceConfig{{
+		ID:       "ds1",
+		Name:     "SQLite",
+		Engine:   model.EngineSQLite,
+		FilePath: dbFile,
+	}}
+	c.activeDSID = "ds1"
+	c.mu.Unlock()
+
+	// Connect and eagerly load table details while trusted.
+	c.introspectDataSource(context.Background(), "ds1", true)
+	c.introspectTableDetails(context.Background(), "ds1", "main", "users")
+
+	// 1. Switch to Restricted Mode (Trusted == false): all 3 read ops and emitSchemaChange must fail closed.
+	h.mu.Lock()
+	h.workspaceInfo.Trusted = false
+	h.schemaChanges = nil
+	h.mu.Unlock()
+	c.mu.Lock()
+	c.workspaceTrusted = false
+	c.mu.Unlock()
+
+	if resp := h.invokeSchemaProvider(t, pluginapi.DatabaseSchemaProviderRequest{Op: pluginapi.DatabaseProviderOpListDataSources}); len(resp.DataSources) != 0 {
+		t.Fatalf("untrusted list_data_sources must return 0 data sources, got %+v", resp.DataSources)
+	}
+	if resp := h.invokeSchemaProvider(t, pluginapi.DatabaseSchemaProviderRequest{Op: pluginapi.DatabaseProviderOpListTables, DataSourceID: "ds1", IncludeColumns: true}); len(resp.Tables) != 0 || len(resp.Schemas) != 0 {
+		t.Fatalf("untrusted list_tables must return 0 tables/schemas, got %+v", resp)
+	}
+	if resp := h.invokeSchemaProvider(t, pluginapi.DatabaseSchemaProviderRequest{Op: pluginapi.DatabaseProviderOpDescribeTable, DataSourceID: "ds1", Table: "users", FetchIfMissing: true}); resp.Found || resp.DetailsLoaded || resp.Loading || resp.Table != nil {
+		t.Fatalf("untrusted describe_table must fail closed even for cached tables, got %+v", resp)
+	}
+	c.emitSchemaChange(pluginapi.DatabaseEventSchemaUpdated, "ds1", "", "")
+	if evs := h.snapshotSchemaChanges(); len(evs) != 0 {
+		t.Fatalf("untrusted emitSchemaChange must emit 0 events, got %+v", evs)
+	}
+
+	// 2. Restore trust, then simulate WorkspaceInfo() returning an error during emitSchemaChange.
+	h.mu.Lock()
+	h.workspaceInfo.Trusted = true
+	h.workspaceInfoErr = errors.New("host workspace ipc error")
+	h.schemaChanges = nil
+	h.mu.Unlock()
+	c.mu.Lock()
+	c.workspaceTrusted = true
+	c.mu.Unlock()
+
+	c.emitSchemaChange(pluginapi.DatabaseEventSchemaUpdated, "ds1", "", "")
+	if evs := h.snapshotSchemaChanges(); len(evs) != 0 {
+		t.Fatalf("emitSchemaChange on WorkspaceInfo error must emit 0 events, got %+v", evs)
+	}
+	// Trust must have been cleared to false so subsequent provider reads also fail closed.
+	if resp := h.invokeSchemaProvider(t, pluginapi.DatabaseSchemaProviderRequest{Op: pluginapi.DatabaseProviderOpListDataSources}); len(resp.DataSources) != 0 {
+		t.Fatalf("expected fail-closed list_data_sources after WorkspaceInfo error, got %+v", resp.DataSources)
+	}
+	if resp := h.invokeSchemaProvider(t, pluginapi.DatabaseSchemaProviderRequest{Op: pluginapi.DatabaseProviderOpDescribeTable, DataSourceID: "ds1", Table: "users"}); resp.Found || resp.Table != nil {
+		t.Fatalf("expected fail-closed describe_table after WorkspaceInfo error, got %+v", resp)
+	}
+}
+
+func TestSchemaProviderSQLiteURIQueryStrippingAndColumnBudget(t *testing.T) {
+	dir := t.TempDir()
+	h := newMockHost(true, dir)
+	c := newDatabaseController(pluginapi.NewClient(h), pluginapi.InitConfig{
+		DataDir:  filepath.Join(dir, "data"),
+		CacheDir: filepath.Join(dir, "cache"),
+	})
+	if err := c.activate(); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	defer c.deactivate()
+
+	// Verify URI query parameters and file: scheme are stripped from SQLite Database basename.
+	if got := sqliteBaseName("file:/secret/folder/prod.sqlite?mode=ro&cache=shared"); got != "prod.sqlite" {
+		t.Fatalf("sqliteBaseName URI = %q, want %q", got, "prod.sqlite")
+	}
+	if got := sqliteBaseName(`C:\Private\db\local.db?mode=rw#frag`); got != "local.db" {
+		t.Fatalf("sqliteBaseName Windows URI = %q, want %q", got, "local.db")
+	}
+
+	// Build a large schema exceeding maxProviderTotalColumns to verify total-columns budget cap.
+	cols := make([]model.ColumnInfo, 100)
+	for i := range cols {
+		cols[i] = model.ColumnInfo{Name: fmt.Sprintf("col_%d", i), DataType: "VARCHAR(64)", Ordinal: i + 1}
+	}
+	tables := make([]model.TableInfo, 250) // 250 * 100 = 25,000 > 20,000 budget
+	for i := range tables {
+		tables[i] = model.TableInfo{
+			Schema:        "public",
+			Name:          fmt.Sprintf("tbl_%d", i),
+			Kind:          model.TableKindTable,
+			DetailsLoaded: true,
+			Columns:       cols,
+		}
+	}
+
+	c.mu.Lock()
+	c.dataSources = []model.DataSourceConfig{{
+		ID:       "ds-big",
+		Name:     "Big SQLite",
+		Engine:   model.EngineSQLite,
+		FilePath: "file:/secret/dir/big.sqlite?mode=ro",
+	}}
+	c.activeDSID = "ds-big"
+	c.statuses["ds-big"] = ui.DataSourceStatus{Connected: true}
+	c.catalogs["ds-big"] = &model.SchemaCatalog{
+		DataSourceID: "ds-big",
+		Engine:       model.EngineSQLite,
+		Schemas:      []model.SchemaInfo{{Name: "public", IsDefault: true, Tables: tables}},
+	}
+	c.mu.Unlock()
+
+	dsResp := h.invokeSchemaProvider(t, pluginapi.DatabaseSchemaProviderRequest{
+		Op: pluginapi.DatabaseProviderOpListDataSources,
+	})
+	if len(dsResp.DataSources) != 1 || dsResp.DataSources[0].Database != "big.sqlite" {
+		t.Fatalf("unexpected sanitized SQLite URI database name: %+v", dsResp.DataSources)
+	}
+
+	tblResp := h.invokeSchemaProvider(t, pluginapi.DatabaseSchemaProviderRequest{
+		Op:             pluginapi.DatabaseProviderOpListTables,
+		DataSourceID:   "ds-big",
+		IncludeColumns: true,
+	})
+	if !tblResp.Truncated {
+		t.Fatal("expected Truncated=true when total columns exceed budget")
+	}
+	totalReturnedCols := 0
+	for _, tbl := range tblResp.Tables {
+		totalReturnedCols += len(tbl.Columns)
+	}
+	if totalReturnedCols > maxProviderTotalColumns {
+		t.Fatalf("returned %d columns, exceeding cap %d", totalReturnedCols, maxProviderTotalColumns)
+	}
+	if totalReturnedCols == 0 {
+		t.Fatal("expected columns up to budget cap to still be included")
 	}
 }
 

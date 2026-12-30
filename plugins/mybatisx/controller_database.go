@@ -36,6 +36,62 @@ type dbGenDialogState struct {
 	previewTable   *pluginapi.DatabaseTableSchema
 }
 
+func cloneDatabaseTableSchema(tbl *pluginapi.DatabaseTableSchema) *pluginapi.DatabaseTableSchema {
+	if tbl == nil {
+		return nil
+	}
+	cp := *tbl
+	cp.Columns = append([]pluginapi.DatabaseColumnInfo(nil), tbl.Columns...)
+	if len(tbl.Indexes) > 0 {
+		cp.Indexes = make([]pluginapi.DatabaseIndexInfo, len(tbl.Indexes))
+		for i, idx := range tbl.Indexes {
+			idx.Columns = append([]string(nil), idx.Columns...)
+			cp.Indexes[i] = idx
+		}
+	}
+	if len(tbl.ForeignKeys) > 0 {
+		cp.ForeignKeys = make([]pluginapi.DatabaseForeignKeyInfo, len(tbl.ForeignKeys))
+		for i, fk := range tbl.ForeignKeys {
+			fk.Columns = append([]string(nil), fk.Columns...)
+			fk.RefColumns = append([]string(nil), fk.RefColumns...)
+			cp.ForeignKeys[i] = fk
+		}
+	}
+	return &cp
+}
+
+func (s *dbGenDialogState) clone() *dbGenDialogState {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	cp.dataSources = append([]pluginapi.DatabaseDataSourceInfo(nil), s.dataSources...)
+	if s.dsByOption != nil {
+		cp.dsByOption = make(map[string]pluginapi.DatabaseDataSourceInfo, len(s.dsByOption))
+		for k, v := range s.dsByOption {
+			cp.dsByOption[k] = v
+		}
+	}
+	cp.tableOptions = append([]string(nil), s.tableOptions...)
+	cp.previewTable = cloneDatabaseTableSchema(s.previewTable)
+	return &cp
+}
+
+// verifyWorkspaceTrusted re-verifies workspace trust authoritatively via WorkspaceInfo().
+// Fails closed if WorkspaceInfo() returns an error or reports an untrusted/missing workspace.
+func (c *mybatisxController) verifyWorkspaceTrusted() bool {
+	if !c.store.Trusted() {
+		return false
+	}
+	info, err := c.client.WorkspaceInfo()
+	if err != nil || !info.HasProject || !info.Trusted {
+		c.store.SetTrusted(false)
+		c.schemaCache.Clear()
+		return false
+	}
+	return true
+}
+
 func (c *mybatisxController) handleDatabaseSchemaEvent(ev pluginapi.DatabaseSchemaChangeEvent) error {
 	if !c.store.Trusted() {
 		c.schemaCache.Clear()
@@ -68,7 +124,7 @@ func (c *mybatisxController) handleDatabaseSchemaEvent(ev pluginapi.DatabaseSche
 func (c *mybatisxController) handleGenerateFromDatabaseAction(ev pluginapi.ActionInvokeEvent) (pluginapi.ActionInvokeResult, error) {
 	settings := c.currentSettings()
 	msg := i18n.New(settings.Locale)
-	if !c.store.Trusted() {
+	if !c.verifyWorkspaceTrusted() {
 		_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
 			Title:    mybatisxPluginName,
 			Body:     msg.NotifyRestrictedMode(),
@@ -154,14 +210,14 @@ func (c *mybatisxController) handleGenerateFromDatabaseAction(ev pluginapi.Actio
 
 	state := &dbGenDialogState{
 		open:           true,
-		dataSources:    dsResp.DataSources,
+		dataSources:    append([]pluginapi.DatabaseDataSourceInfo(nil), dsResp.DataSources...),
 		dsByOption:     dsByOpt,
 		selectedDSID:   chosenDS.ID,
 		selectedEngine: chosenDS.Engine,
 		selectedSchema: selSchema,
 		selectedTable:  selTable,
-		tableOptions:   tableOpts,
-		previewTable:   previewTable,
+		tableOptions:   append([]string(nil), tableOpts...),
+		previewTable:   cloneDatabaseTableSchema(previewTable),
 	}
 	c.mu.Lock()
 	c.dbDialog = state
@@ -243,7 +299,7 @@ func (c *mybatisxController) handleGenerateFromDatabaseDialogResult(res pluginap
 	}
 
 	c.mu.RLock()
-	st := c.dbDialog
+	st := c.dbDialog.clone()
 	c.mu.RUnlock()
 
 	dsID, engine := c.resolveDialogDataSource(st, res.Values)
@@ -321,7 +377,7 @@ func (c *mybatisxController) handleGenerateFromDatabaseDialogResult(res pluginap
 			c.dbDialog.selectedEngine = engine
 			c.dbDialog.selectedSchema = selSchema
 			c.dbDialog.selectedTable = selTable
-			c.dbDialog.previewTable = preview
+			c.dbDialog.previewTable = cloneDatabaseTableSchema(preview)
 		}
 		c.mu.Unlock()
 
@@ -339,8 +395,8 @@ func (c *mybatisxController) handleGenerateFromDatabaseDialogResult(res pluginap
 		return nil
 	}
 
-	// Strictly fail-closed in Restricted Mode on write actions.
-	if !c.store.Trusted() {
+	// Strictly fail-closed in Restricted Mode (re-verifying authoritative WorkspaceInfo() before writes).
+	if !c.verifyWorkspaceTrusted() {
 		c.mu.Lock()
 		c.dbDialog = nil
 		c.mu.Unlock()
@@ -397,7 +453,19 @@ func (c *mybatisxController) handleGenerateFromDatabaseDialogResult(res pluginap
 	}
 
 	opts := generator.OptionsFromDialogValues(res.Values, false)
-	editReq, count, buildErr := generator.BuildWorkspaceEdit([]generator.TableMeta{tableMeta}, opts, c.store.Trusted())
+	// Final write-time trust re-verification immediately before applying workspace edits.
+	if !c.verifyWorkspaceTrusted() {
+		c.mu.Lock()
+		c.dbDialog = nil
+		c.mu.Unlock()
+		_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
+			Title:    mybatisxPluginName,
+			Body:     msg.NotifyRestrictedMode(),
+			Severity: pluginapi.SeverityWarning,
+		})
+		return nil
+	}
+	editReq, count, buildErr := generator.BuildWorkspaceEdit([]generator.TableMeta{tableMeta}, opts, true)
 	if buildErr != nil {
 		_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
 			Title:    mybatisxPluginName,
@@ -488,7 +556,7 @@ func (c *mybatisxController) refreshOpenDBGenDialogIfMatching(dsID, schemaName, 
 
 	c.mu.Lock()
 	if c.dbDialog != nil && c.dbDialog.open {
-		c.dbDialog.previewTable = desc.Table
+		c.dbDialog.previewTable = cloneDatabaseTableSchema(desc.Table)
 		if desc.Engine != "" {
 			c.dbDialog.selectedEngine = desc.Engine
 			targetEngine = desc.Engine

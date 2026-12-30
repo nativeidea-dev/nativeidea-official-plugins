@@ -5,10 +5,12 @@ import (
 	"database/sql"
 	sqldriver "database/sql/driver"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -224,9 +226,11 @@ func (r *fakeSQLRows) Next(dest []sqldriver.Value) error {
 	return nil
 }
 
+var fakeMySQLDriverSeq atomic.Int64
+
 func TestMySQLSessionReadOnlyKillQueryAndDDL(t *testing.T) {
 	state := &fakeMySQLState{connID: 4242}
-	driverName := "fake_mysql_test_driver"
+	driverName := fmt.Sprintf("fake_mysql_test_driver_%d", fakeMySQLDriverSeq.Add(1))
 	sql.Register(driverName, &fakeMySQLDriver{state: state})
 
 	db, err := sql.Open(driverName, "")

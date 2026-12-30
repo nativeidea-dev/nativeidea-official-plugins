@@ -189,9 +189,16 @@ func completeSQLInSpan(
 	}
 
 	// Case 1: Qualified completion (alias.col | table.col | schema.table)
+	curScope := analysis.ScopeAtOffset(cleanOff)
 	if qualifier != "" {
 		lq := strings.ToLower(qualifier)
-		if ref, ok := analysis.AliasToTable[lq]; ok {
+		if curScope != nil {
+			if ref, ok := analysis.ResolveAliasInScope(curScope.ID, lq); ok {
+				if tbl := lookupTable(ref.Schema, ref.Table); tbl != nil {
+					return buildColumnItems(tbl.Columns, pl, rr, "0_")
+				}
+			}
+		} else if ref, ok := analysis.AliasToTable[lq]; ok {
 			if tbl := lookupTable(ref.Schema, ref.Table); tbl != nil {
 				return buildColumnItems(tbl.Columns, pl, rr, "0_")
 			}
@@ -227,7 +234,11 @@ func completeSQLInSpan(
 	if isColumnCompletionPosition(prevTok, activeClause) {
 		var scoped []sqlColSource
 		seenTable := make(map[string]bool)
-		for _, ref := range analysis.Tables {
+		scopeTables := analysis.Tables
+		if curScope != nil && len(curScope.Tables) > 0 {
+			scopeTables = curScope.Tables
+		}
+		for _, ref := range scopeTables {
 			if tbl := lookupTable(ref.Schema, ref.Table); tbl != nil {
 				key := strings.ToLower(tbl.Schema + "." + tbl.Name)
 				if seenTable[key] {

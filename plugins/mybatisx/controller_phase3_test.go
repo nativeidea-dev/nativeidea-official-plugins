@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/nativeidea-dev/nativeidea-plugin-sdk/pkg/pluginapi"
@@ -617,5 +619,255 @@ interface KtUserMapper {
 	})
 	if ctrl.schemaCache.HasLiveSchema() {
 		t.Fatal("expected live schema cache cleared on provider_removed")
+	}
+}
+
+func TestPhase3XMLEntitiesUnionScopeCaseEndForUpdateAndAnnotationQuoteBoundary(t *testing.T) {
+	files := map[string]string{
+		"src/main/java/com/example/mapper/OrderUserMapper.java": `package com.example.mapper;
+import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Select;
+
+@Mapper
+public interface OrderUserMapper {
+    Object findComplex();
+    Object findUnion();
+
+    @Select("SELECT t_user.")
+    Object dotBeforeQuote();
+
+    @Select("SELECT * FROM t_")
+    Object tableBeforeQuote();
+}
+`,
+		"src/main/resources/mapper/OrderUserMapper.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="com.example.mapper.OrderUserMapper">
+    <select id="findComplex" resultType="map">
+        SELECT
+            CASE WHEN u.status &gt;= 1 THEN 'ok' ELSE 'off' END status_label,
+            EXTRACT(YEAR FROM u.created_at) AS yr,
+            u.after_extract_bad
+        FROM t_user u
+        WHERE u.status &gt;= 1 AND u.id &lt; 100 AND u.id &amp; 1 = 1 AND u.id &#60; 200 AND u.id &#62; 0 AND u.bogus_after_entity = 1
+        ORDER BY status_label
+        FOR UPDATE OF t_user NOWAIT
+    </select>
+
+    <select id="findUnion" resultType="map">
+        SELECT t.user_name FROM t_user t
+        UNION ALL
+        SELECT t.order_no FROM t_order t
+    </select>
+</mapper>
+`,
+	}
+
+	h := newMockHost("/workspace/demo", true, files)
+	h.openDocs = []pluginapi.WorkspaceDocumentInfo{
+		{Path: "src/main/resources/mapper/OrderUserMapper.xml", LanguageID: "xml"},
+	}
+	h.seedConnectedSQLCatalog(true)
+	// Add t_order table with order_no column so UNION ALL alias reuse can be validated.
+	orderCols := []pluginapi.DatabaseColumnInfo{
+		{Name: "id", DataType: "BIGINT", PrimaryKey: true},
+		{Name: "order_no", DataType: "VARCHAR(64)"},
+	}
+	h.mu.Lock()
+	tblResp := h.dbTablesByDS["ds-mysql"]
+	tblResp.Tables = append(tblResp.Tables, pluginapi.DatabaseTableSummary{
+		Schema:        "appdb",
+		Name:          "t_order",
+		Kind:          pluginapi.DatabaseTableKindTable,
+		DetailsLoaded: true,
+		Columns:       orderCols,
+	})
+	h.dbTablesByDS["ds-mysql"] = tblResp
+	h.dbDetailsByKey["ds-mysql:t_order"] = &pluginapi.DatabaseTableSchema{
+		Schema:        "appdb",
+		Name:          "t_order",
+		Kind:          pluginapi.DatabaseTableKindTable,
+		DetailsLoaded: true,
+		Columns:       orderCols,
+	}
+	h.mu.Unlock()
+
+	ctrl := newMybatisXController(pluginapi.NewClient(h))
+	if err := ctrl.activate(); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	defer ctrl.deactivate()
+
+	// 1. Validate XML diagnostics: ONLY after_extract_bad and bogus_after_entity should be flagged!
+	// Zero false positives on &gt;, &lt;, &amp;, &#60;, &#62;, CASE...END status_label, FOR UPDATE OF t_user NOWAIT, or UNION ALL alias reuse!
+	xmlDiags := h.diagnostics["src/main/resources/mapper/OrderUserMapper.xml"]
+	var badCols []pluginapi.EditorDiagnostic
+	for _, d := range xmlDiags {
+		if d.Code == diagnostics.CodeUnknownTable {
+			t.Fatalf("unexpected unknown_table diagnostic: %+v", d)
+		}
+		if d.Code == diagnostics.CodeUnknownColumn {
+			badCols = append(badCols, d)
+		}
+	}
+	if len(badCols) != 2 {
+		t.Fatalf("expected exactly 2 unknown_column diagnostics (after_extract_bad, bogus_after_entity), got %+v", badCols)
+	}
+
+	// Verify exact column range on bogus_after_entity on line 8 (after multiple XML entities).
+	xmlLines := strings.Split(files["src/main/resources/mapper/OrderUserMapper.xml"], "\n")
+	for _, d := range badCols {
+		if strings.Contains(d.Message, "bogus_after_entity") {
+			ln := xmlLines[d.Range.Start.Line]
+			gotSpan := ln[d.Range.Start.Column:d.Range.End.Column]
+			if gotSpan != "bogus_after_entity" {
+				t.Fatalf("exact diagnostic range drift after XML entities: got %q, want %q", gotSpan, "bogus_after_entity")
+			}
+		}
+	}
+
+	// 2. Annotation completion right before closing quote: @Select("SELECT t_user.|")
+	javaSrc := files["src/main/java/com/example/mapper/OrderUserMapper.java"]
+	dotLine := 9
+	dotCol := strings.Index(strings.Split(javaSrc, "\n")[dotLine], `")`)
+	resp, err := ctrl.handleCompletion(pluginapi.CompletionProviderRequest{
+		Path:       "src/main/java/com/example/mapper/OrderUserMapper.java",
+		LanguageID: "java",
+		Text:       javaSrc,
+		Line:       dotLine,
+		Column:     dotCol,
+	})
+	if err != nil {
+		t.Fatalf("dot before quote completion error: %v", err)
+	}
+	if !hasCompletionLabel(resp.Items, "user_name") || !hasCompletionLabel(resp.Items, "email") {
+		t.Fatalf("expected live columns for @Select(\"SELECT t_user.|\"), got %+v", resp.Items)
+	}
+
+	// 3. Annotation table completion right before closing quote: @Select("SELECT * FROM t_|")
+	tblLine := 12
+	tblLineText := strings.Split(javaSrc, "\n")[tblLine]
+	tblCol := strings.Index(tblLineText, `")`)
+	resp2, err := ctrl.handleCompletion(pluginapi.CompletionProviderRequest{
+		Path:       "src/main/java/com/example/mapper/OrderUserMapper.java",
+		LanguageID: "java",
+		Text:       javaSrc,
+		Line:       tblLine,
+		Column:     tblCol,
+	})
+	if err != nil {
+		t.Fatalf("table before quote completion error: %v", err)
+	}
+	foundUserTbl := false
+	for _, it := range resp2.Items {
+		if it.Label == "t_user" {
+			foundUserTbl = true
+			if it.ReplaceRange == nil {
+				t.Fatal("expected ReplaceRange on t_user completion")
+			}
+			replaced := tblLineText[it.ReplaceRange.Start.Column:it.ReplaceRange.End.Column]
+			if replaced != "t_" {
+				t.Fatalf("ReplaceRange covered %q, want %q", replaced, "t_")
+			}
+		}
+	}
+	if !foundUserTbl {
+		t.Fatalf("expected t_user completion before closing quote, got %+v", resp2.Items)
+	}
+}
+
+func TestPhase3ConcurrentDBDialogResultAndRefreshRaceFree(t *testing.T) {
+	files := sampleSpringMyBatisProject()
+	h := newMockHost("/workspace/demo", true, files)
+	h.seedConnectedSQLCatalog(true)
+
+	ctrl := newMybatisXController(pluginapi.NewClient(h))
+	if err := ctrl.activate(); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	defer ctrl.deactivate()
+
+	res, err := ctrl.handleGenerateFromDatabaseAction(pluginapi.ActionInvokeEvent{
+		ActionID: actionGenerateFromDatabase,
+	})
+	if err != nil || !res.OK {
+		t.Fatalf("open dialog failed: %+v err=%v", res, err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = ctrl.handleGenerateFromDatabaseDialogResult(pluginapi.ModalDialogResult{
+				DialogID: generator.DialogIDFromDatabase,
+				ButtonID: generator.DialogBtnLoadTable,
+				Values: map[string]any{
+					"data_source": "ds-mysql",
+					"table":       "appdb.t_user",
+				},
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			ctrl.refreshOpenDBGenDialogIfMatching("ds-mysql", "appdb", "t_user")
+		}()
+	}
+	wg.Wait()
+}
+
+func TestPhase3GenerateFromDatabaseWriteTimeTrustRevocationAndError(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		revokeTrust bool
+		wsInfoErr   error
+	}{
+		{name: "trust_revoked_before_write", revokeTrust: true},
+		{name: "workspace_info_error_before_write", wsInfoErr: errors.New("ipc disconnected")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := sampleSpringMyBatisProject()
+			h := newMockHost("/workspace/demo", true, files)
+			h.seedConnectedSQLCatalog(true)
+
+			ctrl := newMybatisXController(pluginapi.NewClient(h))
+			if err := ctrl.activate(); err != nil {
+				t.Fatalf("activate: %v", err)
+			}
+			defer ctrl.deactivate()
+
+			res, err := ctrl.handleGenerateFromDatabaseAction(pluginapi.ActionInvokeEvent{
+				ActionID: actionGenerateFromDatabase,
+			})
+			if err != nil || !res.OK {
+				t.Fatalf("open dialog failed: %+v err=%v", res, err)
+			}
+
+			// Mutate host trust / inject WorkspaceInfo error AFTER dialog opened but BEFORE clicking Generate!
+			h.mu.Lock()
+			if tc.revokeTrust {
+				h.trusted = false
+			}
+			h.workspaceInfoErr = tc.wsInfoErr
+			h.appliedEdit = nil
+			h.mu.Unlock()
+
+			cb := h.dialogCB[generator.DialogIDFromDatabase]
+			submitPayload, _ := json.Marshal(pluginapi.ModalDialogResult{
+				DialogID: generator.DialogIDFromDatabase,
+				ButtonID: generator.DialogBtnGenerate,
+				Values: map[string]any{
+					"data_source":  "ds-mysql",
+					"table":        "appdb.t_user",
+					"template":     generator.TemplateMyBatisPlus3,
+					"base_package": "com.example.gen",
+				},
+			})
+			if _, err := cb(submitPayload); err != nil {
+				t.Fatalf("modal submit error: %v", err)
+			}
+			if len(h.appliedEdit) != 0 {
+				t.Fatalf("expected 0 ApplyWorkspaceEdit calls when write-time trust check fails, got %d", len(h.appliedEdit))
+			}
+		})
 	}
 }
