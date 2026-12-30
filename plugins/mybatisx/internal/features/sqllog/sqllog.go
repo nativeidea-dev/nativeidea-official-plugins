@@ -5,34 +5,15 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
-
-	"github.com/nativeidea-dev/nativeidea-plugin-sdk/pkg/pluginapi"
-
-	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/i18n"
 )
 
 const (
-	ToolWindowID = "nativeidea.mybatisx.sqlLog"
-
-	ViewActionFilter              = "mybatisx.sqllog.filter"
-	ViewActionClearFilter         = "mybatisx.sqllog.clearFilter"
-	ViewActionPaste               = "mybatisx.sqllog.paste"
-	ViewActionFromClipboard       = "mybatisx.sqllog.fromClipboard"
-	ViewActionCopyLatest          = "mybatisx.sqllog.copyLatest"
-	ViewActionCopyEntry           = "mybatisx.sqllog.copyEntry"
-	ViewActionOpenLatestInConsole = "mybatisx.sqllog.openLatestInConsole"
-	ViewActionOpenEntryInConsole  = "mybatisx.sqllog.openEntryInConsole"
-	ViewActionClear               = "mybatisx.sqllog.clear"
-
-	defaultMaxEntries     = 500
-	defaultMaxParams      = 1000
-	defaultMaxParamRunes  = 2048
-	defaultMaxLineBufSize = 256 * 1024
-	maxPendingMapEntries  = 256
-	maxLastKeyEntries     = 512
-	maxLineBufferEntries  = 64
+	defaultMaxEntries    = 500
+	defaultMaxParams     = 1000
+	defaultMaxParamRunes = 2048
+	maxPendingMapEntries = 256
+	maxLastKeyEntries    = 512
 )
 
 // ParamToken represents one parsed MyBatis log parameter value and its declared Java type.
@@ -69,126 +50,50 @@ type pendingSQL struct {
 	ts         time.Time
 }
 
-// Manager captures streaming Run/Test logs, pairs Preparing/Parameters/Total/Updates
-// across concurrent threads/sessions, and renders the native SQL Log tool window.
-type Manager struct {
-	mu                 sync.Mutex
-	maxEntries         int
-	maxParams          int
-	nextSeq            int
-	filter             string
-	hasDatabaseConsole bool
-	entries            []Entry
-	lineBuffers        map[string]string
-	pending            map[string]*pendingSQL // key: session|thread|logger
-	lastEntryKey       map[string]string      // key: session|thread|logger -> entry ID (for Total/Updates)
+type logParser struct {
+	maxEntries   int
+	maxParams    int
+	nextSeq      int
+	entries      []Entry
+	pending      map[string]*pendingSQL // key: session|thread|logger
+	lastEntryKey map[string]string      // key: session|thread|logger -> entry ID (for Total/Updates)
 }
 
-// NewManager creates an initialized SQL Log manager.
-func NewManager() *Manager {
-	return &Manager{
+func newLogParser() *logParser {
+	return &logParser{
 		maxEntries:   defaultMaxEntries,
 		maxParams:    defaultMaxParams,
-		lineBuffers:  make(map[string]string),
 		pending:      make(map[string]*pendingSQL),
 		lastEntryKey: make(map[string]string),
 	}
 }
 
-// FeedOutput ingests a streaming Run/Test console output chunk.
-// Returns true if entries were added or updated (e.g. Total/Updates attached).
-func (m *Manager) FeedOutput(ev pluginapi.RunOutputEvent) bool {
-	if ev.Text == "" {
-		return false
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	bufKey := ev.SessionID + "|" + ev.Stream
-	combined := m.lineBuffers[bufKey] + ev.Text
-
-	ts := time.Now()
-	if ev.TimestampMS > 0 {
-		ts = time.UnixMilli(ev.TimestampMS)
-	}
-
-	// Drain all complete '\n'-delimited lines first so oversized chunks never drop tail lines.
-	changed := false
-	for {
-		nl := strings.IndexByte(combined, '\n')
-		if nl < 0 {
-			break
-		}
-		line := strings.TrimRight(combined[:nl], "\r")
-		combined = combined[nl+1:]
-		if len(line) > defaultMaxLineBufSize {
-			line = line[:defaultMaxLineBufSize]
-		}
-		if m.processLineLocked(ev.SessionID, ev.ConfigName, line, ts) {
-			changed = true
-		}
-	}
-
-	if combined == "" {
-		delete(m.lineBuffers, bufKey)
-	} else {
-		if len(combined) > defaultMaxLineBufSize {
-			combined = combined[len(combined)-defaultMaxLineBufSize:]
-		}
-		if _, exists := m.lineBuffers[bufKey]; !exists && len(m.lineBuffers) >= maxLineBufferEntries {
-			for k := range m.lineBuffers {
-				delete(m.lineBuffers, k)
-				break
-			}
-		}
-		m.lineBuffers[bufKey] = combined
-	}
-	return changed
-}
-
-// IngestText parses a complete pasted or clipboard log block and appends all restored entries.
-func (m *Manager) IngestText(sourceName, text string) []Entry {
+// RestoreText parses a pasted or clipboard MyBatis log block and returns all restored SQL entries.
+func RestoreText(sourceName, text string) []Entry {
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	p := newLogParser()
+	return p.ingestText(sourceName, text)
+}
 
-	startSeq := m.nextSeq
-	sessionID := "manual-" + strconv.Itoa(startSeq+1)
+func (m *logParser) ingestText(sourceName, text string) []Entry {
+	sessionID := "manual-1"
 	ts := time.Now()
 	for _, raw := range strings.Split(text, "\n") {
 		line := strings.TrimRight(raw, "\r")
-		m.processLineLocked(sessionID, sourceName, line, ts)
+		m.processLine(sessionID, sourceName, line, ts)
 	}
 	// Flush any unmatched Preparing without Parameters only if it has zero '?' placeholders.
 	for k, p := range m.pending {
 		if p.sessionID == sessionID && !containsSQLPlaceholder(p.preparing) {
-			m.commitPendingLocked(k, p, "", ts)
+			m.commitPending(k, p, "", ts)
 		}
 	}
-	// Clean temporary session state.
-	for k, p := range m.pending {
-		if p.sessionID == sessionID {
-			delete(m.pending, k)
-		}
-	}
-	for k := range m.lastEntryKey {
-		if strings.HasPrefix(k, sessionID+"|") {
-			delete(m.lastEntryKey, k)
-		}
-	}
-
-	var added []Entry
-	for _, e := range m.entries {
-		if e.Seq > startSeq {
-			added = append(added, e)
-		}
-	}
-	return added
+	return m.entries
 }
 
-func (m *Manager) processLineLocked(sessionID, configName, line string, ts time.Time) bool {
+func (m *logParser) processLine(sessionID, configName, line string, ts time.Time) bool {
 	kind, payload, thread, logger, ok := parseLogLine(line)
 	if !ok {
 		return false
@@ -198,7 +103,7 @@ func (m *Manager) processLineLocked(sessionID, configName, line string, ts time.
 	switch kind {
 	case "preparing":
 		if _, exists := m.pending[key]; !exists && len(m.pending) >= maxPendingMapEntries {
-			// Evict oldest pending entry to prevent unbounded growth in long sessions.
+			// Evict oldest pending entry to prevent unbounded growth in large log blocks.
 			oldestKey := ""
 			var oldestTS time.Time
 			for pk, pv := range m.pending {
@@ -222,12 +127,12 @@ func (m *Manager) processLineLocked(sessionID, configName, line string, ts time.
 		return false
 
 	case "parameters":
-		p, foundKey := m.findPendingLocked(sessionID, thread, logger)
+		p, foundKey := m.findPending(sessionID, thread, logger)
 		if p == nil {
 			return false
 		}
 		delete(m.pending, foundKey)
-		m.commitPendingLocked(foundKey, p, strings.TrimSpace(payload), ts)
+		m.commitPending(foundKey, p, strings.TrimSpace(payload), ts)
 		return true
 
 	case "total":
@@ -235,19 +140,19 @@ func (m *Manager) processLineLocked(sessionID, configName, line string, ts time.
 		if err != nil {
 			return false
 		}
-		return m.attachCountLocked(sessionID, thread, logger, &n, nil)
+		return m.attachCount(sessionID, thread, logger, &n, nil)
 
 	case "updates":
 		n, err := strconv.Atoi(strings.TrimSpace(payload))
 		if err != nil {
 			return false
 		}
-		return m.attachCountLocked(sessionID, thread, logger, nil, &n)
+		return m.attachCount(sessionID, thread, logger, nil, &n)
 	}
 	return false
 }
 
-func (m *Manager) findPendingLocked(sessionID, thread, logger string) (*pendingSQL, string) {
+func (m *logParser) findPending(sessionID, thread, logger string) (*pendingSQL, string) {
 	exact := makePairKey(sessionID, thread, logger)
 	if p, ok := m.pending[exact]; ok {
 		return p, exact
@@ -267,7 +172,7 @@ func (m *Manager) findPendingLocked(sessionID, thread, logger string) (*pendingS
 	return best, bestKey
 }
 
-func (m *Manager) commitPendingLocked(key string, p *pendingSQL, paramsLine string, ts time.Time) {
+func (m *logParser) commitPending(key string, p *pendingSQL, paramsLine string, ts time.Time) {
 	restored, truncated := RestoreSQLWithLimit(p.preparing, paramsLine, m.maxParams)
 	m.nextSeq++
 	id := fmt.Sprintf("sql-%d", m.nextSeq)
@@ -290,7 +195,6 @@ func (m *Manager) commitPendingLocked(key string, p *pendingSQL, paramsLine stri
 		m.entries = m.entries[len(m.entries)-m.maxEntries:]
 	}
 	if len(m.lastEntryKey) >= maxLastKeyEntries {
-		// Evict stale keys pointing to entries no longer in the ring buffer (or oldest keys).
 		validIDs := make(map[string]bool, len(m.entries))
 		for _, e := range m.entries {
 			validIDs[e.ID] = true
@@ -313,7 +217,7 @@ func (m *Manager) commitPendingLocked(key string, p *pendingSQL, paramsLine stri
 	m.lastEntryKey[p.sessionID+"|"+p.thread] = id
 }
 
-func (m *Manager) attachCountLocked(sessionID, thread, logger string, total, updates *int) bool {
+func (m *logParser) attachCount(sessionID, thread, logger string, total, updates *int) bool {
 	exact := makePairKey(sessionID, thread, logger)
 	id := m.lastEntryKey[exact]
 	if id == "" {
@@ -336,203 +240,6 @@ func (m *Manager) attachCountLocked(sessionID, thread, logger string, total, upd
 		}
 	}
 	return false
-}
-
-// SetFilter sets the case-insensitive keyword filter applied to visible entries.
-func (m *Manager) SetFilter(keyword string) {
-	m.mu.Lock()
-	m.filter = strings.TrimSpace(keyword)
-	m.mu.Unlock()
-}
-
-// Filter returns the active keyword filter.
-func (m *Manager) Filter() string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.filter
-}
-
-// Clear removes all captured SQL entries and pending states.
-func (m *Manager) Clear() {
-	m.mu.Lock()
-	m.entries = nil
-	clear(m.pending)
-	clear(m.lastEntryKey)
-	clear(m.lineBuffers)
-	m.mu.Unlock()
-}
-
-// Entries returns all visible entries matching the active filter (oldest to newest).
-func (m *Manager) Entries() []Entry {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.visibleEntriesLocked()
-}
-
-func (m *Manager) visibleEntriesLocked() []Entry {
-	if m.filter == "" {
-		out := make([]Entry, len(m.entries))
-		copy(out, m.entries)
-		return out
-	}
-	fl := strings.ToLower(m.filter)
-	var out []Entry
-	for _, e := range m.entries {
-		if strings.Contains(strings.ToLower(e.RestoredSQL), fl) ||
-			strings.Contains(strings.ToLower(e.Logger), fl) ||
-			strings.Contains(strings.ToLower(e.Thread), fl) ||
-			strings.Contains(strings.ToLower(e.StatementKind), fl) {
-			out = append(out, e)
-		}
-	}
-	return out
-}
-
-// EntryByID looks up a stored entry by its ID.
-func (m *Manager) EntryByID(id string) (Entry, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for i := len(m.entries) - 1; i >= 0; i-- {
-		if m.entries[i].ID == id {
-			return m.entries[i], true
-		}
-	}
-	return Entry{}, false
-}
-
-// LatestVisible returns the most recent visible entry.
-func (m *Manager) LatestVisible() (Entry, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	vis := m.visibleEntriesLocked()
-	if len(vis) == 0 {
-		return Entry{}, false
-	}
-	return vis[len(vis)-1], true
-}
-
-// SetHasDatabaseConsole toggles the optional "Open in Database Console" handoff controls
-// when the official nativeidea.database plugin is installed.
-func (m *Manager) SetHasDatabaseConsole(available bool) {
-	m.mu.Lock()
-	m.hasDatabaseConsole = available
-	m.mu.Unlock()
-}
-
-// BuildToolWindowRoot constructs the declarative native NSGo ViewNode tree for the SQL Log tool window.
-func (m *Manager) BuildToolWindowRoot(locale string) pluginapi.ViewNode {
-	m.mu.Lock()
-	vis := m.visibleEntriesLocked()
-	total := len(m.entries)
-	filter := m.filter
-	hasDBConsole := m.hasDatabaseConsole
-	m.mu.Unlock()
-
-	msg := i18n.New(locale)
-	toolbarChildren := []pluginapi.ViewNode{
-		{ID: "btn_filter", Type: pluginapi.NodeButton, Text: msg.SQLLogBtnFilter(), ActionID: ViewActionFilter},
-	}
-	if filter != "" {
-		toolbarChildren = append(toolbarChildren, pluginapi.ViewNode{
-			ID:       "btn_clear_filter",
-			Type:     pluginapi.NodeButton,
-			Text:     msg.SQLLogBtnClearFilter(),
-			ActionID: ViewActionClearFilter,
-		})
-	}
-	toolbarChildren = append(toolbarChildren,
-		pluginapi.ViewNode{ID: "btn_paste", Type: pluginapi.NodeButton, Text: msg.SQLLogBtnPaste(), ActionID: ViewActionPaste},
-		pluginapi.ViewNode{ID: "btn_clipboard", Type: pluginapi.NodeButton, Text: msg.SQLLogBtnClipboard(), ActionID: ViewActionFromClipboard},
-		pluginapi.ViewNode{ID: "btn_copy_latest", Type: pluginapi.NodeButton, Text: msg.SQLLogBtnCopyLatest(), ActionID: ViewActionCopyLatest, Disabled: len(vis) == 0},
-	)
-	if hasDBConsole {
-		toolbarChildren = append(toolbarChildren, pluginapi.ViewNode{
-			ID:       "btn_open_in_console",
-			Type:     pluginapi.NodeButton,
-			Text:     msg.SQLLogBtnOpenInConsole(),
-			ActionID: ViewActionOpenLatestInConsole,
-			Disabled: len(vis) == 0,
-		})
-	}
-	toolbarChildren = append(toolbarChildren,
-		pluginapi.ViewNode{ID: "btn_clear", Type: pluginapi.NodeButton, Text: msg.SQLLogBtnClear(), ActionID: ViewActionClear, Disabled: total == 0},
-	)
-
-	headerChildren := []pluginapi.ViewNode{
-		{ID: "title", Type: pluginapi.NodeHeading, Text: msg.SQLLogTitle()},
-		{ID: "count_badge", Type: pluginapi.NodeBadge, Text: fmt.Sprintf("%d / %d", len(vis), total)},
-	}
-	if filter != "" {
-		headerChildren = append(headerChildren, pluginapi.ViewNode{
-			ID:   "filter_badge",
-			Type: pluginapi.NodeBadge,
-			Text: "filter: " + filter,
-		})
-	}
-
-	children := []pluginapi.ViewNode{
-		{ID: "header_row", Type: pluginapi.NodeRow, Children: headerChildren},
-		{ID: "toolbar_row", Type: pluginapi.NodeRow, Children: toolbarChildren},
-		{ID: "divider", Type: pluginapi.NodeDivider},
-	}
-
-	if len(vis) == 0 {
-		emptyText := msg.SQLLogEmpty()
-		if filter != "" {
-			emptyText = msg.SQLLogEmptyFiltered(filter)
-		}
-		children = append(children, pluginapi.ViewNode{
-			ID:   "empty_state",
-			Type: pluginapi.NodeText,
-			Text: emptyText,
-		})
-	} else {
-		items := make([]pluginapi.ViewListItem, 0, len(vis))
-		// Display newest first.
-		for i := len(vis) - 1; i >= 0; i-- {
-			e := vis[i]
-			title := fmt.Sprintf("#%d [%s]", e.Seq, e.StatementKind)
-			if e.Logger != "" {
-				title += " " + shortLogger(e.Logger)
-			}
-			badge := ""
-			if e.RowCount != nil {
-				badge = fmt.Sprintf("Total: %d", *e.RowCount)
-			} else if e.UpdateCount != nil {
-				badge = fmt.Sprintf("Updates: %d", *e.UpdateCount)
-			}
-			sub := truncateRunes(collapseWhitespace(e.RestoredSQL), 160)
-			if e.Thread != "" && e.Thread != "default" {
-				sub = "[" + e.Thread + "] " + sub
-			}
-			item := pluginapi.ViewListItem{
-				ID:       e.ID,
-				Title:    title,
-				Subtitle: sub,
-				Badge:    badge,
-				ActionID: ViewActionCopyEntry,
-				Payload:  e.ID,
-			}
-			if hasDBConsole {
-				item.ContextMenu = []pluginapi.ViewMenuItem{
-					{ID: ViewActionCopyEntry, Label: msg.SQLLogMenuCopySQL()},
-					{ID: ViewActionOpenEntryInConsole, Label: msg.SQLLogBtnOpenInConsole()},
-				}
-			}
-			items = append(items, item)
-		}
-		children = append(children, pluginapi.ViewNode{
-			ID:    "sql_list",
-			Type:  pluginapi.NodeList,
-			Items: items,
-		})
-	}
-
-	return pluginapi.ViewNode{
-		ID:       "sqllog_root",
-		Type:     pluginapi.NodeColumn,
-		Children: children,
-	}
 }
 
 // --- Pure Log & SQL Restoration Functions ---
@@ -564,17 +271,6 @@ func isPlausibleParamType(t string) bool {
 	// Simple Java/MyBatis class name must begin with an uppercase ASCII letter (e.g. String, Long, LocalDateTime, ByteArrayInputStream).
 	// This avoids falsely splitting String values containing lowercase parentheticals like "hello (world), foo(String)".
 	return len(base) > 0 && base[0] >= 'A' && base[0] <= 'Z'
-}
-
-func truncateRunes(s string, maxRunes int) string {
-	runes := []rune(s)
-	if len(runes) <= maxRunes {
-		return s
-	}
-	if maxRunes <= 3 {
-		return string(runes[:maxRunes])
-	}
-	return string(runes[:maxRunes-3]) + "..."
 }
 
 func parseLogLine(line string) (kind, payload, thread, logger string, ok bool) {
@@ -1058,16 +754,4 @@ func containsSQLPlaceholder(sql string) bool {
 		}
 	}
 	return false
-}
-
-func shortLogger(logger string) string {
-	parts := strings.Split(logger, ".")
-	if len(parts) <= 2 {
-		return logger
-	}
-	return parts[len(parts)-2] + "." + parts[len(parts)-1]
-}
-
-func collapseWhitespace(s string) string {
-	return strings.Join(strings.Fields(s), " ")
 }

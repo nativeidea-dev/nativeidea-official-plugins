@@ -178,7 +178,6 @@ type Settings struct {
 	SQLDialect         string
 	SmartJPAMode       string
 	JDK17TextBlock     bool
-	EnableSQLLog       bool
 	EnableSQLFormatter bool
 	EnableFileIcons    bool
 }
@@ -197,7 +196,6 @@ func DefaultSettings() Settings {
 		SQLDialect:         "mysql",
 		SmartJPAMode:       "xml",
 		JDK17TextBlock:     false,
-		EnableSQLLog:       true,
 		EnableSQLFormatter: true,
 		EnableFileIcons:    true,
 	}
@@ -371,12 +369,12 @@ type JavaField struct {
 
 // InjectionPoint describes an @Autowired or @Resource injected Mapper field in a Service/Controller class.
 type InjectionPoint struct {
-	FieldName     string
-	FieldType     string
-	FieldTypeFQN  string
-	Annotation    string // "Autowired" or "Resource"
-	Line          int
-	Range         Range
+	FieldName    string
+	FieldType    string
+	FieldTypeFQN string
+	Annotation   string // "Autowired" or "Resource"
+	Line         int
+	Range        Range
 }
 
 // SuperTypeRef describes an extended or implemented supertype with optional generic type arguments.
@@ -550,20 +548,20 @@ type XMLStatement struct {
 
 // XMLMapper represents a parsed MyBatis Mapper XML file.
 type XMLMapper struct {
-	FilePath        string
-	IsMapper        bool
-	Namespace       string
-	NamespaceRange  Range
-	MapperTagRange  Range
-	CloseTagOffset  int // byte offset of "</mapper>" for inserting new statements
-	CloseTagPos     Position
-	Statements      []*XMLStatement
-	SQLFragments    []*XMLSqlFragment
-	ResultMaps      []*XMLResultMap
-	Includes        []XMLIncludeRef
-	Placeholders    []XMLPlaceholder
-	OgnlTests       []XMLOgnlTest
-	Text            string
+	FilePath       string
+	IsMapper       bool
+	Namespace      string
+	NamespaceRange Range
+	MapperTagRange Range
+	CloseTagOffset int // byte offset of "</mapper>" for inserting new statements
+	CloseTagPos    Position
+	Statements     []*XMLStatement
+	SQLFragments   []*XMLSqlFragment
+	ResultMaps     []*XMLResultMap
+	Includes       []XMLIncludeRef
+	Placeholders   []XMLPlaceholder
+	OgnlTests      []XMLOgnlTest
+	Text           string
 }
 
 // ProjectConfig holds merged MyBatis / MyBatis-Plus configuration discovered from

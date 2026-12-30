@@ -10,7 +10,6 @@ import (
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/assets"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/generator"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/smartjpa"
-	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/features/sqllog"
 )
 
 func TestPhase2EndToEndSmartJPASQLLogGeneratorFormatterHoverFileIcons(t *testing.T) {
@@ -129,33 +128,12 @@ func TestPhase2EndToEndSmartJPASQLLogGeneratorFormatterHoverFileIcons(t *testing
 		t.Fatalf("expected SmartJPA XML edit, got %+v", lastEdit.Edits)
 	}
 
-	// === 3. Real-time SQL Log Streaming + Tool Window Copy + Clipboard Restore ===
-	if host.runOutCB == nil {
-		t.Fatal("expected SubscribeRunOutput callback registered")
+	// === 3. SQL Log Restoration via Clipboard Action (No Standalone Tool Window) ===
+	if len(host.registeredToolWins) != 0 {
+		t.Fatalf("expected no standalone tool windows registered, got %+v", host.registeredToolWins)
 	}
-	out1, _ := json.Marshal(pluginapi.RunOutputEvent{
-		SessionID:  "s1",
-		ConfigName: "SpringBoot",
-		Stream:     pluginapi.RunOutputStreamStdout,
-		Text:       "2026-01-01 12:00:00 DEBUG [http-1] c.e.m.UserMapper.findByQuery : ==>  Preparing: SELECT id FROM t_user WHERE user_name = ?\n2026-01-01 12:00:00 DEBUG [http-1] c.e.m.UserMapper.findByQuery : ==> Parameters: Alice(String)\n2026-01-01 12:00:00 DEBUG [http-1] c.e.m.UserMapper.findByQuery : <==      Total: 1\n",
-	})
-	if _, err := host.runOutCB(out1); err != nil {
-		t.Fatalf("runOutCB: %v", err)
-	}
-	root := host.toolWindowRoots[sqllog.ToolWindowID]
-	if len(root.Children) < 4 || root.Children[3].Type != pluginapi.NodeList || len(root.Children[3].Items) != 1 {
-		t.Fatalf("expected 1 SQL Log entry in tool window, got %+v", root)
-	}
-	// Click "Copy Latest" button in tool window -> clipboard receives executable SQL.
-	evCopy, _ := json.Marshal(pluginapi.ViewEvent{
-		ToolWindowID: sqllog.ToolWindowID,
-		ActionID:     sqllog.ViewActionCopyLatest,
-	})
-	if _, err := host.toolWinCB[sqllog.ToolWindowID](evCopy); err != nil {
-		t.Fatalf("toolWinCB copy: %v", err)
-	}
-	if !strings.Contains(host.clipboard, "user_name = 'Alice'") {
-		t.Fatalf("clipboard did not receive restored SQL: %q", host.clipboard)
+	if host.runOutCB != nil {
+		t.Fatal("did not expect SubscribeRunOutput callback without standalone SQL Log tool window")
 	}
 
 	// Restore SQL from clipboard action.
@@ -168,6 +146,9 @@ func TestPhase2EndToEndSmartJPASQLLogGeneratorFormatterHoverFileIcons(t *testing
 	_ = json.Unmarshal(clipResRaw, &clipRes)
 	if !clipRes.OK || !strings.Contains(host.clipboard, "id = 99") {
 		t.Fatalf("clipboard restore failed: res=%+v clip=%q", clipRes, host.clipboard)
+	}
+	if len(host.shownToolWindows) != 0 {
+		t.Fatalf("did not expect ShowToolWindow calls, got %+v", host.shownToolWindows)
 	}
 
 	// === 4. Offline Code Generator (DDL Modal Wizard -> WorkspaceEdit) ===
@@ -316,7 +297,7 @@ func TestPhase2EntityGeneratorRestrictedModeAndSQLLogDialogs(t *testing.T) {
 		t.Fatalf("expected 4 generated files (skipping existing Entity), got %+v", host.appliedEdit)
 	}
 
-	// 2. SQL Log Paste dialog + Filter dialog + Clear.
+	// 2. SQL Log Paste dialog restores executable SQL to clipboard without opening a tool window.
 	if _, err := host.actions[actionRestoreSQLFromText]([]byte(`{}`)); err != nil {
 		t.Fatalf("restoreSqlFromText: %v", err)
 	}
@@ -332,29 +313,12 @@ func TestPhase2EntityGeneratorRestrictedModeAndSQLLogDialogs(t *testing.T) {
 		},
 	})
 	_, _ = pasteCB(pasteRes)
-	if len(ctrl.sqlLog.Entries()) != 2 {
-		t.Fatalf("expected 2 pasted SQL entries, got %d", len(ctrl.sqlLog.Entries()))
+	if !strings.Contains(host.clipboard, "t_alpha") || !strings.Contains(host.clipboard, "id = 1") ||
+		!strings.Contains(host.clipboard, "t_beta") || !strings.Contains(host.clipboard, "id = 2") {
+		t.Fatalf("expected restored SQL for t_alpha and t_beta in clipboard, got %q", host.clipboard)
 	}
-
-	// Apply filter via modal dialog.
-	evFilter, _ := json.Marshal(pluginapi.ViewEvent{ToolWindowID: sqllog.ToolWindowID, ActionID: sqllog.ViewActionFilter})
-	_, _ = host.toolWinCB[sqllog.ToolWindowID](evFilter)
-	filterCB := host.dialogCB["nativeidea.mybatisx.sqllog.filterDialog"]
-	filterRes, _ := json.Marshal(pluginapi.ModalDialogResult{
-		DialogID: "nativeidea.mybatisx.sqllog.filterDialog",
-		ButtonID: "apply",
-		Values:   map[string]any{"keyword": "t_beta"},
-	})
-	_, _ = filterCB(filterRes)
-	if len(ctrl.sqlLog.Entries()) != 1 {
-		t.Fatalf("expected 1 filtered entry, got %d", len(ctrl.sqlLog.Entries()))
-	}
-
-	// Clear history.
-	evClear, _ := json.Marshal(pluginapi.ViewEvent{ToolWindowID: sqllog.ToolWindowID, ActionID: sqllog.ViewActionClear})
-	_, _ = host.toolWinCB[sqllog.ToolWindowID](evClear)
-	if len(ctrl.sqlLog.Entries()) != 0 {
-		t.Fatalf("expected 0 entries after clear")
+	if len(host.shownToolWindows) != 0 {
+		t.Fatalf("did not expect ShowToolWindow calls after paste restore, got %+v", host.shownToolWindows)
 	}
 
 	// 3. Restricted Mode blocks SmartJPA and DDL/Entity generator writes.
@@ -378,113 +342,5 @@ func TestPhase2EntityGeneratorRestrictedModeAndSQLLogDialogs(t *testing.T) {
 	}
 	if len(rHost.appliedEdit) != 0 || len(rHost.modalDialogs) != 0 {
 		t.Fatalf("restricted mode should not apply edits or open generator dialogs")
-	}
-}
-
-func TestSQLLogOpenInDatabaseConsoleHandoff(t *testing.T) {
-	files := sampleSpringMyBatisProject()
-	host := newMockHost("/workspace/demo", true, files)
-	host.externalActions[actionDatabaseOpenConsoleWithSQL] = true
-
-	ctrl := newMybatisXController(pluginapi.NewClient(host))
-	if err := ctrl.activate(); err != nil {
-		t.Fatalf("activate: %v", err)
-	}
-	defer ctrl.deactivate()
-
-	// Feed a MyBatis log pair so an entry appears in SQL Log.
-	logEv, _ := json.Marshal(pluginapi.RunOutputEvent{
-		SessionID: "run-1",
-		Stream:    "stdout",
-		Text: "==>  Preparing: SELECT id, user_name FROM t_user WHERE id = ?\n" +
-			"==> Parameters: 42(Long)\n",
-	})
-	if _, err := host.runOutCB(logEv); err != nil {
-		t.Fatalf("runOutCB: %v", err)
-	}
-
-	root := host.toolWindowRoots[sqllog.ToolWindowID]
-	foundBtn := false
-	for _, ch := range root.Children[1].Children {
-		if ch.ID == "btn_open_in_console" && !ch.Disabled {
-			foundBtn = true
-		}
-	}
-	if !foundBtn {
-		t.Fatalf("expected enabled btn_open_in_console in SQL Log toolbar when database plugin is present")
-	}
-
-	// Verify toolbar "Open in Database Console" dispatches nativeidea.database.openConsoleWithSql.
-	evOpen, _ := json.Marshal(pluginapi.ViewEvent{
-		ToolWindowID: sqllog.ToolWindowID,
-		ActionID:     sqllog.ViewActionOpenLatestInConsole,
-	})
-	if _, err := host.toolWinCB[sqllog.ToolWindowID](evOpen); err != nil {
-		t.Fatalf("open latest in console: %v", err)
-	}
-	if len(host.executedActions) != 1 || host.executedActions[0].ActionID != actionDatabaseOpenConsoleWithSQL {
-		t.Fatalf("expected ExecuteActionWithArgs for %s, got %+v", actionDatabaseOpenConsoleWithSQL, host.executedActions)
-	}
-	var payload map[string]string
-	if err := json.Unmarshal(host.executedActions[0].Args, &payload); err != nil {
-		t.Fatalf("unmarshal handoff args: %v", err)
-	}
-	gotSQL := strings.Join(strings.Fields(payload["sql"]), " ")
-	if !strings.Contains(gotSQL, "SELECT id, user_name FROM t_user WHERE id = 42") {
-		t.Fatalf("unexpected handed-off SQL: %q", payload["sql"])
-	}
-
-	// Verify per-entry context menu handoff also works.
-	entries := ctrl.sqlLog.Entries()
-	evMenu, _ := json.Marshal(pluginapi.ViewEvent{
-		ToolWindowID: sqllog.ToolWindowID,
-		EventType:    pluginapi.ViewEventContextMenu,
-		ItemID:       entries[0].ID,
-		MenuItemID:   sqllog.ViewActionOpenEntryInConsole,
-	})
-	if _, err := host.toolWinCB[sqllog.ToolWindowID](evMenu); err != nil {
-		t.Fatalf("context menu open in console: %v", err)
-	}
-	if len(host.executedActions) != 2 {
-		t.Fatalf("expected 2 handoff executions, got %d", len(host.executedActions))
-	}
-
-	// Verify per-entry context menu uses dedicated "Copy SQL" label (not "Copy Latest").
-	sqlList := root.Children[3]
-	if len(sqlList.Items) == 0 || len(sqlList.Items[0].ContextMenu) < 2 || sqlList.Items[0].ContextMenu[0].Label != "Copy SQL" {
-		t.Fatalf("expected dedicated 'Copy SQL' context menu label, got %+v", sqlList.Items)
-	}
-
-	// P2-5: Verify late Database plugin activation is picked up on WorkspaceEventProjectOpened.
-	host2 := newMockHost("/workspace/demo", true, files)
-	ctrl2 := newMybatisXController(pluginapi.NewClient(host2))
-	if err := ctrl2.activate(); err != nil {
-		t.Fatalf("activate host2: %v", err)
-	}
-	defer ctrl2.deactivate()
-	// Initially no database action -> button absent.
-	for _, ch := range host2.toolWindowRoots[sqllog.ToolWindowID].Children[1].Children {
-		if ch.ID == "btn_open_in_console" {
-			t.Fatal("did not expect btn_open_in_console before database plugin registers action")
-		}
-	}
-	// Database plugin registers action later, then ProjectOpened fires.
-	host2.externalActions[actionDatabaseOpenConsoleWithSQL] = true
-	openEv, _ := json.Marshal(pluginapi.WorkspaceEvent{
-		Event:       pluginapi.WorkspaceEventProjectOpened,
-		ProjectRoot: "/workspace/demo",
-		Trusted:     true,
-	})
-	if _, err := host2.wsEventCB(openEv); err != nil {
-		t.Fatalf("ProjectOpened wsEventCB: %v", err)
-	}
-	foundAfterOpen := false
-	for _, ch := range host2.toolWindowRoots[sqllog.ToolWindowID].Children[1].Children {
-		if ch.ID == "btn_open_in_console" {
-			foundAfterOpen = true
-		}
-	}
-	if !foundAfterOpen {
-		t.Fatal("expected btn_open_in_console to appear after ProjectOpened re-probes HasAction")
 	}
 }

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -30,20 +29,16 @@ import (
 const (
 	mybatisxPluginID      = "nativeidea.mybatisx"
 	mybatisxPluginName    = "MybatisX"
-	mybatisxPluginVersion = "0.3.1"
+	mybatisxPluginVersion = "0.3.2"
 
 	actionJumpBetweenMapperAndXML = "nativeidea.mybatisx.jumpBetweenMapperAndXml"
 	actionGenerateStatement       = "nativeidea.mybatisx.generateStatement"
 	actionSmartJPAGenerate        = "nativeidea.mybatisx.smartJpaGenerate"
-	actionOpenSQLLog              = "nativeidea.mybatisx.openSqlLog"
 	actionRestoreSQLFromClipboard = "nativeidea.mybatisx.restoreSqlFromClipboard"
 	actionRestoreSQLFromText      = "nativeidea.mybatisx.restoreSqlFromText"
 	actionGenerateFromDDL         = "nativeidea.mybatisx.generateFromDdl"
 	actionGenerateFromEntity      = "nativeidea.mybatisx.generateFromEntity"
 	actionReindex                 = "nativeidea.mybatisx.reindex"
-
-	// Optional cross-plugin action owned by nativeidea.database.
-	actionDatabaseOpenConsoleWithSQL = "nativeidea.database.openConsoleWithSql"
 
 	gutterNamespace    = "nativeidea.mybatisx.gutter"
 	fileIconsNamespace = "nativeidea.mybatisx.fileicons"
@@ -59,7 +54,6 @@ type iconOverrideState struct {
 type mybatisxController struct {
 	client *pluginapi.Client
 	store  *index.Store
-	sqlLog *sqllog.Manager
 
 	mu            sync.RWMutex
 	settings      model.Settings
@@ -72,7 +66,6 @@ func newMybatisXController(client *pluginapi.Client) *mybatisxController {
 	return &mybatisxController{
 		client:    client,
 		store:     index.NewStore(),
-		sqlLog:    sqllog.NewManager(),
 		settings:  model.DefaultSettings(),
 		openFiles: make(map[string]bool),
 	}
@@ -120,16 +113,6 @@ func (c *mybatisxController) activate() error {
 		RequiresProject: true,
 		EditorOnly:      true,
 	}, c.handleSmartJPAGenerateAction); err != nil {
-		return err
-	}
-
-	if _, err := c.client.RegisterAction(pluginapi.RegisterActionRequest{
-		ID:          actionOpenSQLLog,
-		Title:       "MybatisX: Open SQL Log",
-		Menu:        "Tools",
-		Keywords:    []string{"mybatis", "mybatisx", "sql", "log"},
-		Description: "Open the MybatisX SQL Log tool window for real-time executable SQL restoration",
-	}, c.handleOpenSQLLogAction); err != nil {
 		return err
 	}
 
@@ -184,27 +167,6 @@ func (c *mybatisxController) activate() error {
 		Description:     "Rebuild the in-memory MyBatis & MyBatis-Plus Mapper/XML index",
 		RequiresProject: true,
 	}, c.handleReindexAction); err != nil {
-		return err
-	}
-
-	// Detect optional nativeidea.database plugin for SQL Log -> Query Console handoff.
-	if has, err := c.client.HasAction(actionDatabaseOpenConsoleWithSQL); err == nil {
-		c.sqlLog.SetHasDatabaseConsole(has.Exists)
-	}
-
-	// Register MybatisX SQL Log Tool Window & Run Output subscriber.
-	settings := c.currentSettings()
-	if _, err := c.client.RegisterToolWindow(pluginapi.RegisterToolWindowRequest{
-		ID:    sqllog.ToolWindowID,
-		Title: i18n.New(settings.Locale).SQLLogTitle(),
-		Slot:  pluginapi.SlotBottomLeft,
-		Icon:  "code",
-		Root:  c.sqlLog.BuildToolWindowRoot(settings.Locale),
-	}, c.handleSQLLogViewEvent); err != nil {
-		return err
-	}
-
-	if _, err := c.client.SubscribeRunOutput(pluginapi.RunOutputSubscribeRequest{}, c.handleRunOutput); err != nil {
 		return err
 	}
 
@@ -300,7 +262,6 @@ func (c *mybatisxController) deactivate() {
 	clear(c.openFiles)
 	c.lastIconState = iconOverrideState{}
 	c.mu.Unlock()
-	c.sqlLog.Clear()
 	c.store.Reset("", false)
 }
 
@@ -335,11 +296,6 @@ func (c *mybatisxController) loadSettings() bool {
 	if resp, err := c.client.GetSetting("jdk17_text_block"); err == nil && resp.Found {
 		if v, ok := resp.Value.(bool); ok {
 			s.JDK17TextBlock = v
-		}
-	}
-	if resp, err := c.client.GetSetting("enable_sql_log"); err == nil && resp.Found {
-		if v, ok := resp.Value.(bool); ok {
-			s.EnableSQLLog = v
 		}
 	}
 	if resp, err := c.client.GetSetting("enable_sql_formatter"); err == nil && resp.Found {
@@ -395,7 +351,6 @@ func settingsEqual(a, b model.Settings) bool {
 		a.SQLDialect == b.SQLDialect &&
 		a.SmartJPAMode == b.SmartJPAMode &&
 		a.JDK17TextBlock == b.JDK17TextBlock &&
-		a.EnableSQLLog == b.EnableSQLLog &&
 		a.EnableSQLFormatter == b.EnableSQLFormatter &&
 		a.DefaultXMLDir == b.DefaultXMLDir &&
 		a.EnableDiagnostics == b.EnableDiagnostics &&
@@ -462,10 +417,6 @@ func (c *mybatisxController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) e
 	switch ev.Event {
 	case pluginapi.WorkspaceEventProjectOpened:
 		c.loadSettings()
-		if has, err := c.client.HasAction(actionDatabaseOpenConsoleWithSQL); err == nil {
-			c.sqlLog.SetHasDatabaseConsole(has.Exists)
-			c.refreshSQLLogView()
-		}
 		c.store.Reset(ev.ProjectRoot, ev.Trusted)
 		c.mu.Lock()
 		clear(c.openFiles)
@@ -527,14 +478,12 @@ func (c *mybatisxController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) e
 			if settingsChanged {
 				c.refreshAllOpenFiles()
 				c.syncFileIconOverrides(false)
-				c.refreshSQLLogView()
 			} else {
 				c.refreshFile(norm)
 			}
 		} else if settingsChanged {
 			c.refreshAllOpenFiles()
 			c.syncFileIconOverrides(false)
-			c.refreshSQLLogView()
 		}
 
 	case pluginapi.WorkspaceEventDocumentClosed:
@@ -637,15 +586,6 @@ func (c *mybatisxController) refreshFile(relPath string) {
 	})
 }
 
-func (c *mybatisxController) refreshSQLLogView() {
-	settings := c.currentSettings()
-	_ = c.client.UpdateToolWindow(pluginapi.UpdateToolWindowRequest{
-		ID:    sqllog.ToolWindowID,
-		Title: i18n.New(settings.Locale).SQLLogTitle(),
-		Root:  c.sqlLog.BuildToolWindowRoot(settings.Locale),
-	})
-}
-
 // --- Language Provider Handlers ---
 
 func (c *mybatisxController) handleDefinition(req pluginapi.DefinitionProviderRequest) (pluginapi.DefinitionProviderResponse, error) {
@@ -682,123 +622,7 @@ func (c *mybatisxController) handleFormatting(req pluginapi.FormattingProviderRe
 	return formatter.Format(req, cfg, settings), nil
 }
 
-// --- SQL Log Run Output & Tool Window Handlers ---
-
-func (c *mybatisxController) handleRunOutput(ev pluginapi.RunOutputEvent) error {
-	if !c.currentSettings().EnableSQLLog {
-		return nil
-	}
-	if c.sqlLog.FeedOutput(ev) {
-		c.refreshSQLLogView()
-	}
-	return nil
-}
-
-func (c *mybatisxController) handleSQLLogViewEvent(ev pluginapi.ViewEvent) error {
-	settings := c.currentSettings()
-	msg := i18n.New(settings.Locale)
-	act := ev.ActionID
-	if ev.EventType == pluginapi.ViewEventContextMenu && ev.MenuItemID != "" {
-		act = ev.MenuItemID
-	}
-	switch act {
-	case sqllog.ViewActionClear:
-		c.sqlLog.Clear()
-		c.refreshSQLLogView()
-	case sqllog.ViewActionClearFilter:
-		c.sqlLog.SetFilter("")
-		c.refreshSQLLogView()
-	case sqllog.ViewActionFilter:
-		_, err := c.client.ShowModalDialog(pluginapi.ShowModalDialogRequest{
-			ID:    "nativeidea.mybatisx.sqllog.filterDialog",
-			Title: msg.SQLLogFilterDialogTitle(),
-			Width: 440,
-			Fields: []pluginapi.SettingsField{
-				{Key: "keyword", Type: pluginapi.FieldString, Label: "Keyword", Default: c.sqlLog.Filter(), Placeholder: "e.g. t_user, UserMapper, SELECT"},
-			},
-			Buttons: []pluginapi.ModalDialogButton{
-				{ID: "cancel", Label: "Cancel"},
-				{ID: "apply", Label: "Apply", Primary: true},
-			},
-		}, func(res pluginapi.ModalDialogResult) error {
-			if res.Cancelled || res.ButtonID != "apply" {
-				return nil
-			}
-			kw, _ := res.Values["keyword"].(string)
-			c.sqlLog.SetFilter(kw)
-			c.refreshSQLLogView()
-			return nil
-		})
-		return err
-	case sqllog.ViewActionPaste:
-		return c.openPasteSQLLogDialog()
-	case sqllog.ViewActionFromClipboard:
-		_, err := c.restoreSQLFromClipboard()
-		return err
-	case sqllog.ViewActionCopyLatest:
-		if entry, ok := c.sqlLog.LatestVisible(); ok {
-			if err := c.client.WriteClipboard(entry.RestoredSQL); err != nil {
-				return err
-			}
-			_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
-				Title:    mybatisxPluginName,
-				Body:     msg.SQLLogCopied(),
-				Severity: pluginapi.SeveritySuccess,
-			})
-		}
-	case sqllog.ViewActionCopyEntry:
-		id := ev.Payload
-		if id == "" {
-			id = ev.ItemID
-		}
-		if entry, ok := c.sqlLog.EntryByID(id); ok {
-			if err := c.client.WriteClipboard(entry.RestoredSQL); err != nil {
-				return err
-			}
-			_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
-				Title:    mybatisxPluginName,
-				Body:     msg.SQLLogCopied(),
-				Severity: pluginapi.SeveritySuccess,
-			})
-		}
-	case sqllog.ViewActionOpenLatestInConsole:
-		if entry, ok := c.sqlLog.LatestVisible(); ok {
-			return c.openSQLInDatabaseConsole(entry.RestoredSQL)
-		}
-	case sqllog.ViewActionOpenEntryInConsole:
-		id := ev.Payload
-		if id == "" {
-			id = ev.ItemID
-		}
-		if entry, ok := c.sqlLog.EntryByID(id); ok {
-			return c.openSQLInDatabaseConsole(entry.RestoredSQL)
-		}
-	}
-	return nil
-}
-
-func (c *mybatisxController) openSQLInDatabaseConsole(sqlText string) error {
-	msg := i18n.New(c.currentSettings().Locale)
-	has, err := c.client.HasAction(actionDatabaseOpenConsoleWithSQL)
-	if err != nil || !has.Exists {
-		_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
-			Title:    mybatisxPluginName,
-			Body:     msg.SQLLogDatabasePluginUnavailable(),
-			Severity: pluginapi.SeverityWarning,
-		})
-		return nil
-	}
-	argsBytes, err := json.Marshal(map[string]string{"sql": sqlText})
-	if err != nil {
-		return err
-	}
-	_, err = c.client.ExecuteActionWithArgs(pluginapi.ExecuteActionRequest{
-		ActionID: actionDatabaseOpenConsoleWithSQL,
-		Scope:    "workbench",
-		Args:     argsBytes,
-	})
-	return err
-}
+// --- SQL Log Restoration Helpers ---
 
 func (c *mybatisxController) openPasteSQLLogDialog() error {
 	settings := c.currentSettings()
@@ -840,7 +664,7 @@ func (c *mybatisxController) restoreSQLFromClipboard() (int, error) {
 
 func (c *mybatisxController) restoreAndNotify(source, text string) int {
 	msg := i18n.New(c.currentSettings().Locale)
-	added := c.sqlLog.IngestText(source, text)
+	added := sqllog.RestoreText(source, text)
 	if len(added) == 0 {
 		_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
 			Title:    mybatisxPluginName,
@@ -854,8 +678,6 @@ func (c *mybatisxController) restoreAndNotify(source, text string) int {
 		sqls = append(sqls, e.RestoredSQL)
 	}
 	_ = c.client.WriteClipboard(strings.Join(sqls, "\n\n"))
-	c.refreshSQLLogView()
-	_ = c.client.ShowToolWindow(sqllog.ToolWindowID, false)
 	_ = c.client.ShowBalloon(pluginapi.ShowBalloonRequest{
 		Title:    mybatisxPluginName,
 		Body:     msg.SQLLogRestoredCount(len(added)),
@@ -965,14 +787,6 @@ func (c *mybatisxController) handleSmartJPAGenerateAction(_ pluginapi.ActionInvo
 		return pluginapi.ActionInvokeResult{OK: false, Message: resp.Error}, nil
 	}
 	return pluginapi.ActionInvokeResult{OK: true, Message: title}, nil
-}
-
-func (c *mybatisxController) handleOpenSQLLogAction(_ pluginapi.ActionInvokeEvent) (pluginapi.ActionInvokeResult, error) {
-	c.refreshSQLLogView()
-	if err := c.client.ShowToolWindow(sqllog.ToolWindowID, true); err != nil {
-		return pluginapi.ActionInvokeResult{OK: false, Message: err.Error()}, err
-	}
-	return pluginapi.ActionInvokeResult{OK: true}, nil
 }
 
 func (c *mybatisxController) handleRestoreSQLFromClipboardAction(_ pluginapi.ActionInvokeEvent) (pluginapi.ActionInvokeResult, error) {
@@ -1181,7 +995,7 @@ func buildSettingsPage() pluginapi.RegisterSettingsPageRequest {
 	return pluginapi.RegisterSettingsPageRequest{
 		ID:          "mybatisx",
 		Title:       "Tools › MybatisX",
-		Description: "Configure MyBatis and MyBatis-Plus navigation, SmartJPA, SQL Log, SQL formatter, gutter/file icons, statement prefix rules, and diagnostics.",
+		Description: "Configure MyBatis and MyBatis-Plus navigation, SmartJPA, SQL formatter, gutter/file icons, statement prefix rules, and diagnostics.",
 		Fields: []pluginapi.SettingsField{
 			{
 				Key:         "icon_style",
@@ -1220,13 +1034,6 @@ func buildSettingsPage() pluginapi.RegisterSettingsPageRequest {
 				Label:       "Use JDK 17 Text Blocks for Annotation SQL",
 				Description: "Format multi-line Java @Select/@Update/@Delete/@Insert SQL using triple-quoted JDK 17 text blocks.",
 				Default:     false,
-			},
-			{
-				Key:         "enable_sql_log",
-				Type:        pluginapi.FieldBool,
-				Label:       "Enable Real-time SQL Log Capture",
-				Description: "Listen to Run/Test console output and automatically restore MyBatis Preparing/Parameters logs into executable SQL.",
-				Default:     true,
 			},
 			{
 				Key:         "enable_sql_formatter",
@@ -1281,7 +1088,7 @@ func buildSettingsPage() pluginapi.RegisterSettingsPageRequest {
 				Key:         "locale",
 				Type:        pluginapi.FieldSelect,
 				Label:       "Message Language",
-				Description: "Language used for plugin diagnostics, tooltips, tool windows, and quick-fix titles.",
+				Description: "Language used for plugin diagnostics, tooltips, dialogs, and quick-fix titles.",
 				Default:     "en",
 				Options:     []string{"en", "zh-Hans"},
 			},

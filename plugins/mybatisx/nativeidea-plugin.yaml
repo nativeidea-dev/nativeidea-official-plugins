@@ -2,10 +2,10 @@ schema_version: 1
 id: nativeidea.mybatisx
 name: "MybatisX"
 publisher: nativeidea
-version: "0.3.1"
+version: "0.3.2"
 min_ide_version: "0.1.4"
 icon: "assets/icon.png"
-description: "Official MyBatis & MyBatis-Plus productivity plugin for NativeIDEA: bidirectional Mapper/XML navigation, SmartJPA method completion & SQL generation, real-time SQL log restoration with Database Query Console handoff, offline DDL/Entity code generator, MyBatis tag-preserving SQL formatter, hover type hints, diagnostics, quick fixes, rename augmentation, and Project View bird icons."
+description: "Official MyBatis & MyBatis-Plus productivity plugin for NativeIDEA: bidirectional Mapper/XML navigation, SmartJPA method completion & SQL generation, MyBatis SQL log restoration, offline DDL/Entity code generator, MyBatis tag-preserving SQL formatter, hover type hints, diagnostics, quick fixes, rename augmentation, and Project View bird icons."
 category: "frameworks"
 homepage: "https://github.com/nativeidea-dev/nativeidea-official-plugins/tree/main/plugins/mybatisx"
 repository: "https://github.com/nativeidea-dev/nativeidea-official-plugins"
@@ -22,13 +22,11 @@ activation_events:
   - onCommand:nativeidea.mybatisx.jumpBetweenMapperAndXml
   - onCommand:nativeidea.mybatisx.generateStatement
   - onCommand:nativeidea.mybatisx.smartJpaGenerate
-  - onCommand:nativeidea.mybatisx.openSqlLog
   - onCommand:nativeidea.mybatisx.restoreSqlFromClipboard
   - onCommand:nativeidea.mybatisx.restoreSqlFromText
   - onCommand:nativeidea.mybatisx.generateFromDdl
   - onCommand:nativeidea.mybatisx.generateFromEntity
   - onCommand:nativeidea.mybatisx.reindex
-  - onView:nativeidea.mybatisx.sqlLog
 contributes:
   actions:
     - id: nativeidea.mybatisx.jumpBetweenMapperAndXml
@@ -69,15 +67,6 @@ contributes:
         - jpa
         - sql
         - generate
-    - id: nativeidea.mybatisx.openSqlLog
-      title: "MybatisX: Open SQL Log"
-      menu: Tools
-      description: "Open the MybatisX SQL Log tool window for real-time executable SQL restoration"
-      keywords:
-        - mybatis
-        - mybatisx
-        - sql
-        - log
     - id: nativeidea.mybatisx.restoreSqlFromClipboard
       title: "MybatisX: Restore SQL from Clipboard"
       menu: Tools
@@ -129,15 +118,10 @@ contributes:
         - mybatis
         - mybatisx
         - reindex
-  tool_windows:
-    - id: nativeidea.mybatisx.sqlLog
-      title: "MybatisX SQL Log"
-      slot: bottom_left
-      icon: code
   settings_schema:
     - id: mybatisx
       title: "Tools › MybatisX"
-      description: "Configure MyBatis and MyBatis-Plus navigation, SmartJPA, SQL Log, SQL formatter, gutter/file icons, statement prefix rules, and diagnostics."
+      description: "Configure MyBatis and MyBatis-Plus navigation, SmartJPA, SQL formatter, gutter/file icons, statement prefix rules, and diagnostics."
       fields:
         - key: icon_style
           type: select
@@ -174,11 +158,6 @@ contributes:
           label: "Use JDK 17 Text Blocks for Annotation SQL"
           description: "Format multi-line Java @Select/@Update/@Delete/@Insert SQL using triple-quoted JDK 17 text blocks."
           default: false
-        - key: enable_sql_log
-          type: bool
-          label: "Enable Real-time SQL Log Capture"
-          description: "Listen to Run/Test console output and automatically restore MyBatis Preparing/Parameters logs into executable SQL."
-          default: true
         - key: enable_sql_formatter
           type: bool
           label: "Enable MyBatis SQL Formatter"
@@ -217,7 +196,7 @@ contributes:
         - key: locale
           type: select
           label: "Message Language"
-          description: "Language used for plugin diagnostics, tooltips, tool windows, and quick-fix titles."
+          description: "Language used for plugin diagnostics, tooltips, dialogs, and quick-fix titles."
           default: en
           options:
             - en
