@@ -97,17 +97,17 @@ func (s Span) CleanOffsetForDoc(docOffset int) (int, bool) {
 }
 
 // ExtractXMLSpans extracts cleaned SQL spans from all <select|insert|update|delete> statements
-// and <sql> fragments in a parsed Mapper XML file.
-func ExtractXMLSpans(xm *model.XMLMapper) []Span {
-	if xm == nil || !xm.IsMapper {
+// and <sql> fragments in a parsed Mapper XML file using its source text.
+func ExtractXMLSpans(xm *model.XMLMapper, text string) []Span {
+	if xm == nil || !xm.IsMapper || text == "" {
 		return nil
 	}
 	var out []Span
 	addSpan := func(tag, id string, innerStart, innerEnd int) {
-		if innerStart < 0 || innerEnd <= innerStart || innerEnd > len(xm.Text) {
+		if innerStart < 0 || innerEnd <= innerStart || innerEnd > len(text) {
 			return
 		}
-		raw := xm.Text[innerStart:innerEnd]
+		raw := text[innerStart:innerEnd]
 		cleaned, hasInc, hasDollar := cleanMyBatisXMLBody(raw)
 		out = append(out, Span{
 			StatementTag:     tag,

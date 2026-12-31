@@ -31,7 +31,7 @@ import (
 const (
 	mybatisxPluginID      = "nativeidea.mybatisx"
 	mybatisxPluginName    = "MybatisX"
-	mybatisxPluginVersion = "0.4.0"
+	mybatisxPluginVersion = "0.4.1"
 
 	actionJumpBetweenMapperAndXML = "nativeidea.mybatisx.jumpBetweenMapperAndXml"
 	actionGenerateStatement       = "nativeidea.mybatisx.generateStatement"
@@ -68,9 +68,23 @@ type mybatisxController struct {
 }
 
 func newMybatisXController(client *pluginapi.Client) *mybatisxController {
+	st := index.NewStore()
+	if client != nil {
+		st.SetFileReader(func(relPath string) (string, bool) {
+			rf, err := client.ReadWorkspaceFile(pluginapi.WorkspaceReadFileRequest{
+				Path:         relPath,
+				PreferBuffer: true,
+				MaxBytes:     2 << 20,
+			})
+			if err != nil {
+				return "", false
+			}
+			return rf.Text, true
+		})
+	}
 	return &mybatisxController{
 		client:      client,
-		store:       index.NewStore(),
+		store:       st,
 		schemaCache: schema.NewCache(),
 		settings:    model.DefaultSettings(),
 		openFiles:   make(map[string]bool),
@@ -510,7 +524,8 @@ func (c *mybatisxController) handleWorkspaceEvent(ev pluginapi.WorkspaceEvent) e
 			}
 		}
 		c.store.UpdateFile(norm, text)
-		c.refreshFileAndCounterparts(norm)
+		c.refreshFileWithText(norm, text)
+		c.refreshCounterparts(norm)
 		c.syncFileIconOverrides(false)
 
 	case pluginapi.WorkspaceEventActiveChanged:
@@ -591,11 +606,6 @@ func (c *mybatisxController) refreshAllOpenFiles() {
 	}
 }
 
-func (c *mybatisxController) refreshFileAndCounterparts(relPath string) {
-	c.refreshFile(relPath)
-	c.refreshCounterparts(relPath)
-}
-
 func (c *mybatisxController) refreshCounterparts(relPath string) {
 	lower := strings.ToLower(relPath)
 	if strings.HasSuffix(lower, ".xml") {
@@ -616,6 +626,10 @@ func (c *mybatisxController) refreshCounterparts(relPath string) {
 }
 
 func (c *mybatisxController) refreshFile(relPath string) {
+	c.refreshFileWithText(relPath, "")
+}
+
+func (c *mybatisxController) refreshFileWithText(relPath, fileText string) {
 	settings := c.currentSettings()
 	markers := navigation.GutterMarkersForFile(c.store, relPath, settings)
 	_, _ = c.client.SetGutterMarkers(pluginapi.SetGutterMarkersRequest{
@@ -624,7 +638,7 @@ func (c *mybatisxController) refreshFile(relPath string) {
 		Markers:   markers,
 	}, nil)
 
-	diags := diagnostics.AnalyzeFileWithSchema(c.store, c.schemaCache, relPath, settings, func(schemaName, tableName string) {
+	diags := diagnostics.AnalyzeFileWithSchemaAndText(c.store, c.schemaCache, relPath, fileText, settings, func(schemaName, tableName string) {
 		if c.store.Trusted() {
 			c.schemaCache.RequestDetailsOnce(c.client, schemaName, tableName)
 		}

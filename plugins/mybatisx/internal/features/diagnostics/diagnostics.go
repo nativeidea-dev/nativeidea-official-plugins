@@ -207,6 +207,11 @@ func AnalyzeXML(store *index.Store, relPath string, settings model.Settings) []p
 	}
 
 	// 5. Validate <if test="..."> and <when test="..."> OGNL expressions.
+	for _, st := range xm.Statements {
+		for _, ognl := range st.OgnlTests {
+			diags = append(diags, validateOGNLTest(ognl, msg)...)
+		}
+	}
 	for _, ognl := range xm.OgnlTests {
 		diags = append(diags, validateOGNLTest(ognl, msg)...)
 	}

@@ -22,7 +22,7 @@ func TestExtractXMLSpansPreservesExactByteOffsets(t *testing.T) {
 </mapper>`
 
 	xm := xmlparser.Parse("UserMapper.xml", xmlText)
-	spans := ExtractXMLSpans(xm)
+	spans := ExtractXMLSpans(xm, xmlText)
 	if len(spans) != 1 {
 		t.Fatalf("expected 1 span, got %d", len(spans))
 	}
@@ -97,7 +97,7 @@ func TestXMLCharacterEntitiesPreserveExactOffsets(t *testing.T) {
 </mapper>`
 
 	xm := xmlparser.Parse("UserMapper.xml", xmlText)
-	spans := ExtractXMLSpans(xm)
+	spans := ExtractXMLSpans(xm, xmlText)
 	if len(spans) != 1 {
 		t.Fatalf("expected 1 span, got %d", len(spans))
 	}
@@ -162,7 +162,7 @@ func TestScopedAliasesAcrossUnionAndSubqueries(t *testing.T) {
   </select>
 </mapper>`
 	xm := xmlparser.Parse("M.xml", xmlText)
-	spans := ExtractXMLSpans(xm)
+	spans := ExtractXMLSpans(xm, xmlText)
 	a := AnalyzeSQL(spans[0])
 
 	if len(a.Scopes) < 2 {
@@ -204,7 +204,7 @@ func TestCaseEndAliasForUpdateOfAndExtractFrom(t *testing.T) {
   </select>
 </mapper>`
 	xm := xmlparser.Parse("M.xml", xmlText)
-	spans := ExtractXMLSpans(xm)
+	spans := ExtractXMLSpans(xm, xmlText)
 	a := AnalyzeSQL(spans[0])
 
 	foundAfterExtract := false

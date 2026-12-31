@@ -80,7 +80,7 @@ func TestParseBrokenAndPartialXMLNeverPanics(t *testing.T) {
 			t.Fatalf("Parse returned nil for %q", src)
 		}
 		// Cursor at very end of partial document must not panic.
-		_ = ContextAt(xm, 0, len(src))
+		_ = ContextAt(xm, src, 0, len(src))
 	}
 
 	// Verify ContextAt classifies partial placeholder expression accurately.
@@ -89,7 +89,7 @@ func TestParseBrokenAndPartialXMLNeverPanics(t *testing.T) {
   SELECT * FROM t WHERE name = #{user.
 `
 	xm := Parse("partial.xml", partialPH)
-	ctx := ContextAt(xm, 2, len("  SELECT * FROM t WHERE name = #{user."))
+	ctx := ContextAt(xm, partialPH, 2, len("  SELECT * FROM t WHERE name = #{user."))
 	if ctx.Kind != CursorPlaceholderExpr || ctx.Prefix != "user." || ctx.StatementID != "find" {
 		t.Fatalf("unexpected cursor context: %+v", ctx)
 	}
@@ -160,7 +160,7 @@ func TestContextAtNoInfiniteLoopCDATAAndMultilineAttrs(t *testing.T) {
 			done := make(chan CursorContext, 1)
 			go func() {
 				xm := Parse("test.xml", tc.src)
-				done <- ContextAt(xm, tc.line, tc.col)
+				done <- ContextAt(xm, tc.src, tc.line, tc.col)
 			}()
 			select {
 			case got := <-done:

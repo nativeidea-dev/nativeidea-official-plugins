@@ -13,10 +13,14 @@ import (
 )
 
 var (
-	javaLangOnce   sync.Once
-	javaLang       *gotreesitter.Language
-	kotlinLangOnce sync.Once
-	kotlinLang     *gotreesitter.Language
+	javaLangOnce         sync.Once
+	javaLang             *gotreesitter.Language
+	javaParserPoolOnce   sync.Once
+	javaParserPool       *gotreesitter.ParserPool
+	kotlinLangOnce       sync.Once
+	kotlinLang           *gotreesitter.Language
+	kotlinParserPoolOnce sync.Once
+	kotlinParserPool     *gotreesitter.ParserPool
 )
 
 func getJavaLang() *gotreesitter.Language {
@@ -26,6 +30,13 @@ func getJavaLang() *gotreesitter.Language {
 	return javaLang
 }
 
+func getJavaParserPool() *gotreesitter.ParserPool {
+	javaParserPoolOnce.Do(func() {
+		javaParserPool = gotreesitter.NewParserPool(getJavaLang())
+	})
+	return javaParserPool
+}
+
 func getKotlinLang() *gotreesitter.Language {
 	kotlinLangOnce.Do(func() {
 		kotlinLang = kotlingrammar.Language()
@@ -33,32 +44,45 @@ func getKotlinLang() *gotreesitter.Language {
 	return kotlinLang
 }
 
+func getKotlinParserPool() *gotreesitter.ParserPool {
+	kotlinParserPoolOnce.Do(func() {
+		kotlinParserPool = gotreesitter.NewParserPool(getKotlinLang())
+	})
+	return kotlinParserPool
+}
+
+// DrainPools releases cached gotreesitter arenas held in global pools so the Go GC
+// can reclaim parse arena memory after bulk indexing or workspace reset.
+func DrainPools() {
+	gotreesitter.DrainArenaPools()
+}
+
 // BaseMapperBuiltins lists standard MyBatis-Plus 2 and MyBatis-Plus 3 BaseMapper methods
 // that do not require an XML statement when inherited (or overridden via BaseMapper<T>).
 var BaseMapperBuiltins = map[string]bool{
-	"insert":            true,
-	"insertAllColumn":   true,
-	"insertOrUpdate":    true,
-	"deleteById":        true,
-	"deleteByIds":       true,
-	"deleteByMap":       true,
-	"delete":            true,
-	"deleteBatchIds":    true,
-	"updateById":        true,
+	"insert":              true,
+	"insertAllColumn":     true,
+	"insertOrUpdate":      true,
+	"deleteById":          true,
+	"deleteByIds":         true,
+	"deleteByMap":         true,
+	"delete":              true,
+	"deleteBatchIds":      true,
+	"updateById":          true,
 	"updateAllColumnById": true,
-	"update":            true,
-	"selectById":        true,
-	"selectByIds":       true,
-	"selectBatchIds":    true,
-	"selectByMap":       true,
-	"selectOne":         true,
-	"exists":            true,
-	"selectCount":       true,
-	"selectList":        true,
-	"selectMaps":        true,
-	"selectObjs":        true,
-	"selectPage":        true,
-	"selectMapsPage":    true,
+	"update":              true,
+	"selectById":          true,
+	"selectByIds":         true,
+	"selectBatchIds":      true,
+	"selectByMap":         true,
+	"selectOne":           true,
+	"exists":              true,
+	"selectCount":         true,
+	"selectList":          true,
+	"selectMaps":          true,
+	"selectObjs":          true,
+	"selectPage":          true,
+	"selectMapsPage":      true,
 }
 
 // IsBaseMapperBuiltin reports whether methodName is a standard MyBatis-Plus 2/3 BaseMapper method.
@@ -68,27 +92,52 @@ func IsBaseMapperBuiltin(methodName string) bool {
 
 // Parse parses a Java or Kotlin source file using pure-Go gotreesitter.
 func Parse(filePath, text string) *model.JavaFile {
-	ext := strings.ToLower(filepath.Ext(filePath))
-	if ext == ".kt" || ext == ".kts" {
-		return parseKotlin(filePath, text)
-	}
-	return parseJava(filePath, text)
+	return parseSource(filePath, text, false, nil)
 }
 
-func parseJava(filePath, text string) *model.JavaFile {
+// ParseForIndex parses a Java or Kotlin source file into a compact representation
+// suitable for long-lived workspace indexing: non-interface method lists, raw annotations,
+// supertypes, and non-interface import maps are omitted, and all retained strings are
+// detached/interned so no substring aliases pin raw source buffers.
+func ParseForIndex(filePath, text string, intern *model.StringInterner) *model.JavaFile {
+	return parseSource(filePath, text, true, intern)
+}
+
+func parseSource(filePath, text string, forIndex bool, intern *model.StringInterner) *model.JavaFile {
+	ext := strings.ToLower(filepath.Ext(filePath))
+	if ext == ".kt" || ext == ".kts" {
+		return parseKotlin(filePath, text, forIndex, intern)
+	}
+	return parseJava(filePath, text, forIndex, intern)
+}
+
+func containsSQLAnnotationToken(text string) bool {
+	return strings.Contains(text, "@Select") ||
+		strings.Contains(text, "@Update") ||
+		strings.Contains(text, "@Delete") ||
+		strings.Contains(text, "@Insert")
+}
+
+func parseJava(filePath, text string, forIndex bool, intern *model.StringInterner) *model.JavaFile {
 	lang := getJavaLang()
 	src := []byte(text)
 	li := model.NewLineIndex(text)
 	jf := &model.JavaFile{
-		FilePath: filePath,
-		Language: "java",
-		Imports:  make(map[string]string),
-		Text:     text,
+		FilePath:         intern.Intern(filePath),
+		Language:         "java",
+		Imports:          make(map[string]string),
+		ImportInsertLine: model.FindImportInsertLine(text),
+		HasAnnotationSQL: containsSQLAnnotationToken(text),
 	}
 
-	parser := gotreesitter.NewParser(lang)
-	tree, err := parser.Parse(src)
+	tree, err := getJavaParserPool().Parse(src)
+	if tree != nil {
+		defer tree.Release()
+	}
 	if err != nil || tree == nil || tree.RootNode() == nil {
+		if forIndex {
+			jf.Imports = nil
+		}
 		return jf
 	}
 	root := tree.RootNode()
@@ -98,14 +147,14 @@ func parseJava(filePath, text string) *model.JavaFile {
 		ch := root.Child(i)
 		switch ch.Type(lang) {
 		case "package_declaration":
-			jf.Package = extractJavaPackage(ch, lang, src)
+			jf.Package = intern.Intern(extractJavaPackage(ch, lang, src))
 		case "import_declaration":
 			imp, wildcard := extractJavaImport(ch, lang, src)
 			if wildcard && imp != "" {
-				jf.WildcardImports = append(jf.WildcardImports, imp)
+				jf.WildcardImports = append(jf.WildcardImports, intern.Intern(imp))
 			} else if imp != "" {
 				if dot := strings.LastIndexByte(imp, '.'); dot >= 0 {
-					jf.Imports[imp[dot+1:]] = imp
+					jf.Imports[intern.Intern(imp[dot+1:])] = intern.Intern(imp)
 				}
 			}
 		}
@@ -122,7 +171,7 @@ func parseJava(filePath, text string) *model.JavaFile {
 			typ := ch.Type(lang)
 			switch typ {
 			case "interface_declaration", "class_declaration", "record_declaration":
-				jt := parseJavaType(ch, typ, jf, enclosingFQN, lang, src, li)
+				jt := parseJavaType(ch, typ, jf, enclosingFQN, lang, src, li, forIndex, intern)
 				if jt != nil {
 					jf.Types = append(jf.Types, jt)
 					if body := findChildOfType(ch, lang, "interface_body", "class_body", "record_body"); body != nil {
@@ -134,10 +183,34 @@ func parseJava(filePath, text string) *model.JavaFile {
 	}
 	walkTypes(root, "")
 
+	if forIndex {
+		compactJavaFileForIndex(jf)
+	}
 	return jf
 }
 
-func parseJavaType(node *gotreesitter.Node, nodeKind string, jf *model.JavaFile, enclosingFQN string, lang *gotreesitter.Language, src []byte, li *model.LineIndex) *model.JavaType {
+func compactJavaFileForIndex(jf *model.JavaFile) {
+	hasInterface := false
+	for _, jt := range jf.Types {
+		if jt.Kind == "interface" {
+			hasInterface = true
+		} else {
+			jt.Imports = nil
+			jt.WildcardImports = nil
+		}
+	}
+	if !hasInterface {
+		jf.Imports = nil
+		jf.WildcardImports = nil
+	} else if len(jf.Imports) == 0 {
+		jf.Imports = nil
+		for _, jt := range jf.Types {
+			jt.Imports = nil
+		}
+	}
+}
+
+func parseJavaType(node *gotreesitter.Node, nodeKind string, jf *model.JavaFile, enclosingFQN string, lang *gotreesitter.Language, src []byte, li *model.LineIndex, forIndex bool, intern *model.StringInterner) *model.JavaType {
 	nameNode := node.ChildByFieldName("name", lang)
 	if nameNode == nil {
 		nameNode = findChildOfType(node, lang, "identifier")
@@ -145,7 +218,7 @@ func parseJavaType(node *gotreesitter.Node, nodeKind string, jf *model.JavaFile,
 	if nameNode == nil {
 		return nil
 	}
-	name := strings.TrimSpace(nameNode.Text(src))
+	name := intern.Intern(strings.TrimSpace(nameNode.Text(src)))
 	if name == "" {
 		return nil
 	}
@@ -160,44 +233,53 @@ func parseJavaType(node *gotreesitter.Node, nodeKind string, jf *model.JavaFile,
 
 	fqn := name
 	if enclosingFQN != "" {
-		fqn = enclosingFQN + "." + name
+		fqn = intern.Intern(enclosingFQN + "." + name)
 	} else if jf.Package != "" {
-		fqn = jf.Package + "." + name
+		fqn = intern.Intern(jf.Package + "." + name)
 	}
 
 	jt := &model.JavaType{
-		FilePath:        jf.FilePath,
-		Language:        "java",
-		Package:         jf.Package,
-		Name:            name,
-		FQN:             fqn,
-		Kind:            kind,
-		NameRange:       nodeRange(nameNode, li),
-		DeclRange:       nodeRange(node, li),
-		Imports:         jf.Imports,
-		WildcardImports: jf.WildcardImports,
+		FilePath:  jf.FilePath,
+		Language:  "java",
+		Package:   jf.Package,
+		Name:      name,
+		FQN:       fqn,
+		Kind:      kind,
+		NameRange: nodeRange(nameNode, li),
+		DeclRange: nodeRange(node, li),
+	}
+	if !forIndex || kind == "interface" {
+		jt.Imports = jf.Imports
+		jt.WildcardImports = jf.WildcardImports
 	}
 
 	// Annotations & modifiers.
 	if mods := findChildOfType(node, lang, "modifiers"); mods != nil {
-		jt.Annotations = parseJavaAnnotations(mods, lang, src, li)
-		applyTypeAnnotations(jt)
+		anns := parseJavaAnnotations(mods, lang, src, li, intern)
+		applyTypeAnnotations(jt, anns, intern)
+		if !forIndex {
+			jt.Annotations = anns
+		}
 	}
 
 	// Supertypes (extends / implements).
+	var supertypes []model.SuperTypeRef
 	for i := 0; i < node.ChildCount(); i++ {
 		ch := node.Child(i)
 		switch ch.Type(lang) {
 		case "extends_interfaces", "superclass", "super_interfaces":
-			extractJavaSupertypes(ch, lang, src, jf, jt)
+			extractJavaSupertypes(ch, lang, src, jf, &supertypes, intern)
 		}
 	}
-	classifyMyBatisPlusSupertypes(jt)
+	classifyMyBatisPlusSupertypes(jt, supertypes, jf.Imports, jf.Package, intern)
+	if !forIndex {
+		jt.Supertypes = supertypes
+	}
 
 	// Record header parameters act as entity fields.
 	if nodeKind == "record_declaration" {
 		if fp := findChildOfType(node, lang, "formal_parameters"); fp != nil {
-			params := parseJavaParams(fp, lang, src, li, jf)
+			params := parseJavaParams(fp, lang, src, li, jf, intern)
 			for _, p := range params {
 				jt.Fields = append(jt.Fields, model.JavaField{
 					Name:       p.Name,
@@ -212,17 +294,25 @@ func parseJavaType(node *gotreesitter.Node, nodeKind string, jf *model.JavaFile,
 	}
 
 	// Body members: methods and fields.
+	// In index mode, only interfaces (Mappers / IService) need method metadata; classes/records only need fields & injections.
+	parseMethods := !forIndex || kind == "interface"
 	body := findChildOfType(node, lang, "interface_body", "class_body")
 	if body != nil {
 		for i := 0; i < body.ChildCount(); i++ {
 			member := body.Child(i)
 			switch member.Type(lang) {
 			case "method_declaration":
-				if m, ok := parseJavaMethod(member, lang, src, li, jf); ok {
+				if !parseMethods {
+					continue
+				}
+				if m, ok := parseJavaMethod(member, lang, src, li, jf, forIndex, intern); ok {
+					if m.HasAnnotationSQL {
+						jf.HasAnnotationSQL = true
+					}
 					jt.Methods = append(jt.Methods, m)
 				}
 			case "field_declaration":
-				fields, injections := parseJavaField(member, lang, src, li, jf)
+				fields, injections := parseJavaField(member, lang, src, li, jf, forIndex, intern)
 				jt.Fields = append(jt.Fields, fields...)
 				jt.Injections = append(jt.Injections, injections...)
 			}
@@ -232,7 +322,7 @@ func parseJavaType(node *gotreesitter.Node, nodeKind string, jf *model.JavaFile,
 	return jt
 }
 
-func parseJavaMethod(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte, li *model.LineIndex, jf *model.JavaFile) (model.JavaMethod, bool) {
+func parseJavaMethod(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte, li *model.LineIndex, jf *model.JavaFile, forIndex bool, intern *model.StringInterner) (model.JavaMethod, bool) {
 	nameNode := node.ChildByFieldName("name", lang)
 	if nameNode == nil {
 		nameNode = findChildOfType(node, lang, "identifier")
@@ -241,13 +331,13 @@ func parseJavaMethod(node *gotreesitter.Node, lang *gotreesitter.Language, src [
 		return model.JavaMethod{}, false
 	}
 	m := model.JavaMethod{
-		Name:      strings.TrimSpace(nameNode.Text(src)),
+		Name:      intern.Intern(strings.TrimSpace(nameNode.Text(src))),
 		NameRange: nodeRange(nameNode, li),
 		DeclRange: nodeRange(node, li),
 	}
 
 	if mods := findChildOfType(node, lang, "modifiers"); mods != nil {
-		m.Annotations = parseJavaAnnotations(mods, lang, src, li)
+		anns := parseJavaAnnotations(mods, lang, src, li, intern)
 		for i := 0; i < mods.ChildCount(); i++ {
 			ch := mods.Child(i)
 			ct := ch.Type(lang)
@@ -263,12 +353,15 @@ func parseJavaMethod(node *gotreesitter.Node, lang *gotreesitter.Language, src [
 				m.IsPrivate = true
 			}
 		}
-		classifyMethodAnnotations(&m)
+		classifyMethodAnnotations(&m, anns)
+		if !forIndex {
+			m.Annotations = anns
+		}
 	}
 
 	if retNode := node.ChildByFieldName("type", lang); retNode != nil {
-		m.ReturnType = strings.TrimSpace(retNode.Text(src))
-		m.ReturnInnerType = extractInnerGenericType(m.ReturnType)
+		m.ReturnType = intern.Intern(strings.TrimSpace(retNode.Text(src)))
+		m.ReturnInnerType = intern.Intern(extractInnerGenericType(m.ReturnType))
 	}
 
 	if bodyNode := node.ChildByFieldName("body", lang); bodyNode != nil {
@@ -278,15 +371,15 @@ func parseJavaMethod(node *gotreesitter.Node, lang *gotreesitter.Language, src [
 	}
 
 	if paramsNode := node.ChildByFieldName("parameters", lang); paramsNode != nil {
-		m.Params = parseJavaParams(paramsNode, lang, src, li, jf)
+		m.Params = parseJavaParams(paramsNode, lang, src, li, jf, intern)
 	} else if fp := findChildOfType(node, lang, "formal_parameters"); fp != nil {
-		m.Params = parseJavaParams(fp, lang, src, li, jf)
+		m.Params = parseJavaParams(fp, lang, src, li, jf, intern)
 	}
 
 	return m, m.Name != ""
 }
 
-func parseJavaParams(fp *gotreesitter.Node, lang *gotreesitter.Language, src []byte, li *model.LineIndex, jf *model.JavaFile) []model.JavaParam {
+func parseJavaParams(fp *gotreesitter.Node, lang *gotreesitter.Language, src []byte, li *model.LineIndex, jf *model.JavaFile, intern *model.StringInterner) []model.JavaParam {
 	var out []model.JavaParam
 	for i := 0; i < fp.ChildCount(); i++ {
 		ch := fp.Child(i)
@@ -332,23 +425,24 @@ func parseJavaParams(fp *gotreesitter.Node, lang *gotreesitter.Language, src []b
 		if nameNode == nil {
 			continue
 		}
+		typeText = intern.Intern(typeText)
 		p := model.JavaParam{
-			Name:        strings.TrimSpace(nameNode.Text(src)),
+			Name:        intern.Intern(strings.TrimSpace(nameNode.Text(src))),
 			TypeName:    typeText,
-			TypeSimple:  simpleTypeName(typeText),
-			TypeFQN:     ResolveTypeFQN(typeText, jf.Imports, jf.Package),
+			TypeSimple:  intern.Intern(simpleTypeName(typeText)),
+			TypeFQN:     intern.Intern(ResolveTypeFQN(typeText, jf.Imports, jf.Package)),
 			NameRange:   nodeRange(nameNode, li),
 			ParamRange:  nodeRange(ch, li),
 			StartOffset: int(ch.StartByte()),
 		}
 		if mods := findChildOfType(ch, lang, "modifiers"); mods != nil {
-			for _, ann := range parseJavaAnnotations(mods, lang, src, li) {
+			for _, ann := range parseJavaAnnotations(mods, lang, src, li, intern) {
 				if ann.Name == "Param" {
 					p.HasParamAnnotation = true
 					if v := ann.Value; v != "" {
-						p.ParamAlias = v
+						p.ParamAlias = intern.Intern(v)
 					} else if v := ann.Params["value"]; v != "" {
-						p.ParamAlias = v
+						p.ParamAlias = intern.Intern(v)
 					}
 				}
 			}
@@ -358,17 +452,17 @@ func parseJavaParams(fp *gotreesitter.Node, lang *gotreesitter.Language, src []b
 	return out
 }
 
-func parseJavaField(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte, li *model.LineIndex, jf *model.JavaFile) ([]model.JavaField, []model.InjectionPoint) {
+func parseJavaField(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte, li *model.LineIndex, jf *model.JavaFile, forIndex bool, intern *model.StringInterner) ([]model.JavaField, []model.InjectionPoint) {
 	var anns []model.JavaAnnotation
 	if mods := findChildOfType(node, lang, "modifiers"); mods != nil {
-		anns = parseJavaAnnotations(mods, lang, src, li)
+		anns = parseJavaAnnotations(mods, lang, src, li, intern)
 	}
 	typeText := ""
 	if tn := node.ChildByFieldName("type", lang); tn != nil {
-		typeText = strings.TrimSpace(tn.Text(src))
+		typeText = intern.Intern(strings.TrimSpace(tn.Text(src)))
 	}
-	simple := simpleTypeName(typeText)
-	fqn := ResolveTypeFQN(typeText, jf.Imports, jf.Package)
+	simple := intern.Intern(simpleTypeName(typeText))
+	fqn := intern.Intern(ResolveTypeFQN(typeText, jf.Imports, jf.Package))
 
 	var fields []model.JavaField
 	var injections []model.InjectionPoint
@@ -384,20 +478,25 @@ func parseJavaField(node *gotreesitter.Node, lang *gotreesitter.Language, src []
 		case "TableId":
 			isID = true
 			if a.Value != "" {
-				colName = a.Value
+				colName = intern.Intern(a.Value)
 			} else if v := a.Params["value"]; v != "" {
-				colName = v
+				colName = intern.Intern(v)
 			}
 		case "TableField":
 			if a.Value != "" {
-				colName = a.Value
+				colName = intern.Intern(a.Value)
 			} else if v := a.Params["value"]; v != "" {
-				colName = v
+				colName = intern.Intern(v)
 			}
 			if strings.EqualFold(a.Params["exist"], "false") {
 				exist = false
 			}
 		}
+	}
+
+	var storedAnns []model.JavaAnnotation
+	if !forIndex {
+		storedAnns = anns
 	}
 
 	for i := 0; i < node.ChildCount(); i++ {
@@ -412,7 +511,7 @@ func parseJavaField(node *gotreesitter.Node, lang *gotreesitter.Language, src []
 		if nameNode == nil {
 			continue
 		}
-		fname := strings.TrimSpace(nameNode.Text(src))
+		fname := intern.Intern(strings.TrimSpace(nameNode.Text(src)))
 		nr := nodeRange(nameNode, li)
 		fields = append(fields, model.JavaField{
 			Name:        fname,
@@ -423,7 +522,7 @@ func parseJavaField(node *gotreesitter.Node, lang *gotreesitter.Language, src []
 			Exist:       exist,
 			IsTableID:   isID,
 			NameRange:   nr,
-			Annotations: anns,
+			Annotations: storedAnns,
 		})
 		if injAnno != "" && simple != "" {
 			injections = append(injections, model.InjectionPoint{
@@ -439,7 +538,7 @@ func parseJavaField(node *gotreesitter.Node, lang *gotreesitter.Language, src []
 	return fields, injections
 }
 
-func parseJavaAnnotations(mods *gotreesitter.Node, lang *gotreesitter.Language, src []byte, li *model.LineIndex) []model.JavaAnnotation {
+func parseJavaAnnotations(mods *gotreesitter.Node, lang *gotreesitter.Language, src []byte, li *model.LineIndex, intern *model.StringInterner) []model.JavaAnnotation {
 	var out []model.JavaAnnotation
 	for i := 0; i < mods.ChildCount(); i++ {
 		ch := mods.Child(i)
@@ -448,7 +547,7 @@ func parseJavaAnnotations(mods *gotreesitter.Node, lang *gotreesitter.Language, 
 			continue
 		}
 		raw := strings.TrimSpace(ch.Text(src))
-		ann := parseAnnotationText(raw, nodeRange(ch, li))
+		ann := parseAnnotationText(raw, nodeRange(ch, li), intern)
 		if ann.Name != "" {
 			out = append(out, ann)
 		}
@@ -456,7 +555,7 @@ func parseJavaAnnotations(mods *gotreesitter.Node, lang *gotreesitter.Language, 
 	return out
 }
 
-func extractJavaSupertypes(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte, jf *model.JavaFile, jt *model.JavaType) {
+func extractJavaSupertypes(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte, jf *model.JavaFile, out *[]model.SuperTypeRef, intern *model.StringInterner) {
 	var walk func(n *gotreesitter.Node)
 	walk = func(n *gotreesitter.Node) {
 		if n == nil {
@@ -464,9 +563,9 @@ func extractJavaSupertypes(node *gotreesitter.Node, lang *gotreesitter.Language,
 		}
 		switch n.Type(lang) {
 		case "generic_type", "type_identifier", "scoped_type_identifier":
-			ref := parseSuperTypeText(strings.TrimSpace(n.Text(src)), jf)
+			ref := parseSuperTypeText(strings.TrimSpace(n.Text(src)), jf, intern)
 			if ref.Name != "" {
-				jt.Supertypes = append(jt.Supertypes, ref)
+				*out = append(*out, ref)
 			}
 			return
 		}
@@ -501,20 +600,26 @@ func extractJavaImport(node *gotreesitter.Node, lang *gotreesitter.Language, src
 
 // --- Kotlin Parser ---
 
-func parseKotlin(filePath, text string) *model.JavaFile {
+func parseKotlin(filePath, text string, forIndex bool, intern *model.StringInterner) *model.JavaFile {
 	lang := getKotlinLang()
 	src := []byte(text)
 	li := model.NewLineIndex(text)
 	jf := &model.JavaFile{
-		FilePath: filePath,
-		Language: "kotlin",
-		Imports:  make(map[string]string),
-		Text:     text,
+		FilePath:         intern.Intern(filePath),
+		Language:         "kotlin",
+		Imports:          make(map[string]string),
+		ImportInsertLine: model.FindImportInsertLine(text),
+		HasAnnotationSQL: containsSQLAnnotationToken(text),
 	}
 
-	parser := gotreesitter.NewParser(lang)
-	tree, err := parser.Parse(src)
+	tree, err := getKotlinParserPool().Parse(src)
+	if tree != nil {
+		defer tree.Release()
+	}
 	if err != nil || tree == nil || tree.RootNode() == nil {
+		if forIndex {
+			jf.Imports = nil
+		}
 		return jf
 	}
 	root := tree.RootNode()
@@ -530,7 +635,7 @@ func parseKotlin(filePath, text string) *model.JavaFile {
 			case "package_header":
 				raw := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ch.Text(src)), "package"))
 				raw = strings.TrimSuffix(raw, ";")
-				jf.Package = strings.TrimSpace(raw)
+				jf.Package = intern.Intern(strings.TrimSpace(raw))
 			case "import_list":
 				walkTop(ch)
 			case "import_header":
@@ -540,30 +645,33 @@ func parseKotlin(filePath, text string) *model.JavaFile {
 					target := strings.TrimSpace(raw[:asIdx])
 					alias := strings.TrimSpace(raw[asIdx+4:])
 					if alias != "" && target != "" {
-						jf.Imports[alias] = target
+						jf.Imports[intern.Intern(alias)] = intern.Intern(target)
 					}
 				} else if strings.HasSuffix(raw, ".*") {
-					jf.WildcardImports = append(jf.WildcardImports, strings.TrimSuffix(raw, ".*"))
+					jf.WildcardImports = append(jf.WildcardImports, intern.Intern(strings.TrimSuffix(raw, ".*")))
 				} else if dot := strings.LastIndexByte(raw, '.'); dot >= 0 {
-					jf.Imports[raw[dot+1:]] = raw
+					jf.Imports[intern.Intern(raw[dot+1:])] = intern.Intern(raw)
 				}
 			case "class_declaration", "object_declaration":
-				if jt := parseKotlinType(ch, jf, "", lang, src, li); jt != nil {
+				if jt := parseKotlinType(ch, jf, "", lang, src, li, forIndex, intern); jt != nil {
 					jf.Types = append(jf.Types, jt)
 				}
 			}
 		}
 	}
 	walkTop(root)
+	if forIndex {
+		compactJavaFileForIndex(jf)
+	}
 	return jf
 }
 
-func parseKotlinType(node *gotreesitter.Node, jf *model.JavaFile, enclosingFQN string, lang *gotreesitter.Language, src []byte, li *model.LineIndex) *model.JavaType {
+func parseKotlinType(node *gotreesitter.Node, jf *model.JavaFile, enclosingFQN string, lang *gotreesitter.Language, src []byte, li *model.LineIndex, forIndex bool, intern *model.StringInterner) *model.JavaType {
 	nameNode := findChildOfType(node, lang, "type_identifier", "simple_identifier")
 	if nameNode == nil {
 		return nil
 	}
-	name := strings.TrimSpace(nameNode.Text(src))
+	name := intern.Intern(strings.TrimSpace(nameNode.Text(src)))
 	if name == "" {
 		return nil
 	}
@@ -591,60 +699,76 @@ func parseKotlinType(node *gotreesitter.Node, jf *model.JavaFile, enclosingFQN s
 
 	fqn := name
 	if enclosingFQN != "" {
-		fqn = enclosingFQN + "." + name
+		fqn = intern.Intern(enclosingFQN + "." + name)
 	} else if jf.Package != "" {
-		fqn = jf.Package + "." + name
+		fqn = intern.Intern(jf.Package + "." + name)
 	}
 
 	jt := &model.JavaType{
-		FilePath:        jf.FilePath,
-		Language:        "kotlin",
-		Package:         jf.Package,
-		Name:            name,
-		FQN:             fqn,
-		Kind:            kind,
-		NameRange:       nodeRange(nameNode, li),
-		DeclRange:       nodeRange(node, li),
-		Imports:         jf.Imports,
-		WildcardImports: jf.WildcardImports,
+		FilePath:  jf.FilePath,
+		Language:  "kotlin",
+		Package:   jf.Package,
+		Name:      name,
+		FQN:       fqn,
+		Kind:      kind,
+		NameRange: nodeRange(nameNode, li),
+		DeclRange: nodeRange(node, li),
+	}
+	if !forIndex || kind == "interface" {
+		jt.Imports = jf.Imports
+		jt.WildcardImports = jf.WildcardImports
 	}
 
 	if mods := findChildOfType(node, lang, "modifiers"); mods != nil {
-		jt.Annotations = parseKotlinAnnotations(mods, lang, src, li)
-		applyTypeAnnotations(jt)
+		anns := parseKotlinAnnotations(mods, lang, src, li, intern)
+		applyTypeAnnotations(jt, anns, intern)
+		if !forIndex {
+			jt.Annotations = anns
+		}
 	}
 
 	// Supertypes (delegation_specifier).
+	var supertypes []model.SuperTypeRef
 	for i := 0; i < node.ChildCount(); i++ {
 		ch := node.Child(i)
 		if ch.Type(lang) == "delegation_specifier" || ch.Type(lang) == "delegation_specifiers" {
-			extractKotlinSupertypes(ch, lang, src, jf, jt)
+			extractKotlinSupertypes(ch, lang, src, jf, &supertypes, intern)
 		}
 	}
-	classifyMyBatisPlusSupertypes(jt)
+	classifyMyBatisPlusSupertypes(jt, supertypes, jf.Imports, jf.Package, intern)
+	if !forIndex {
+		jt.Supertypes = supertypes
+	}
 
 	// Primary constructor properties (val/var in Kotlin data classes).
 	if pc := findChildOfType(node, lang, "primary_constructor"); pc != nil {
 		for i := 0; i < pc.ChildCount(); i++ {
 			cp := pc.Child(i)
 			if cp.Type(lang) == "class_parameter" {
-				if f, ok := parseKotlinClassParam(cp, lang, src, li, jf); ok {
+				if f, ok := parseKotlinClassParam(cp, lang, src, li, jf, forIndex, intern); ok {
 					jt.Fields = append(jt.Fields, f)
 				}
 			}
 		}
 	}
 
+	parseMethods := !forIndex || kind == "interface"
 	if body := findChildOfType(node, lang, "class_body"); body != nil {
 		for i := 0; i < body.ChildCount(); i++ {
 			member := body.Child(i)
 			switch member.Type(lang) {
 			case "function_declaration":
-				if m, ok := parseKotlinFunction(member, lang, src, li, jf); ok {
+				if !parseMethods {
+					continue
+				}
+				if m, ok := parseKotlinFunction(member, lang, src, li, jf, forIndex, intern); ok {
+					if m.HasAnnotationSQL {
+						jf.HasAnnotationSQL = true
+					}
 					jt.Methods = append(jt.Methods, m)
 				}
 			case "property_declaration":
-				if f, inj, ok := parseKotlinProperty(member, lang, src, li, jf); ok {
+				if f, inj, ok := parseKotlinProperty(member, lang, src, li, jf, forIndex, intern); ok {
 					jt.Fields = append(jt.Fields, f)
 					if inj != nil {
 						jt.Injections = append(jt.Injections, *inj)
@@ -657,14 +781,14 @@ func parseKotlinType(node *gotreesitter.Node, jf *model.JavaFile, enclosingFQN s
 	return jt
 }
 
-func parseKotlinAnnotations(mods *gotreesitter.Node, lang *gotreesitter.Language, src []byte, li *model.LineIndex) []model.JavaAnnotation {
+func parseKotlinAnnotations(mods *gotreesitter.Node, lang *gotreesitter.Language, src []byte, li *model.LineIndex, intern *model.StringInterner) []model.JavaAnnotation {
 	var out []model.JavaAnnotation
 	for i := 0; i < mods.ChildCount(); i++ {
 		ch := mods.Child(i)
 		if ch.Type(lang) != "annotation" {
 			continue
 		}
-		ann := parseAnnotationText(strings.TrimSpace(ch.Text(src)), nodeRange(ch, li))
+		ann := parseAnnotationText(strings.TrimSpace(ch.Text(src)), nodeRange(ch, li), intern)
 		if ann.Name != "" {
 			out = append(out, ann)
 		}
@@ -672,25 +796,25 @@ func parseKotlinAnnotations(mods *gotreesitter.Node, lang *gotreesitter.Language
 	return out
 }
 
-func extractKotlinSupertypes(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte, jf *model.JavaFile, jt *model.JavaType) {
+func extractKotlinSupertypes(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte, jf *model.JavaFile, out *[]model.SuperTypeRef, intern *model.StringInterner) {
 	if node.Type(lang) == "delegation_specifier" {
 		raw := strings.TrimSpace(node.Text(src))
 		// Strip trailing constructor call "()" if present.
 		if paren := strings.IndexByte(raw, '('); paren > 0 {
 			raw = strings.TrimSpace(raw[:paren])
 		}
-		ref := parseSuperTypeText(raw, jf)
+		ref := parseSuperTypeText(raw, jf, intern)
 		if ref.Name != "" {
-			jt.Supertypes = append(jt.Supertypes, ref)
+			*out = append(*out, ref)
 		}
 		return
 	}
 	for i := 0; i < node.ChildCount(); i++ {
-		extractKotlinSupertypes(node.Child(i), lang, src, jf, jt)
+		extractKotlinSupertypes(node.Child(i), lang, src, jf, out, intern)
 	}
 }
 
-func parseKotlinClassParam(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte, li *model.LineIndex, jf *model.JavaFile) (model.JavaField, bool) {
+func parseKotlinClassParam(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte, li *model.LineIndex, jf *model.JavaFile, forIndex bool, intern *model.StringInterner) (model.JavaField, bool) {
 	nameNode := findChildOfType(node, lang, "simple_identifier")
 	if nameNode == nil {
 		return model.JavaField{}, false
@@ -698,25 +822,28 @@ func parseKotlinClassParam(node *gotreesitter.Node, lang *gotreesitter.Language,
 	typeNode := findChildOfType(node, lang, "user_type", "nullable_type")
 	typeText := ""
 	if typeNode != nil {
-		typeText = strings.TrimSuffix(strings.TrimSpace(typeNode.Text(src)), "?")
+		typeText = intern.Intern(strings.TrimSuffix(strings.TrimSpace(typeNode.Text(src)), "?"))
 	}
-	simple := simpleTypeName(typeText)
+	simple := intern.Intern(simpleTypeName(typeText))
 	f := model.JavaField{
-		Name:       strings.TrimSpace(nameNode.Text(src)),
+		Name:       intern.Intern(strings.TrimSpace(nameNode.Text(src))),
 		TypeName:   typeText,
 		TypeSimple: simple,
-		TypeFQN:    ResolveTypeFQN(typeText, jf.Imports, jf.Package),
+		TypeFQN:    intern.Intern(ResolveTypeFQN(typeText, jf.Imports, jf.Package)),
 		Exist:      true,
 		NameRange:  nodeRange(nameNode, li),
 	}
 	if mods := findChildOfType(node, lang, "modifiers"); mods != nil {
-		f.Annotations = parseKotlinAnnotations(mods, lang, src, li)
-		for _, a := range f.Annotations {
+		anns := parseKotlinAnnotations(mods, lang, src, li, intern)
+		if !forIndex {
+			f.Annotations = anns
+		}
+		for _, a := range anns {
 			if a.Name == "TableId" {
 				f.IsTableID = true
-				f.ColumnName = firstNonEmpty(a.Value, a.Params["value"])
+				f.ColumnName = intern.Intern(firstNonEmpty(a.Value, a.Params["value"]))
 			} else if a.Name == "TableField" {
-				f.ColumnName = firstNonEmpty(a.Value, a.Params["value"])
+				f.ColumnName = intern.Intern(firstNonEmpty(a.Value, a.Params["value"]))
 				if strings.EqualFold(a.Params["exist"], "false") {
 					f.Exist = false
 				}
@@ -726,10 +853,10 @@ func parseKotlinClassParam(node *gotreesitter.Node, lang *gotreesitter.Language,
 	return f, f.Name != ""
 }
 
-func parseKotlinProperty(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte, li *model.LineIndex, jf *model.JavaFile) (model.JavaField, *model.InjectionPoint, bool) {
+func parseKotlinProperty(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte, li *model.LineIndex, jf *model.JavaFile, forIndex bool, intern *model.StringInterner) (model.JavaField, *model.InjectionPoint, bool) {
 	var anns []model.JavaAnnotation
 	if mods := findChildOfType(node, lang, "modifiers"); mods != nil {
-		anns = parseKotlinAnnotations(mods, lang, src, li)
+		anns = parseKotlinAnnotations(mods, lang, src, li, intern)
 	}
 	vd := findChildOfType(node, lang, "variable_declaration")
 	if vd == nil {
@@ -742,20 +869,22 @@ func parseKotlinProperty(node *gotreesitter.Node, lang *gotreesitter.Language, s
 	typeNode := findChildOfType(vd, lang, "user_type", "nullable_type")
 	typeText := ""
 	if typeNode != nil {
-		typeText = strings.TrimSuffix(strings.TrimSpace(typeNode.Text(src)), "?")
+		typeText = intern.Intern(strings.TrimSuffix(strings.TrimSpace(typeNode.Text(src)), "?"))
 	}
-	simple := simpleTypeName(typeText)
-	fqn := ResolveTypeFQN(typeText, jf.Imports, jf.Package)
+	simple := intern.Intern(simpleTypeName(typeText))
+	fqn := intern.Intern(ResolveTypeFQN(typeText, jf.Imports, jf.Package))
 	nr := nodeRange(nameNode, li)
 
 	f := model.JavaField{
-		Name:        strings.TrimSpace(nameNode.Text(src)),
-		TypeName:    typeText,
-		TypeSimple:  simple,
-		TypeFQN:     fqn,
-		Exist:       true,
-		NameRange:   nr,
-		Annotations: anns,
+		Name:       intern.Intern(strings.TrimSpace(nameNode.Text(src))),
+		TypeName:   typeText,
+		TypeSimple: simple,
+		TypeFQN:    fqn,
+		Exist:      true,
+		NameRange:  nr,
+	}
+	if !forIndex {
+		f.Annotations = anns
 	}
 	var inj *model.InjectionPoint
 	for _, a := range anns {
@@ -771,9 +900,9 @@ func parseKotlinProperty(node *gotreesitter.Node, lang *gotreesitter.Language, s
 			}
 		case "TableId":
 			f.IsTableID = true
-			f.ColumnName = firstNonEmpty(a.Value, a.Params["value"])
+			f.ColumnName = intern.Intern(firstNonEmpty(a.Value, a.Params["value"]))
 		case "TableField":
-			f.ColumnName = firstNonEmpty(a.Value, a.Params["value"])
+			f.ColumnName = intern.Intern(firstNonEmpty(a.Value, a.Params["value"]))
 			if strings.EqualFold(a.Params["exist"], "false") {
 				f.Exist = false
 			}
@@ -782,18 +911,18 @@ func parseKotlinProperty(node *gotreesitter.Node, lang *gotreesitter.Language, s
 	return f, inj, f.Name != ""
 }
 
-func parseKotlinFunction(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte, li *model.LineIndex, jf *model.JavaFile) (model.JavaMethod, bool) {
+func parseKotlinFunction(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte, li *model.LineIndex, jf *model.JavaFile, forIndex bool, intern *model.StringInterner) (model.JavaMethod, bool) {
 	nameNode := findChildOfType(node, lang, "simple_identifier")
 	if nameNode == nil {
 		return model.JavaMethod{}, false
 	}
 	m := model.JavaMethod{
-		Name:      strings.TrimSpace(nameNode.Text(src)),
+		Name:      intern.Intern(strings.TrimSpace(nameNode.Text(src))),
 		NameRange: nodeRange(nameNode, li),
 		DeclRange: nodeRange(node, li),
 	}
 	if mods := findChildOfType(node, lang, "modifiers"); mods != nil {
-		m.Annotations = parseKotlinAnnotations(mods, lang, src, li)
+		anns := parseKotlinAnnotations(mods, lang, src, li, intern)
 		for i := 0; i < mods.ChildCount(); i++ {
 			ch := mods.Child(i)
 			if ch.Type(lang) == "annotation" {
@@ -803,15 +932,18 @@ func parseKotlinFunction(node *gotreesitter.Node, lang *gotreesitter.Language, s
 				m.IsPrivate = true
 			}
 		}
-		classifyMethodAnnotations(&m)
+		classifyMethodAnnotations(&m, anns)
+		if !forIndex {
+			m.Annotations = anns
+		}
 	}
 	if findChildOfType(node, lang, "function_body") != nil {
 		m.HasBody = true
 	}
 	// Return type is the user_type/nullable_type child directly on function_declaration after parameters.
 	if ret := findChildOfType(node, lang, "user_type", "nullable_type"); ret != nil {
-		m.ReturnType = strings.TrimSuffix(strings.TrimSpace(ret.Text(src)), "?")
-		m.ReturnInnerType = extractInnerGenericType(m.ReturnType)
+		m.ReturnType = intern.Intern(strings.TrimSuffix(strings.TrimSpace(ret.Text(src)), "?"))
+		m.ReturnInnerType = intern.Intern(extractInnerGenericType(m.ReturnType))
 	}
 	if vp := findChildOfType(node, lang, "function_value_parameters"); vp != nil {
 		for i := 0; i < vp.ChildCount(); i++ {
@@ -831,23 +963,23 @@ func parseKotlinFunction(node *gotreesitter.Node, lang *gotreesitter.Language, s
 			pt := findChildOfType(paramNode, lang, "user_type", "nullable_type")
 			typeText := ""
 			if pt != nil {
-				typeText = strings.TrimSuffix(strings.TrimSpace(pt.Text(src)), "?")
+				typeText = intern.Intern(strings.TrimSuffix(strings.TrimSpace(pt.Text(src)), "?"))
 			}
 			p := model.JavaParam{
-				Name:        strings.TrimSpace(pn.Text(src)),
+				Name:        intern.Intern(strings.TrimSpace(pn.Text(src))),
 				TypeName:    typeText,
-				TypeSimple:  simpleTypeName(typeText),
-				TypeFQN:     ResolveTypeFQN(typeText, jf.Imports, jf.Package),
+				TypeSimple:  intern.Intern(simpleTypeName(typeText)),
+				TypeFQN:     intern.Intern(ResolveTypeFQN(typeText, jf.Imports, jf.Package)),
 				NameRange:   nodeRange(pn, li),
 				ParamRange:  nodeRange(ch, li),
 				StartOffset: int(ch.StartByte()),
 			}
 			for _, modHolder := range []*gotreesitter.Node{ch, paramNode} {
 				if pm := findChildOfType(modHolder, lang, "parameter_modifiers", "modifiers"); pm != nil {
-					for _, ann := range parseKotlinAnnotations(pm, lang, src, li) {
+					for _, ann := range parseKotlinAnnotations(pm, lang, src, li, intern) {
 						if ann.Name == "Param" {
 							p.HasParamAnnotation = true
-							p.ParamAlias = firstNonEmpty(ann.Value, ann.Params["value"])
+							p.ParamAlias = intern.Intern(firstNonEmpty(ann.Value, ann.Params["value"]))
 						}
 					}
 				}
@@ -860,23 +992,23 @@ func parseKotlinFunction(node *gotreesitter.Node, lang *gotreesitter.Language, s
 
 // --- Shared helpers ---
 
-func applyTypeAnnotations(jt *model.JavaType) {
-	for _, a := range jt.Annotations {
+func applyTypeAnnotations(jt *model.JavaType, anns []model.JavaAnnotation, intern *model.StringInterner) {
+	for _, a := range anns {
 		switch a.Name {
 		case "Mapper":
 			jt.HasMapperAnno = true
 		case "Alias":
-			jt.Alias = firstNonEmpty(a.Value, a.Params["value"])
+			jt.Alias = intern.Intern(firstNonEmpty(a.Value, a.Params["value"]))
 		case "TableName":
-			jt.TableName = firstNonEmpty(a.Value, a.Params["value"])
+			jt.TableName = intern.Intern(firstNonEmpty(a.Value, a.Params["value"]))
 		case "Data", "Getter", "Setter", "Value":
 			jt.HasLombok = true
 		}
 	}
 }
 
-func classifyMethodAnnotations(m *model.JavaMethod) {
-	for _, a := range m.Annotations {
+func classifyMethodAnnotations(m *model.JavaMethod, anns []model.JavaAnnotation) {
+	for _, a := range anns {
 		switch a.Name {
 		case "Select", "Insert", "Update", "Delete":
 			m.HasAnnotationSQL = true
@@ -886,8 +1018,8 @@ func classifyMethodAnnotations(m *model.JavaMethod) {
 	}
 }
 
-func classifyMyBatisPlusSupertypes(jt *model.JavaType) {
-	for _, st := range jt.Supertypes {
+func classifyMyBatisPlusSupertypes(jt *model.JavaType, supertypes []model.SuperTypeRef, imports map[string]string, pkg string, intern *model.StringInterner) {
+	for _, st := range supertypes {
 		simple := simpleTypeName(st.Name)
 		switch {
 		case simple == "BaseMapper" ||
@@ -895,34 +1027,34 @@ func classifyMyBatisPlusSupertypes(jt *model.JavaType) {
 			st.FQN == "com.baomidou.mybatisplus.mapper.BaseMapper":
 			jt.ExtendsBaseMP = true
 			if len(st.TypeArgs) >= 1 {
-				jt.EntityType = simpleTypeName(st.TypeArgs[0])
-				jt.EntityTypeFQN = ResolveTypeFQN(st.TypeArgs[0], jt.Imports, jt.Package)
+				jt.EntityType = intern.Intern(simpleTypeName(st.TypeArgs[0]))
+				jt.EntityTypeFQN = intern.Intern(ResolveTypeFQN(st.TypeArgs[0], imports, pkg))
 			}
 		case simple == "IService" ||
 			st.FQN == "com.baomidou.mybatisplus.extension.service.IService" ||
 			st.FQN == "com.baomidou.mybatisplus.service.IService":
 			jt.ExtendsIService = true
 			if len(st.TypeArgs) >= 1 {
-				jt.EntityType = simpleTypeName(st.TypeArgs[0])
-				jt.EntityTypeFQN = ResolveTypeFQN(st.TypeArgs[0], jt.Imports, jt.Package)
+				jt.EntityType = intern.Intern(simpleTypeName(st.TypeArgs[0]))
+				jt.EntityTypeFQN = intern.Intern(ResolveTypeFQN(st.TypeArgs[0], imports, pkg))
 			}
 		case simple == "ServiceImpl" ||
 			st.FQN == "com.baomidou.mybatisplus.extension.service.impl.ServiceImpl" ||
 			st.FQN == "com.baomidou.mybatisplus.service.impl.ServiceImpl":
 			jt.ExtendsSvcImpl = true
 			if len(st.TypeArgs) >= 1 {
-				jt.MapperType = simpleTypeName(st.TypeArgs[0])
-				jt.MapperTypeFQN = ResolveTypeFQN(st.TypeArgs[0], jt.Imports, jt.Package)
+				jt.MapperType = intern.Intern(simpleTypeName(st.TypeArgs[0]))
+				jt.MapperTypeFQN = intern.Intern(ResolveTypeFQN(st.TypeArgs[0], imports, pkg))
 			}
 			if len(st.TypeArgs) >= 2 {
-				jt.EntityType = simpleTypeName(st.TypeArgs[1])
-				jt.EntityTypeFQN = ResolveTypeFQN(st.TypeArgs[1], jt.Imports, jt.Package)
+				jt.EntityType = intern.Intern(simpleTypeName(st.TypeArgs[1]))
+				jt.EntityTypeFQN = intern.Intern(ResolveTypeFQN(st.TypeArgs[1], imports, pkg))
 			}
 		}
 	}
 }
 
-func parseSuperTypeText(raw string, jf *model.JavaFile) model.SuperTypeRef {
+func parseSuperTypeText(raw string, jf *model.JavaFile, intern *model.StringInterner) model.SuperTypeRef {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return model.SuperTypeRef{}
@@ -932,20 +1064,23 @@ func parseSuperTypeText(raw string, jf *model.JavaFile) model.SuperTypeRef {
 	if lt := strings.IndexByte(raw, '<'); lt >= 0 {
 		base = strings.TrimSpace(raw[:lt])
 		if gt := strings.LastIndexByte(raw, '>'); gt > lt {
-			typeArgs = splitTopLevelArgs(raw[lt+1 : gt])
+			rawArgs := splitTopLevelArgs(raw[lt+1 : gt])
+			typeArgs = make([]string, len(rawArgs))
+			for i, arg := range rawArgs {
+				typeArgs[i] = intern.Intern(arg)
+			}
 		}
 	}
 	return model.SuperTypeRef{
-		Name:     base,
-		FQN:      ResolveTypeFQN(base, jf.Imports, jf.Package),
+		Name:     intern.Intern(base),
+		FQN:      intern.Intern(ResolveTypeFQN(base, jf.Imports, jf.Package)),
 		TypeArgs: typeArgs,
 	}
 }
 
-func parseAnnotationText(raw string, rng model.Range) model.JavaAnnotation {
+func parseAnnotationText(raw string, rng model.Range, intern *model.StringInterner) model.JavaAnnotation {
 	ann := model.JavaAnnotation{
-		Params: make(map[string]string),
-		Range:  rng,
+		Range: rng,
 	}
 	s := strings.TrimSpace(strings.TrimPrefix(raw, "@"))
 	// Strip Kotlin use-site targets like "field:" or "param:"
@@ -966,7 +1101,7 @@ func parseAnnotationText(raw string, rng model.Range) model.JavaAnnotation {
 	if dot := strings.LastIndexByte(namePart, '.'); dot >= 0 {
 		namePart = namePart[dot+1:]
 	}
-	ann.Name = namePart
+	ann.Name = intern.Intern(namePart)
 	if argsPart == "" {
 		return ann
 	}
@@ -976,14 +1111,17 @@ func parseAnnotationText(raw string, rng model.Range) model.JavaAnnotation {
 			continue
 		}
 		if eq := indexOutsideQuotes(item, '='); eq > 0 {
-			k := strings.TrimSpace(item[:eq])
-			v := unquoteJavaString(strings.TrimSpace(item[eq+1:]))
+			k := intern.Intern(strings.TrimSpace(item[:eq]))
+			v := intern.Intern(unquoteJavaString(strings.TrimSpace(item[eq+1:])))
+			if ann.Params == nil {
+				ann.Params = make(map[string]string, 2)
+			}
 			ann.Params[k] = v
 			if k == "value" && ann.Value == "" {
 				ann.Value = v
 			}
 		} else if ann.Value == "" {
-			ann.Value = unquoteJavaString(item)
+			ann.Value = intern.Intern(unquoteJavaString(item))
 		}
 	}
 	return ann

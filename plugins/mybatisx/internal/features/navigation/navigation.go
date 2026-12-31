@@ -275,8 +275,12 @@ func javaDefinition(store *index.Store, normPath string, req pluginapi.Definitio
 
 func xmlDefinition(store *index.Store, normPath string, req pluginapi.DefinitionProviderRequest) pluginapi.DefinitionProviderResponse {
 	xm := store.XMLMapper(normPath)
-	if req.Text != "" {
-		xm = xmlparser.Parse(normPath, req.Text)
+	xmlText := req.Text
+	if xmlText != "" {
+		xm = xmlparser.Parse(normPath, xmlText)
+	} else if text, ok := store.ReadFileText(normPath); ok && text != "" {
+		xmlText = text
+		xm = xmlparser.Parse(normPath, xmlText)
 	}
 	if xm == nil || !xm.IsMapper {
 		return pluginapi.DefinitionProviderResponse{}
@@ -415,26 +419,59 @@ func xmlDefinition(store *index.Store, normPath string, req pluginapi.Definition
 			if !ognl.ExprRange.Contains(req.Line, req.Column) {
 				continue
 			}
-			li := model.NewLineIndex(xm.Text)
-			cursorOff := li.PosToOffset(req.Line, req.Column)
-			relOff := cursorOff - ognl.StartOffset
-			if relOff < 0 || relOff > len(ognl.Expr) {
-				continue
-			}
-			tok, tokStart, tokEnd := extractDottedIdentAt(ognl.Expr, relOff)
-			if tok == "" {
-				continue
-			}
-			parts := strings.Split(tok, ".")
-			rootStart := ognl.StartOffset + tokStart
-			rootRange := li.RangeFromOffsets(rootStart, rootStart+len(parts[0]))
+			var rootRange model.Range
 			var propRanges []model.Range
-			off := rootStart + len(parts[0]) + 1
-			for _, p := range parts[1:] {
-				propRanges = append(propRanges, li.RangeFromOffsets(off, off+len(p)))
-				off += len(p) + 1
+			var parts []string
+			if xmlText != "" {
+				li := model.NewLineIndex(xmlText)
+				cursorOff := li.PosToOffset(req.Line, req.Column)
+				relOff := cursorOff - ognl.StartOffset
+				if relOff < 0 || relOff > len(ognl.Expr) {
+					continue
+				}
+				tok, tokStart, _ := extractDottedIdentAt(ognl.Expr, relOff)
+				if tok == "" {
+					continue
+				}
+				parts = strings.Split(tok, ".")
+				rootStart := ognl.StartOffset + tokStart
+				rootRange = li.RangeFromOffsets(rootStart, rootStart+len(parts[0]))
+				off := rootStart + len(parts[0]) + 1
+				for _, p := range parts[1:] {
+					propRanges = append(propRanges, li.RangeFromOffsets(off, off+len(p)))
+					off += len(p) + 1
+				}
+			} else {
+				// Fallback when full XML text is unavailable: compute offsets within ognl.Expr anchored at ognl.ExprRange.Start.
+				exprLI := model.NewLineIndex(ognl.Expr)
+				relLine := req.Line - ognl.ExprRange.Start.Line
+				relCol := req.Column
+				if relLine == 0 {
+					relCol -= ognl.ExprRange.Start.Column
+				}
+				relOff := exprLI.PosToOffset(relLine, relCol)
+				tok, tokStart, _ := extractDottedIdentAt(ognl.Expr, relOff)
+				if tok == "" {
+					continue
+				}
+				shiftPos := func(p model.Position) model.Position {
+					if p.Line == 0 {
+						return model.Position{Line: ognl.ExprRange.Start.Line, Column: ognl.ExprRange.Start.Column + p.Column}
+					}
+					return model.Position{Line: ognl.ExprRange.Start.Line + p.Line, Column: p.Column}
+				}
+				shiftRange := func(s, e int) model.Range {
+					r := exprLI.RangeFromOffsets(s, e)
+					return model.Range{Start: shiftPos(r.Start), End: shiftPos(r.End)}
+				}
+				parts = strings.Split(tok, ".")
+				rootRange = shiftRange(tokStart, tokStart+len(parts[0]))
+				off := tokStart + len(parts[0]) + 1
+				for _, p := range parts[1:] {
+					propRanges = append(propRanges, shiftRange(off, off+len(p)))
+					off += len(p) + 1
+				}
 			}
-			_ = tokEnd
 			if resp := resolveExpressionDef(store, xm.Namespace, st.ID, parts[0], rootRange, parts[1:], propRanges, req.Line, req.Column); resp.Handled {
 				return resp
 			}
