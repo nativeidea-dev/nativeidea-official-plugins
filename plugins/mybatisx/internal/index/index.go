@@ -3,9 +3,12 @@ package index
 import (
 	"path"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/nativeidea-dev/nativeidea-plugin-sdk/pkg/pluginapi"
 
@@ -14,6 +17,21 @@ import (
 	javaparser "github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/parser/java"
 	xmlparser "github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/parser/xml"
 )
+
+var releaseMemRunning atomic.Bool
+
+// ReleaseMemory drains cached gotreesitter arenas, runs a GC cycle, and hints the Go
+// runtime to return freed heap pages promptly to the operating system. Concurrent calls
+// are coalesced so repeated resets/reindexes do not pile up GC cycles.
+func ReleaseMemory() {
+	if !releaseMemRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer releaseMemRunning.Store(false)
+	javaparser.DrainPools()
+	runtime.GC()
+	debug.FreeOSMemory()
+}
 
 // BuiltinTypeAliases covers standard MyBatis built-in type aliases (case-insensitive keys).
 var BuiltinTypeAliases = map[string]string{
@@ -55,6 +73,7 @@ type Store struct {
 	projectRoot string
 	trusted     bool
 	generation  uint64
+	fileReader  func(relPath string) (string, bool)
 
 	javaFiles    map[string]*model.JavaFile
 	xmlMappers   map[string]*model.XMLMapper
@@ -84,11 +103,36 @@ func NewStore() *Store {
 	return s
 }
 
+// SetFileReader installs an optional bounded on-demand workspace file reader used by
+// interactive features (such as live DB SQL diagnostics or fallback hover/definition)
+// when active editor text is not supplied directly.
+func (s *Store) SetFileReader(fn func(relPath string) (string, bool)) {
+	s.mu.Lock()
+	s.fileReader = fn
+	s.mu.Unlock()
+}
+
+// ReadFileText reads a single workspace-relative file on demand via the installed reader.
+// It rejects empty paths, absolute paths, and parent-directory traversal segments.
+func (s *Store) ReadFileText(relPath string) (string, bool) {
+	norm := NormalizePath(relPath)
+	if norm == "" || strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "../") || norm == ".." || strings.Contains(norm, "/../") {
+		return "", false
+	}
+	s.mu.RLock()
+	fn := s.fileReader
+	s.mu.RUnlock()
+	if fn == nil {
+		return "", false
+	}
+	return fn(norm)
+}
+
 // Reset clears the index, increments generation to invalidate in-flight cold starts,
 // and sets project root and trust state.
 func (s *Store) Reset(projectRoot string, trusted bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	hadData := len(s.javaFiles) > 0 || len(s.xmlMappers) > 0 || len(s.configFiles) > 0
 	s.generation++
 	s.projectRoot = projectRoot
 	s.trusted = trusted
@@ -98,6 +142,10 @@ func (s *Store) Reset(projectRoot string, trusted bool) {
 	s.dirtyFiles = make(map[string]struct{})
 	s.deletedFiles = make(map[string]struct{})
 	s.rebuildLocked()
+	s.mu.Unlock()
+	if hadData {
+		ReleaseMemory()
+	}
 }
 
 // SetTrusted updates the workspace trust flag.
@@ -157,6 +205,8 @@ func (s *Store) ColdStart(client *pluginapi.Client) error {
 	javaFiles := make(map[string]*model.JavaFile)
 	xmlMappers := make(map[string]*model.XMLMapper)
 	configFiles := make(map[string]model.ProjectConfig)
+	intern := model.NewStringInterner(4096)
+	indexedCount := 0
 
 	for _, rel := range resp.Files {
 		norm := NormalizePath(rel)
@@ -171,12 +221,18 @@ func (s *Store) ColdStart(client *pluginapi.Client) error {
 		if err != nil {
 			continue
 		}
-		indexIntoMaps(norm, fileResp.Text, javaFiles, xmlMappers, configFiles)
+		indexIntoMaps(norm, fileResp.Text, intern, javaFiles, xmlMappers, configFiles)
+		indexedCount++
 	}
+	// Release the temporary string-interning table before rebuilding derived maps.
+	intern = nil
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.generation != startGen {
+		s.mu.Unlock()
+		if indexedCount > 0 {
+			ReleaseMemory()
+		}
 		// Superseded by a newer Reset/project switch; discard stale snapshot.
 		return nil
 	}
@@ -204,6 +260,11 @@ func (s *Store) ColdStart(client *pluginapi.Client) error {
 	s.xmlMappers = xmlMappers
 	s.configFiles = configFiles
 	s.rebuildLocked()
+	s.mu.Unlock()
+
+	if indexedCount > 0 {
+		ReleaseMemory()
+	}
 	return nil
 }
 
@@ -219,7 +280,7 @@ func (s *Store) UpdateFile(relPath, text string) {
 	delete(s.javaFiles, norm)
 	delete(s.xmlMappers, norm)
 	delete(s.configFiles, norm)
-	indexIntoMaps(norm, text, s.javaFiles, s.xmlMappers, s.configFiles)
+	indexIntoMaps(norm, text, nil, s.javaFiles, s.xmlMappers, s.configFiles)
 	s.dirtyFiles[norm] = struct{}{}
 	delete(s.deletedFiles, norm)
 	s.rebuildLocked()
@@ -243,6 +304,7 @@ func (s *Store) RemoveFile(relPath string) {
 
 func indexIntoMaps(
 	norm, text string,
+	intern *model.StringInterner,
 	javaFiles map[string]*model.JavaFile,
 	xmlMappers map[string]*model.XMLMapper,
 	configFiles map[string]model.ProjectConfig,
@@ -251,9 +313,9 @@ func indexIntoMaps(
 	base := path.Base(lower)
 	switch {
 	case strings.HasSuffix(lower, ".java"), strings.HasSuffix(lower, ".kt"):
-		javaFiles[norm] = javaparser.Parse(norm, text)
+		javaFiles[norm] = javaparser.ParseForIndex(norm, text, intern)
 	case strings.HasSuffix(lower, ".xml"):
-		xm := xmlparser.Parse(norm, text)
+		xm := xmlparser.ParseForIndex(norm, text, intern)
 		if xm.IsMapper {
 			xmlMappers[norm] = xm
 		}

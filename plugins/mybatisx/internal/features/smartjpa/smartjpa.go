@@ -1387,7 +1387,11 @@ func CodeActions(store *index.Store, jf *model.JavaFile, req pluginapi.CodeActio
 			replaceDeclRange = &r
 		} else {
 			// Case B: cursor is on a bare stub line like "    selectByUserNameAndAgeGreaterThan"
-			token, stubRange := extractStubMethodTokenOnLine(jf.Text, line)
+			srcText := req.Text
+			if srcText == "" {
+				srcText, _ = store.ReadFileText(jf.FilePath)
+			}
+			token, stubRange := extractStubMethodTokenOnLine(srcText, line)
 			if token == "" {
 				continue
 			}
@@ -1529,9 +1533,9 @@ func buildSmartJPAXMLEdit(
 		pos := xm.CloseTagPos
 		insertText := stmtSnippet + "\n"
 		// If </mapper> is missing (CloseTagOffset at EOF), append closing </mapper> cleanly.
-		if xm.CloseTagOffset >= len(xm.Text) {
+		if !xm.HasCloseTag {
 			prefixNL := ""
-			if len(xm.Text) > 0 && !strings.HasSuffix(xm.Text, "\n") {
+			if xm.CloseTagOffset > 0 && !xm.EndsWithNewline {
 				prefixNL = "\n"
 			}
 			insertText = prefixNL + stmtSnippet + "\n</mapper>\n"
@@ -1614,16 +1618,16 @@ func renderMethodNameAndParams(q *ParsedQuery, lang string) string {
 }
 
 var wellKnownJavaTypeFQNs = map[string]string{
-	"BigDecimal":    "java.math.BigDecimal",
-	"BigInteger":    "java.math.BigInteger",
-	"LocalDateTime": "java.time.LocalDateTime",
-	"LocalDate":     "java.time.LocalDate",
-	"LocalTime":     "java.time.LocalTime",
-	"Instant":       "java.time.Instant",
+	"BigDecimal":     "java.math.BigDecimal",
+	"BigInteger":     "java.math.BigInteger",
+	"LocalDateTime":  "java.time.LocalDateTime",
+	"LocalDate":      "java.time.LocalDate",
+	"LocalTime":      "java.time.LocalTime",
+	"Instant":        "java.time.Instant",
 	"OffsetDateTime": "java.time.OffsetDateTime",
-	"ZonedDateTime": "java.time.ZonedDateTime",
-	"Date":          "java.util.Date",
-	"UUID":          "java.util.UUID",
+	"ZonedDateTime":  "java.time.ZonedDateTime",
+	"Date":           "java.util.Date",
+	"UUID":           "java.util.UUID",
 }
 
 func buildMissingImports(jf *model.JavaFile, q *ParsedQuery, sqlAnno string) []pluginapi.LanguageTextEdit {
@@ -1683,7 +1687,7 @@ func buildMissingImports(jf *model.JavaFile, q *ParsedQuery, sqlAnno string) []p
 		return nil
 	}
 	slices.Sort(toAdd)
-	insertLine := findImportInsertLine(jf.Text)
+	insertLine := jf.ImportInsertLine
 	var b strings.Builder
 	for _, fqn := range toAdd {
 		if jf.Language == "kotlin" {
@@ -1724,40 +1728,6 @@ func extractStubMethodTokenOnLine(text string, line int) (string, model.Range) {
 		Start: model.Position{Line: line, Column: 0},
 		End:   model.Position{Line: line, Column: model.UTF16Len(raw)},
 	}
-}
-
-func findImportInsertLine(text string) int {
-	lines := strings.Split(text, "\n")
-	lastImport := -1
-	pkgLine := -1
-	for i, raw := range lines {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*") {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "package ") {
-			pkgLine = i
-			continue
-		}
-		if strings.HasPrefix(trimmed, "import ") {
-			lastImport = i
-			continue
-		}
-		if strings.HasPrefix(trimmed, "@") ||
-			strings.HasPrefix(trimmed, "public ") ||
-			strings.HasPrefix(trimmed, "interface ") ||
-			strings.HasPrefix(trimmed, "class ") ||
-			strings.HasPrefix(trimmed, "data ") {
-			break
-		}
-	}
-	if lastImport >= 0 {
-		return lastImport + 1
-	}
-	if pkgLine >= 0 {
-		return pkgLine + 1
-	}
-	return 0
 }
 
 func xmlTagForAction(a ActionKind) string {

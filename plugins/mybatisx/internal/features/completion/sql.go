@@ -66,10 +66,11 @@ func completeXMLSQLBody(
 	store *index.Store,
 	cache *schema.Cache,
 	xm *model.XMLMapper,
+	text string,
 	cursorOff int,
 	li *model.LineIndex,
 ) []pluginapi.CompletionItem {
-	spans := sqlspan.ExtractXMLSpans(xm)
+	spans := sqlspan.ExtractXMLSpans(xm, text)
 	sp, cleanOff, ok := sqlspan.FindSpanAtOffset(spans, cursorOff)
 	if !ok {
 		return nil

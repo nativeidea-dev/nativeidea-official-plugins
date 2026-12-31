@@ -312,7 +312,7 @@ func buildAddParamEdit(jf *model.JavaFile, params []model.JavaParam) *pluginapi.
 			}
 		}
 		if !hasWildcard {
-			insertLine := findImportInsertLine(jf.Text)
+			insertLine := jf.ImportInsertLine
 			importStmt := "import " + paramImport + ";\n"
 			if jf.Language == "kotlin" {
 				importStmt = "import " + paramImport + "\n"
@@ -342,47 +342,4 @@ func buildAddParamEdit(jf *model.JavaFile, params []model.JavaParam) *pluginapi.
 			jf.FilePath: edits,
 		},
 	}
-}
-
-func findImportInsertLine(text string) int {
-	lines := strings.Split(text, "\n")
-	lastImport := -1
-	pkgLine := -1
-	for i, raw := range lines {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*") {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "package ") {
-			pkgLine = i
-			continue
-		}
-		if strings.HasPrefix(trimmed, "import ") {
-			lastImport = i
-			continue
-		}
-		// Stop before the first top-level annotation or type declaration so strings
-		// inside class/method bodies are never mistaken for import statements.
-		if strings.HasPrefix(trimmed, "@") ||
-			strings.HasPrefix(trimmed, "public ") ||
-			strings.HasPrefix(trimmed, "interface ") ||
-			strings.HasPrefix(trimmed, "class ") ||
-			strings.HasPrefix(trimmed, "record ") ||
-			strings.HasPrefix(trimmed, "enum ") ||
-			strings.HasPrefix(trimmed, "abstract ") ||
-			strings.HasPrefix(trimmed, "final ") ||
-			strings.HasPrefix(trimmed, "sealed ") ||
-			strings.HasPrefix(trimmed, "internal ") ||
-			strings.HasPrefix(trimmed, "data ") ||
-			strings.HasPrefix(trimmed, "object ") {
-			break
-		}
-	}
-	if lastImport >= 0 {
-		return lastImport + 1
-	}
-	if pkgLine >= 0 {
-		return pkgLine + 1
-	}
-	return 0
 }

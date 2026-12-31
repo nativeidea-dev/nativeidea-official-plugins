@@ -32,6 +32,8 @@ func hoverXML(store *index.Store, normPath string, req pluginapi.HoverProviderRe
 	xm := store.XMLMapper(normPath)
 	if req.Text != "" {
 		xm = xmlparser.Parse(normPath, req.Text)
+	} else if text, ok := store.ReadFileText(normPath); ok && text != "" {
+		xm = xmlparser.Parse(normPath, text)
 	}
 	if xm == nil || !xm.IsMapper {
 		return pluginapi.HoverProviderResponse{}
@@ -65,7 +67,7 @@ func hoverXML(store *index.Store, normPath string, req pluginapi.HoverProviderRe
 				var b strings.Builder
 				b.WriteString(fmt.Sprintf("**MyBatis `<sql>` Fragment** `%s`\n", frag.ID))
 				b.WriteString(fmt.Sprintf("- File: `%s` (line %d)\n", targetXML.FilePath, frag.TagRange.Start.Line+1))
-				if snippet := extractInnerSnippet(targetXML.Text, frag.InnerStart, frag.InnerEnd, 320); snippet != "" {
+				if snippet := frag.PreviewSnippet; snippet != "" {
 					b.WriteString("\n" + mdCodeFence("sql", snippet))
 				}
 				r := inc.RefIDRange.ToEditorRange()
@@ -377,7 +379,7 @@ func hoverJava(store *index.Store, normPath string, req pluginapi.HoverProviderR
 							b.WriteString(fmt.Sprintf(" · `resultMap=%q`", match.Stmt.ResultMap))
 						}
 						b.WriteByte('\n')
-						if snippet := extractInnerSnippet(match.XML.Text, match.Stmt.InnerStart, match.Stmt.InnerEnd, 360); snippet != "" {
+						if snippet := match.Stmt.PreviewSnippet; snippet != "" {
 							b.WriteString("\n" + mdCodeFence("sql", snippet) + "\n")
 						}
 					}
@@ -425,26 +427,7 @@ func formatMethodSignature(m *model.JavaMethod) string {
 }
 
 func extractInnerSnippet(text string, start, end, maxRunes int) string {
-	if start <= 0 || end <= start || end > len(text) {
-		return ""
-	}
-	raw := strings.TrimSpace(text[start:end])
-	if raw == "" {
-		return ""
-	}
-	lines := strings.Split(raw, "\n")
-	for i := range lines {
-		lines[i] = strings.TrimSpace(lines[i])
-	}
-	out := strings.Join(lines, "\n")
-	runes := []rune(out)
-	if len(runes) > maxRunes {
-		if maxRunes <= 3 {
-			return string(runes[:maxRunes])
-		}
-		out = string(runes[:maxRunes-3]) + "..."
-	}
-	return out
+	return model.ExtractInnerSnippet(text, start, end, maxRunes)
 }
 
 func mdInlineCode(s string) string {

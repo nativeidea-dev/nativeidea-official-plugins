@@ -96,7 +96,7 @@ func CompleteWithSchema(store *index.Store, cache *schema.Cache, req pluginapi.C
 	if !xm.IsMapper && !strings.Contains(req.Text, "<mapper") {
 		return pluginapi.CompletionProviderResponse{}
 	}
-	ctx := xmlparser.ContextAt(xm, req.Line, req.Column)
+	ctx := xmlparser.ContextAt(xm, req.Text, req.Line, req.Column)
 	li := model.NewLineIndex(req.Text)
 	replaceRange := li.RangeFromOffsets(ctx.ReplaceStart, ctx.ReplaceEnd).ToEditorRange()
 
@@ -111,11 +111,11 @@ func CompleteWithSchema(store *index.Store, cache *schema.Cache, req pluginapi.C
 	case xmlparser.CursorPlaceholderExpr:
 		items = completeExpressionVars(store, xm, ctx.StatementID, ctx.CursorOffset, ctx.Prefix, replaceRange, li)
 	case xmlparser.CursorPlaceholderAttr:
-		items = completePlaceholderAttrs(xm.Text, ctx, replaceRange, li)
+		items = completePlaceholderAttrs(req.Text, ctx, replaceRange, li)
 	case xmlparser.CursorOgnlTest:
 		items = completeOgnlTest(store, xm, ctx, li)
 	case xmlparser.CursorNone:
-		items = completeXMLSQLBody(store, cache, xm, ctx.CursorOffset, li)
+		items = completeXMLSQLBody(store, cache, xm, req.Text, ctx.CursorOffset, li)
 	}
 
 	return pluginapi.CompletionProviderResponse{Items: items}

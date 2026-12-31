@@ -19,11 +19,26 @@ const (
 
 // AnalyzeFileWithSchema runs all static MyBatis diagnostics plus optional live-database
 // schema-level SQL validation when a connected SQL catalog is cached and
-// settings.EnableLiveDBSQLValidation is enabled.
+// settings.EnableLiveDBSQLValidation is enabled. When active editor text is not supplied,
+// it reads only the target file on demand through store.ReadFileText.
 func AnalyzeFileWithSchema(
 	store *index.Store,
 	cache *schema.Cache,
 	relPath string,
+	settings model.Settings,
+	onNeedDetails func(schemaName, tableName string),
+) []pluginapi.EditorDiagnostic {
+	return AnalyzeFileWithSchemaAndText(store, cache, relPath, "", settings, onNeedDetails)
+}
+
+// AnalyzeFileWithSchemaAndText runs static diagnostics plus optional live-database SQL validation,
+// using fileText when already available from an open editor event and falling back to
+// bounded on-demand file reading only when live DB validation actually needs source text.
+func AnalyzeFileWithSchemaAndText(
+	store *index.Store,
+	cache *schema.Cache,
+	relPath string,
+	fileText string,
 	settings model.Settings,
 	onNeedDetails func(schemaName, tableName string),
 ) []pluginapi.EditorDiagnostic {
@@ -39,14 +54,26 @@ func AnalyzeFileWithSchema(
 		diags = AnalyzeXML(store, norm, settings)
 		if settings.EnableLiveDBSQLValidation && cache != nil && cache.HasLiveSchema() {
 			if xm := store.XMLMapper(norm); xm != nil && xm.IsMapper {
-				diags = append(diags, analyzeXMLSQLSchema(xm, cache, settings, onNeedDetails)...)
+				text := fileText
+				if text == "" {
+					text, _ = store.ReadFileText(norm)
+				}
+				if text != "" {
+					diags = append(diags, analyzeXMLSQLSchema(xm, text, cache, settings, onNeedDetails)...)
+				}
 			}
 		}
 	case strings.HasSuffix(lower, ".java") || strings.HasSuffix(lower, ".kt"):
 		diags = AnalyzeJava(store, norm, settings)
 		if settings.EnableLiveDBSQLValidation && cache != nil && cache.HasLiveSchema() {
-			if jf := store.JavaFile(norm); jf != nil {
-				diags = append(diags, analyzeAnnotationSQLSchema(jf, cache, settings, onNeedDetails)...)
+			if jf := store.JavaFile(norm); jf != nil && jf.HasAnnotationSQL {
+				text := fileText
+				if text == "" {
+					text, _ = store.ReadFileText(norm)
+				}
+				if text != "" {
+					diags = append(diags, analyzeAnnotationSQLSchema(jf, text, cache, settings, onNeedDetails)...)
+				}
 			}
 		}
 	}
@@ -55,15 +82,16 @@ func AnalyzeFileWithSchema(
 
 func analyzeXMLSQLSchema(
 	xm *model.XMLMapper,
+	text string,
 	cache *schema.Cache,
 	settings model.Settings,
 	onNeedDetails func(schemaName, tableName string),
 ) []pluginapi.EditorDiagnostic {
-	spans := sqlspan.ExtractXMLSpans(xm)
+	spans := sqlspan.ExtractXMLSpans(xm, text)
 	if len(spans) == 0 {
 		return nil
 	}
-	li := model.NewLineIndex(xm.Text)
+	li := model.NewLineIndex(text)
 	msg := i18n.New(settings.Locale)
 	var diags []pluginapi.EditorDiagnostic
 	for _, sp := range spans {
@@ -78,15 +106,16 @@ func analyzeXMLSQLSchema(
 
 func analyzeAnnotationSQLSchema(
 	jf *model.JavaFile,
+	text string,
 	cache *schema.Cache,
 	settings model.Settings,
 	onNeedDetails func(schemaName, tableName string),
 ) []pluginapi.EditorDiagnostic {
-	spans := sqlspan.ExtractAnnotationSpans(jf.Text, jf.Language == "kotlin")
+	spans := sqlspan.ExtractAnnotationSpans(text, jf.Language == "kotlin")
 	if len(spans) == 0 {
 		return nil
 	}
-	li := model.NewLineIndex(jf.Text)
+	li := model.NewLineIndex(text)
 	msg := i18n.New(settings.Locale)
 	var diags []pluginapi.EditorDiagnostic
 	for _, sp := range spans {

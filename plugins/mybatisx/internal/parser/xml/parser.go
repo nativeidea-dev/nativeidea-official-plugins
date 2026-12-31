@@ -37,12 +37,24 @@ type CursorContext struct {
 // Parse parses a MyBatis Mapper XML document with full fault tolerance (never panics on
 // unclosed tags, incomplete attributes, or half-typed placeholders).
 func Parse(filePath, text string) *model.XMLMapper {
+	return parseXML(filePath, text, false, nil)
+}
+
+// ParseForIndex parses a MyBatis Mapper XML document into a compact representation for
+// long-lived workspace indexing. Per-file cursor details (placeholders, foreach, bind,
+// ofType/javaType attr refs) are omitted and parsed on demand from live document text,
+// and all retained strings are detached/interned so zero slices pin the raw XML buffer.
+func ParseForIndex(filePath, text string, intern *model.StringInterner) *model.XMLMapper {
+	return parseXML(filePath, text, true, intern)
+}
+
+func parseXML(filePath, text string, forIndex bool, intern *model.StringInterner) *model.XMLMapper {
 	li := model.NewLineIndex(text)
 	m := &model.XMLMapper{
-		FilePath:       filePath,
-		CloseTagOffset: len(text),
-		CloseTagPos:    li.OffsetToPos(len(text)),
-		Text:           text,
+		FilePath:        intern.Intern(filePath),
+		CloseTagOffset:  len(text),
+		CloseTagPos:     li.OffsetToPos(len(text)),
+		EndsWithNewline: len(text) > 0 && text[len(text)-1] == '\n',
 	}
 
 	var curStmt *model.XMLStatement
@@ -55,10 +67,9 @@ func Parse(filePath, text string) *model.XMLMapper {
 	for i < n {
 		// Inside a statement body, scan #{...} and ${...} as we pass text runs.
 		if text[i] != '<' {
-			if curStmt != nil && (text[i] == '#' || text[i] == '$') && i+1 < n && text[i+1] == '{' {
-				ph, next := parsePlaceholder(text, i, li, curStmt.ID)
+			if !forIndex && curStmt != nil && (text[i] == '#' || text[i] == '$') && i+1 < n && text[i+1] == '{' {
+				ph, next := parsePlaceholder(text, i, li, curStmt.ID, intern)
 				curStmt.Placeholders = append(curStmt.Placeholders, ph)
-				m.Placeholders = append(m.Placeholders, ph)
 				i = next
 				continue
 			}
@@ -86,8 +97,8 @@ func Parse(filePath, text string) *model.XMLMapper {
 				bodyEnd = bodyStart + endRel
 				nextI = bodyEnd + 3
 			}
-			if curStmt != nil {
-				scanPlaceholdersInSpan(text, bodyStart, bodyEnd, li, curStmt, m)
+			if !forIndex && curStmt != nil {
+				scanPlaceholdersInSpan(text, bodyStart, bodyEnd, li, curStmt, intern)
 			}
 			i = nextI
 			continue
@@ -117,10 +128,12 @@ func Parse(filePath, text string) *model.XMLMapper {
 			case "mapper":
 				m.CloseTagOffset = i
 				m.CloseTagPos = li.OffsetToPos(i)
+				m.HasCloseTag = true
 			case "select", "insert", "update", "delete":
 				if curStmt != nil && curStmt.Tag == tagName {
 					curStmt.InnerEnd = i
 					curStmt.EndOffset = nextI
+					curStmt.PreviewSnippet = model.ExtractInnerSnippet(text, curStmt.InnerStart, curStmt.InnerEnd, 360)
 					curStmt = nil
 					foreachStack = nil
 				}
@@ -128,6 +141,7 @@ func Parse(filePath, text string) *model.XMLMapper {
 				if curSQLFrag != nil {
 					curSQLFrag.InnerEnd = i
 					curSQLFrag.EndOffset = nextI
+					curSQLFrag.PreviewSnippet = model.ExtractInnerSnippet(text, curSQLFrag.InnerStart, curSQLFrag.InnerEnd, 320)
 					curSQLFrag = nil
 				}
 			case "resultmap":
@@ -136,7 +150,7 @@ func Parse(filePath, text string) *model.XMLMapper {
 					curResultMap = nil
 				}
 			case "foreach":
-				if curStmt != nil && len(foreachStack) > 0 {
+				if !forIndex && curStmt != nil && len(foreachStack) > 0 {
 					idx := foreachStack[len(foreachStack)-1]
 					foreachStack = foreachStack[:len(foreachStack)-1]
 					curStmt.ForeachBlocks[idx].CloseOffset = nextI
@@ -166,12 +180,12 @@ func Parse(filePath, text string) *model.XMLMapper {
 			m.IsMapper = true
 			m.MapperTagRange = tagRange
 			if ns, ok := attrs["namespace"]; ok {
-				m.Namespace = ns.Value
+				m.Namespace = intern.Intern(ns.Value)
 				m.NamespaceRange = ns.ValueRange
 			}
 		case "select", "insert", "update", "delete":
 			stmt := &model.XMLStatement{
-				Tag:         tagName,
+				Tag:         intern.Intern(tagName),
 				TagRange:    tagRange,
 				StartOffset: i,
 				InnerStart:  nextI,
@@ -179,19 +193,19 @@ func Parse(filePath, text string) *model.XMLMapper {
 				EndOffset:   n,
 			}
 			if a, ok := attrs["id"]; ok {
-				stmt.ID = a.Value
+				stmt.ID = intern.Intern(a.Value)
 				stmt.IDRange = a.ValueRange
 			}
 			if a, ok := attrs["resulttype"]; ok {
-				stmt.ResultType = a.Value
+				stmt.ResultType = intern.Intern(a.Value)
 				stmt.ResultTypeRange = a.ValueRange
 			}
 			if a, ok := attrs["resultmap"]; ok {
-				stmt.ResultMap = a.Value
+				stmt.ResultMap = intern.Intern(a.Value)
 				stmt.ResultMapRange = a.ValueRange
 			}
 			if a, ok := attrs["parametertype"]; ok {
-				stmt.ParameterType = a.Value
+				stmt.ParameterType = intern.Intern(a.Value)
 				stmt.ParameterTypeRange = a.ValueRange
 			}
 			m.Statements = append(m.Statements, stmt)
@@ -212,7 +226,7 @@ func Parse(filePath, text string) *model.XMLMapper {
 				EndOffset:   n,
 			}
 			if a, ok := attrs["id"]; ok {
-				frag.ID = a.Value
+				frag.ID = intern.Intern(a.Value)
 				frag.IDRange = a.ValueRange
 			}
 			m.SQLFragments = append(m.SQLFragments, frag)
@@ -229,11 +243,11 @@ func Parse(filePath, text string) *model.XMLMapper {
 				EndOffset:   n,
 			}
 			if a, ok := attrs["id"]; ok {
-				rm.ID = a.Value
+				rm.ID = intern.Intern(a.Value)
 				rm.IDRange = a.ValueRange
 			}
 			if a, ok := attrs["type"]; ok {
-				rm.Type = a.Value
+				rm.Type = intern.Intern(a.Value)
 				rm.TypeRange = a.ValueRange
 			}
 			m.ResultMaps = append(m.ResultMaps, rm)
@@ -246,23 +260,23 @@ func Parse(filePath, text string) *model.XMLMapper {
 			if curResultMap != nil {
 				prop := model.XMLResultProp{}
 				if a, ok := attrs["property"]; ok {
-					prop.Property = a.Value
+					prop.Property = intern.Intern(a.Value)
 					prop.PropertyRange = a.ValueRange
 				}
 				if a, ok := attrs["column"]; ok {
-					prop.Column = a.Value
+					prop.Column = intern.Intern(a.Value)
 					prop.ColumnRange = a.ValueRange
 				}
 				if a, ok := attrs["javatype"]; ok {
-					prop.JavaType = a.Value
+					prop.JavaType = intern.Intern(a.Value)
 					prop.JavaTypeRange = a.ValueRange
 				}
 				if a, ok := attrs["oftype"]; ok && prop.JavaType == "" {
-					prop.JavaType = a.Value
+					prop.JavaType = intern.Intern(a.Value)
 					prop.JavaTypeRange = a.ValueRange
 				}
 				if a, ok := attrs["jdbctype"]; ok {
-					prop.JdbcType = a.Value
+					prop.JdbcType = intern.Intern(a.Value)
 				}
 				if prop.Property != "" || prop.Column != "" {
 					curResultMap.Properties = append(curResultMap.Properties, prop)
@@ -275,12 +289,12 @@ func Parse(filePath, text string) *model.XMLMapper {
 					stmtID = curStmt.ID
 				}
 				ref := model.XMLIncludeRef{
-					RefID:       a.Value,
+					RefID:       intern.Intern(a.Value),
 					RefIDRange:  a.ValueRange,
 					StatementID: stmtID,
 				}
 				m.Includes = append(m.Includes, ref)
-				if curStmt != nil {
+				if !forIndex && curStmt != nil {
 					curStmt.Includes = append(curStmt.Includes, ref)
 				}
 			}
@@ -291,34 +305,35 @@ func Parse(filePath, text string) *model.XMLMapper {
 					stmtID = curStmt.ID
 				}
 				t := model.XMLOgnlTest{
-					Tag:         tagName,
-					Expr:        a.Value,
+					Tag:         intern.Intern(tagName),
+					Expr:        intern.Intern(a.Value),
 					ExprRange:   a.ValueRange,
 					StartOffset: a.ValueStart,
 					EndOffset:   a.ValueEnd,
 					StatementID: stmtID,
 				}
-				m.OgnlTests = append(m.OgnlTests, t)
 				if curStmt != nil {
 					curStmt.OgnlTests = append(curStmt.OgnlTests, t)
+				} else {
+					m.OgnlTests = append(m.OgnlTests, t)
 				}
 			}
 		case "foreach":
-			if curStmt != nil {
+			if !forIndex && curStmt != nil {
 				fe := model.XMLForeach{
 					OpenOffset:  i,
 					CloseOffset: n,
 					StatementID: curStmt.ID,
 				}
 				if a, ok := attrs["collection"]; ok {
-					fe.Collection = a.Value
+					fe.Collection = intern.Intern(a.Value)
 					fe.CollectionRange = a.ValueRange
 				}
 				if a, ok := attrs["item"]; ok {
-					fe.Item = a.Value
+					fe.Item = intern.Intern(a.Value)
 				}
 				if a, ok := attrs["index"]; ok {
-					fe.Index = a.Value
+					fe.Index = intern.Intern(a.Value)
 				}
 				idx := len(curStmt.ForeachBlocks)
 				curStmt.ForeachBlocks = append(curStmt.ForeachBlocks, fe)
@@ -329,13 +344,13 @@ func Parse(filePath, text string) *model.XMLMapper {
 				}
 			}
 		case "bind":
-			if curStmt != nil {
+			if !forIndex && curStmt != nil {
 				b := model.XMLBind{Offset: i, StatementID: curStmt.ID}
 				if a, ok := attrs["name"]; ok {
-					b.Name = a.Value
+					b.Name = intern.Intern(a.Value)
 				}
 				if a, ok := attrs["value"]; ok {
-					b.Value = a.Value
+					b.Value = intern.Intern(a.Value)
 				}
 				if b.Name != "" {
 					curStmt.BindVars = append(curStmt.BindVars, b)
@@ -343,16 +358,27 @@ func Parse(filePath, text string) *model.XMLMapper {
 			}
 		}
 
-		if curStmt != nil {
+		if !forIndex && curStmt != nil {
 			if a, ok := attrs["oftype"]; ok {
+				a.Name = intern.Intern(a.Name)
+				a.Value = intern.Intern(a.Value)
 				curStmt.OfTypeRefs = append(curStmt.OfTypeRefs, a)
 			}
 			if a, ok := attrs["javatype"]; ok {
+				a.Name = intern.Intern(a.Name)
+				a.Value = intern.Intern(a.Value)
 				curStmt.JavaTypeRefs = append(curStmt.JavaTypeRefs, a)
 			}
 		}
 
 		i = nextI
+	}
+
+	if curStmt != nil && curStmt.PreviewSnippet == "" {
+		curStmt.PreviewSnippet = model.ExtractInnerSnippet(text, curStmt.InnerStart, curStmt.InnerEnd, 360)
+	}
+	if curSQLFrag != nil && curSQLFrag.PreviewSnippet == "" {
+		curSQLFrag.PreviewSnippet = model.ExtractInnerSnippet(text, curSQLFrag.InnerStart, curSQLFrag.InnerEnd, 320)
 	}
 
 	return m
@@ -361,11 +387,10 @@ func Parse(filePath, text string) *model.XMLMapper {
 // ContextAt inspects the XML text at (line, col) using a forward state-machine scan
 // that safely handles XML comments, CDATA sections (including '<' / '>' inside CDATA
 // and unclosed CDATA), multiline quoted attributes, and '>' inside quoted values.
-func ContextAt(m *model.XMLMapper, line, col int) CursorContext {
+func ContextAt(m *model.XMLMapper, text string, line, col int) CursorContext {
 	if m == nil {
 		return CursorContext{}
 	}
-	text := m.Text
 	li := model.NewLineIndex(text)
 	off := li.PosToOffset(line, col)
 	if off < 0 {
@@ -604,7 +629,7 @@ func placeholderContextAt(text string, off, minOffset int, stmtID string, li *mo
 	if openIdx < 0 {
 		return CursorContext{}, false
 	}
-	ph, _ := parsePlaceholder(text, openIdx, li, stmtID)
+	ph, _ := parsePlaceholder(text, openIdx, li, stmtID, nil)
 	innerStart := openIdx + 2
 	prefix := text[innerStart:off]
 	ctx := CursorContext{
@@ -636,12 +661,11 @@ func placeholderContextAt(text string, off, minOffset int, stmtID string, li *mo
 	return ctx, true
 }
 
-func scanPlaceholdersInSpan(text string, start, end int, li *model.LineIndex, st *model.XMLStatement, m *model.XMLMapper) {
+func scanPlaceholdersInSpan(text string, start, end int, li *model.LineIndex, st *model.XMLStatement, intern *model.StringInterner) {
 	for i := start; i < end; {
 		if (text[i] == '#' || text[i] == '$') && i+1 < end && text[i+1] == '{' {
-			ph, next := parsePlaceholder(text, i, li, st.ID)
+			ph, next := parsePlaceholder(text, i, li, st.ID, intern)
 			st.Placeholders = append(st.Placeholders, ph)
-			m.Placeholders = append(m.Placeholders, ph)
 			i = next
 			continue
 		}
@@ -649,8 +673,11 @@ func scanPlaceholdersInSpan(text string, start, end int, li *model.LineIndex, st
 	}
 }
 
-func parsePlaceholder(text string, start int, li *model.LineIndex, stmtID string) (model.XMLPlaceholder, int) {
-	kind := text[start : start+1]
+func parsePlaceholder(text string, start int, li *model.LineIndex, stmtID string, intern *model.StringInterner) (model.XMLPlaceholder, int) {
+	kind := "#"
+	if text[start] == '$' {
+		kind = "$"
+	}
 	innerStart := start + 2
 	n := len(text)
 	end := innerStart
@@ -674,11 +701,10 @@ func parsePlaceholder(text string, start int, li *model.LineIndex, stmtID string
 	raw := text[innerStart:end]
 	ph := model.XMLPlaceholder{
 		Kind:        kind,
-		Raw:         raw,
+		Raw:         intern.Intern(raw),
 		FullRange:   li.RangeFromOffsets(start, nextIdx),
 		StartOffset: start,
 		EndOffset:   nextIdx,
-		Attrs:       make(map[string]string),
 		StatementID: stmtID,
 	}
 
@@ -690,9 +716,12 @@ func parsePlaceholder(text string, start int, li *model.LineIndex, stmtID string
 		attrRest := raw[comma+1:]
 		for _, kv := range strings.Split(attrRest, ",") {
 			if eq := strings.IndexByte(kv, '='); eq > 0 {
-				k := strings.TrimSpace(kv[:eq])
-				v := strings.TrimSpace(kv[eq+1:])
+				k := intern.Intern(strings.TrimSpace(kv[:eq]))
+				v := intern.Intern(strings.TrimSpace(kv[eq+1:]))
 				if k != "" {
+					if ph.Attrs == nil {
+						ph.Attrs = make(map[string]string, 2)
+					}
 					ph.Attrs[k] = v
 				}
 			}
@@ -706,7 +735,7 @@ func parsePlaceholder(text string, start int, li *model.LineIndex, stmtID string
 	if exprTrimEnd > exprEndOff {
 		exprTrimEnd = exprEndOff
 	}
-	ph.Expr = trimmedExpr
+	ph.Expr = intern.Intern(trimmedExpr)
 	ph.ExprRange = li.RangeFromOffsets(exprStartOff, exprTrimEnd)
 
 	if trimmedExpr != "" {
@@ -716,10 +745,10 @@ func parsePlaceholder(text string, start int, li *model.LineIndex, stmtID string
 			segEnd := segOff + len(part)
 			rng := li.RangeFromOffsets(segOff, segEnd)
 			if idx == 0 {
-				ph.Root = part
+				ph.Root = intern.Intern(part)
 				ph.RootRange = rng
 			} else if part != "" {
-				ph.Props = append(ph.Props, part)
+				ph.Props = append(ph.Props, intern.Intern(part))
 				ph.PropRanges = append(ph.PropRanges, rng)
 			}
 			segOff = segEnd + 1

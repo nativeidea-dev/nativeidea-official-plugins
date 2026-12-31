@@ -91,6 +91,8 @@ import (
 	"unsafe"
 
 	"github.com/nativeidea-dev/nativeidea-plugin-sdk/pkg/pluginapi"
+
+	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/index"
 )
 
 const (
@@ -190,6 +192,7 @@ func go_init(host *C.nsgo_nativeext_host_v1, config *C.nsgo_nativeext_bytes_v1, 
 	if host == nil || outInstance == nil {
 		return C.NSGO_NATIVEEXT_ERR_INVALID_ARG
 	}
+	tunePluginRuntime()
 	hostTable = *host
 	ctrl = newMybatisXController(pluginapi.NewClient(cHostCaller{}))
 	*outInstance = 1
@@ -217,13 +220,18 @@ func go_deactivate(instance C.nsgo_nativeext_handle_t) C.nsgo_nativeext_status_t
 	pluginMu.Lock()
 	clear(callbacks)
 	pluginMu.Unlock()
+	index.ReleaseMemory()
 	return C.NSGO_NATIVEEXT_OK
 }
 
 //export go_destroy
 func go_destroy(instance C.nsgo_nativeext_handle_t) C.nsgo_nativeext_status_t {
 	_ = instance
-	ctrl = nil
+	if ctrl != nil {
+		ctrl.deactivate()
+		ctrl = nil
+	}
+	index.ReleaseMemory()
 	return C.NSGO_NATIVEEXT_OK
 }
 

@@ -416,15 +416,152 @@ type JavaType struct {
 	WildcardImports []string          // package prefixes like "com.example.entity"
 }
 
+// StringInterner deduplicates and detaches retained strings during bulk indexing.
+// Discard the interner after bulk indexing so its lookup table is garbage-collected.
+type StringInterner struct {
+	m map[string]string
+}
+
+// NewStringInterner creates a StringInterner with an initial capacity hint.
+func NewStringInterner(capHint int) *StringInterner {
+	if capHint < 64 {
+		capHint = 64
+	}
+	return &StringInterner{m: make(map[string]string, capHint)}
+}
+
+// Intern returns a detached copy of s (sharing storage with prior identical strings
+// when in != nil) so no retained string ever pins a larger source file buffer.
+func (in *StringInterner) Intern(s string) string {
+	if s == "" {
+		return ""
+	}
+	if in == nil {
+		return strings.Clone(s)
+	}
+	if cached, ok := in.m[s]; ok {
+		return cached
+	}
+	cloned := strings.Clone(s)
+	in.m[cloned] = cloned
+	return cloned
+}
+
+// FindImportInsertLine returns the zero-based line where a new import statement
+// should be inserted in a Java or Kotlin source file.
+func FindImportInsertLine(text string) int {
+	lastImport := -1
+	pkgLine := -1
+	lineNum := 0
+	for start := 0; start <= len(text); {
+		end := strings.IndexByte(text[start:], '\n')
+		var raw string
+		if end < 0 {
+			raw = text[start:]
+			start = len(text) + 1
+		} else {
+			raw = text[start : start+end]
+			start += end + 1
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*") {
+			lineNum++
+			continue
+		}
+		if strings.HasPrefix(trimmed, "package ") {
+			pkgLine = lineNum
+			lineNum++
+			continue
+		}
+		if strings.HasPrefix(trimmed, "import ") {
+			lastImport = lineNum
+			lineNum++
+			continue
+		}
+		// Stop before the first top-level annotation or type declaration so strings
+		// inside class/method bodies are never mistaken for import statements.
+		if strings.HasPrefix(trimmed, "@") ||
+			strings.HasPrefix(trimmed, "public ") ||
+			strings.HasPrefix(trimmed, "interface ") ||
+			strings.HasPrefix(trimmed, "class ") ||
+			strings.HasPrefix(trimmed, "record ") ||
+			strings.HasPrefix(trimmed, "enum ") ||
+			strings.HasPrefix(trimmed, "abstract ") ||
+			strings.HasPrefix(trimmed, "final ") ||
+			strings.HasPrefix(trimmed, "sealed ") ||
+			strings.HasPrefix(trimmed, "internal ") ||
+			strings.HasPrefix(trimmed, "data ") ||
+			strings.HasPrefix(trimmed, "object ") {
+			break
+		}
+		lineNum++
+	}
+	if lastImport >= 0 {
+		return lastImport + 1
+	}
+	if pkgLine >= 0 {
+		return pkgLine + 1
+	}
+	return 0
+}
+
+// ExtractInnerSnippet returns a trimmed, detached preview snippet of text[start:end]
+// truncated safely to at most maxRunes Unicode runes.
+func ExtractInnerSnippet(text string, start, end, maxRunes int) string {
+	if start <= 0 || end <= start || end > len(text) {
+		return ""
+	}
+	raw := strings.TrimSpace(text[start:end])
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(raw), maxRunes*4))
+	first := true
+	for s := raw; len(s) > 0; {
+		nl := strings.IndexByte(s, '\n')
+		var line string
+		if nl < 0 {
+			line = strings.TrimSpace(s)
+			s = ""
+		} else {
+			line = strings.TrimSpace(s[:nl])
+			s = s[nl+1:]
+		}
+		if !first {
+			b.WriteByte('\n')
+		}
+		first = false
+		b.WriteString(line)
+		// Early stop once we clearly exceed maxRunes (ASCII fast bound: maxRunes*4 bytes).
+		if maxRunes > 0 && b.Len() > maxRunes*4+16 {
+			break
+		}
+	}
+	out := b.String()
+	if maxRunes > 0 {
+		runes := []rune(out)
+		if len(runes) > maxRunes {
+			if maxRunes <= 3 {
+				return string(runes[:maxRunes])
+			}
+			return string(runes[:maxRunes-3]) + "..."
+		}
+	}
+	return strings.Clone(out)
+}
+
 // JavaFile holds all types parsed from one .java or .kt source file.
+// Raw source text is intentionally not retained to keep workspace index memory compact.
 type JavaFile struct {
-	FilePath        string
-	Language        string
-	Package         string
-	Imports         map[string]string
-	WildcardImports []string
-	Types           []*JavaType
-	Text            string
+	FilePath         string
+	Language         string
+	Package          string
+	Imports          map[string]string
+	WildcardImports  []string
+	Types            []*JavaType
+	ImportInsertLine int
+	HasAnnotationSQL bool
 }
 
 // XMLAttr captures an attribute's value and exact range.
@@ -514,13 +651,14 @@ type XMLResultMap struct {
 
 // XMLSqlFragment describes a <sql id="..."> reusable fragment.
 type XMLSqlFragment struct {
-	ID          string
-	IDRange     Range
-	TagRange    Range
-	StartOffset int
-	InnerStart  int
-	InnerEnd    int
-	EndOffset   int
+	ID             string
+	IDRange        Range
+	TagRange       Range
+	StartOffset    int
+	InnerStart     int
+	InnerEnd       int
+	EndOffset      int
+	PreviewSnippet string
 }
 
 // XMLStatement describes a <select|insert|update|delete> statement inside <mapper>.
@@ -539,6 +677,7 @@ type XMLStatement struct {
 	ResultMapRange     Range
 	ParameterType      string
 	ParameterTypeRange Range
+	PreviewSnippet     string
 	OfTypeRefs         []XMLAttr
 	JavaTypeRefs       []XMLAttr
 	Placeholders       []XMLPlaceholder
@@ -549,21 +688,22 @@ type XMLStatement struct {
 }
 
 // XMLMapper represents a parsed MyBatis Mapper XML file.
+// Raw source text is intentionally not retained to keep workspace index memory compact.
 type XMLMapper struct {
-	FilePath       string
-	IsMapper       bool
-	Namespace      string
-	NamespaceRange Range
-	MapperTagRange Range
-	CloseTagOffset int // byte offset of "</mapper>" for inserting new statements
-	CloseTagPos    Position
-	Statements     []*XMLStatement
-	SQLFragments   []*XMLSqlFragment
-	ResultMaps     []*XMLResultMap
-	Includes       []XMLIncludeRef
-	Placeholders   []XMLPlaceholder
-	OgnlTests      []XMLOgnlTest
-	Text           string
+	FilePath        string
+	IsMapper        bool
+	Namespace       string
+	NamespaceRange  Range
+	MapperTagRange  Range
+	CloseTagOffset  int // byte offset of "</mapper>" for inserting new statements
+	CloseTagPos     Position
+	HasCloseTag     bool
+	EndsWithNewline bool
+	Statements      []*XMLStatement
+	SQLFragments    []*XMLSqlFragment
+	ResultMaps      []*XMLResultMap
+	Includes        []XMLIncludeRef
+	OgnlTests       []XMLOgnlTest // OGNL tests outside statements only; statement tests live on XMLStatement.OgnlTests
 }
 
 // ProjectConfig holds merged MyBatis / MyBatis-Plus configuration discovered from
