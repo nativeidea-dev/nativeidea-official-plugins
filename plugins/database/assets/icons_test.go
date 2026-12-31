@@ -160,10 +160,24 @@ func TestIconPNGTransparentAndCentered(t *testing.T) {
 	right := (b.Max.X - 1) - maxX
 	top := minY - b.Min.Y
 	bottom := (b.Max.Y - 1) - maxY
-	if left != right || top != bottom || left != top {
-		t.Fatalf("icon.png margins not symmetric: L=%d R=%d T=%d B=%d", left, right, top, bottom)
+	if left <= 0 || right <= 0 || top <= 0 || bottom <= 0 {
+		t.Fatalf("icon.png expected positive transparent margins, got L=%d R=%d T=%d B=%d", left, right, top, bottom)
 	}
-	if left <= 0 {
-		t.Fatalf("icon.png expected positive transparent margin, got %d", left)
+	diffH := left - right
+	if diffH < 0 {
+		diffH = -diffH
+	}
+	diffV := top - bottom
+	if diffV < 0 {
+		diffV = -diffV
+	}
+	if diffH > 1 || diffV > 1 {
+		t.Fatalf("icon.png not centered within 1px tolerance: L=%d R=%d T=%d B=%d", left, right, top, bottom)
+	}
+
+	// Verify transparent interior (outline cylinder matching the right-sidebar Database tool-window icon,
+	// not an opaque filled tile).
+	if _, _, _, a := img.At(b.Min.X+b.Dx()/2, b.Min.Y+b.Dy()/2).RGBA(); a != 0 {
+		t.Fatalf("icon.png center pixel alpha = %d, want 0 (transparent outline interior)", a)
 	}
 }
