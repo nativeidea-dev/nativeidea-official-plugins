@@ -231,6 +231,9 @@ func go_destroy(instance C.nsgo_nativeext_handle_t) C.nsgo_nativeext_status_t {
 		ctrl.deactivate()
 		ctrl = nil
 	}
+	pluginMu.Lock()
+	clear(callbacks)
+	pluginMu.Unlock()
 	index.ReleaseMemory()
 	return C.NSGO_NATIVEEXT_OK
 }

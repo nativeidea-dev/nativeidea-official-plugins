@@ -34,6 +34,9 @@ Official MyBatis & MyBatis-Plus productivity plugin for NativeIDEA (`nativeidea.
 - **Generate Code from Database (`nativeidea.mybatisx.generateFromDatabase`)**: Native modal wizard (accessible from Tools / Command Palette or pre-filled via Database Explorer table context menu) generating Entity, Mapper interface, Mapper XML, and optional Service/ServiceImpl directly from live introspected table metadata (strictly fail-closed in Restricted Mode).
 - **Schema-Level SQL Validation & Completion**: Live table and column completion (with offline indexed Entity fallback) and live-only `mybatisx.unknown_table` / `mybatisx.unknown_column` diagnostics in Mapper XML statements and Java/Kotlin `@Select`/`@Update`/`@Delete`/`@Insert` annotations, respecting CTEs, aliases, SQL functions, dynamic tags, and lazy table-detail introspection.
 
+### v0.4.1
+- **Memory Footprint Optimization (>90% reduction)**: Releases every `gotreesitter` syntax tree via `defer tree.Release()`, reuses parsers through `gotreesitter.ParserPool`, drains parse arena pools after bulk indexing/reset, stops retaining raw Java/XML file text in `index.Store` (using compact precomputed metadata and bounded on-demand single-file reads), prunes non-interface class metadata and duplicate XML slices with detached/interned strings, and applies conservative `c-shared` Go GC defaults (`GOGC=50`, 128 MiB soft memory limit, respecting explicit env overrides) with post-`ColdStart`/`Reset`/`deactivate`/`destroy` OS memory release.
+
 ## Build & Test
 
 ```sh

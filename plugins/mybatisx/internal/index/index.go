@@ -113,10 +113,20 @@ func (s *Store) SetFileReader(fn func(relPath string) (string, bool)) {
 }
 
 // ReadFileText reads a single workspace-relative file on demand via the installed reader.
-// It rejects empty paths, absolute paths, and parent-directory traversal segments.
+// It rejects empty paths, NUL bytes, absolute/UNC/drive-prefixed paths, and any raw or
+// cleaned parent-directory traversal segments.
 func (s *Store) ReadFileText(relPath string) (string, bool) {
-	norm := NormalizePath(relPath)
-	if norm == "" || strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "../") || norm == ".." || strings.Contains(norm, "/../") {
+	raw := strings.ReplaceAll(strings.TrimSpace(relPath), `\`, "/")
+	if raw == "" || strings.ContainsRune(raw, '\x00') || strings.HasPrefix(raw, "/") || hasDrivePrefix(raw) {
+		return "", false
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return "", false
+		}
+	}
+	norm := NormalizePath(raw)
+	if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "../") || strings.Contains(norm, "/../") || hasDrivePrefix(norm) {
 		return "", false
 	}
 	s.mu.RLock()

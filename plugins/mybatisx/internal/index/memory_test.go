@@ -292,7 +292,23 @@ func TestReadFileTextRejectsUnsafePaths(t *testing.T) {
 		return "ok:" + relPath, true
 	})
 
-	for _, bad := range []string{"", "/etc/passwd", "../secret.xml", "src/../../secret.xml", ".."} {
+	for _, bad := range []string{
+		"",
+		"   ",
+		".",
+		"/etc/passwd",
+		"../secret.xml",
+		"src/../../secret.xml",
+		"src/symlink/../secret.xml",
+		"src/dir/../other.xml",
+		"..",
+		`C:\Windows\System32\drivers\etc\hosts`,
+		"C:/Workspace/secret.xml",
+		"c:secret.xml",
+		`\\server\share\a.xml`,
+		"//server/share/a.xml",
+		"src/main/resources/a\x00.xml",
+	} {
 		if _, ok := store.ReadFileText(bad); ok {
 			t.Fatalf("expected ReadFileText(%q) to fail", bad)
 		}

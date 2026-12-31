@@ -516,7 +516,11 @@ func ExtractInnerSnippet(text string, start, end, maxRunes int) string {
 		return ""
 	}
 	var b strings.Builder
-	b.Grow(min(len(raw), maxRunes*4))
+	if maxRunes > 0 {
+		b.Grow(min(len(raw), maxRunes*4))
+	} else {
+		b.Grow(len(raw))
+	}
 	first := true
 	for s := raw; len(s) > 0; {
 		nl := strings.IndexByte(s, '\n')

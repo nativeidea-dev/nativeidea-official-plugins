@@ -9,6 +9,7 @@ import (
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/index"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/model"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/parser/sqlspan"
+	xmlparser "github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/parser/xml"
 	"github.com/nativeidea-dev/nativeidea-official-plugins/plugins/mybatisx/internal/schema"
 )
 
@@ -53,13 +54,15 @@ func AnalyzeFileWithSchemaAndText(
 	case strings.HasSuffix(lower, ".xml"):
 		diags = AnalyzeXML(store, norm, settings)
 		if settings.EnableLiveDBSQLValidation && cache != nil && cache.HasLiveSchema() {
-			if xm := store.XMLMapper(norm); xm != nil && xm.IsMapper {
-				text := fileText
-				if text == "" {
+			text := fileText
+			if text == "" {
+				if xm := store.XMLMapper(norm); xm != nil && xm.IsMapper {
 					text, _ = store.ReadFileText(norm)
 				}
-				if text != "" {
-					diags = append(diags, analyzeXMLSQLSchema(xm, text, cache, settings, onNeedDetails)...)
+			}
+			if text != "" {
+				if liveXM := xmlparser.ParseForIndex(norm, text, nil); liveXM != nil && liveXM.IsMapper {
+					diags = append(diags, analyzeXMLSQLSchema(liveXM, text, cache, settings, onNeedDetails)...)
 				}
 			}
 		}
